@@ -66,9 +66,10 @@ static void print_help() {
         "  --download             Download neutrino-2-mac.weights (4.51 GiB) and exit\n"
         "  --encode \"<text>\"      Encode text with tokenizer and print token IDs\n\n"
         "Hardware & Memory Options:\n"
-        "  --kv <fp16|q8|q4>      KV cache precision (default: q8 = 16K ctx in 4.73 GiB!)\n"
-        "                         q4 supports 32K ctx in 4.71 GiB; fp16 for <=4K-8K\n"
+        "  --kv <fp16|q8|q4>      KV cache precision (default: q8 = 16K ctx in 4.95 GiB!)\n"
+        "                         q4 supports 32K ctx in 4.97 GiB; fp16 for <=4K-8K\n"
         "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4, 4096 for fp16)\n"
+        "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-256 (default: 256, less if VRAM is tight)\n"
         "  --vram-cap <MiB>       Hard VRAM cap in MiB (0 = auto-detect safe 6GB floor)\n"
         "  --device <idx>         CUDA GPU index (default: 0)\n"
         "  --no-graph             Disable CUDA Graph capture\n\n"
@@ -171,11 +172,14 @@ static void run_bench(Neutrino2Engine& eng) {
     double dec64_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
     double dec_tps = 64.0 * 1000.0 / dec64_ms;
 
-    // 4. Long-context decode (advance to pos=2048 if ctx >= 2200, then measure 32 tokens!)
-    double long_tps = 0.0;
+    // 4. Long-context prefill (2049 tokens if ctx >= 2200) and decode (32 tokens after it)
+    double long_tps = 0.0, pf2k_ms = 0.0;
     if (eng.max_seq >= 2200) {
-        while (eng.pos < 2048) eng.forward_1tok(3575, false, nullptr);
-        tok = eng.forward_1tok(3575, true, nullptr);
+        std::vector<uint32_t> p2k(2049, 3575);
+        p2k[0] = 200001; p2k[1] = 200004;
+        auto tl = std::chrono::steady_clock::now();
+        tok = eng.prefill(p2k, nullptr, false);
+        pf2k_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl).count();
         auto tl0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 32; ++i) tok = eng.forward_1tok(tok, true, nullptr);
         double dl_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
@@ -193,6 +197,7 @@ static void run_bench(Neutrino2Engine& eng) {
            eng.kv_bytes_total / 1048576.0, eng.scratch_bytes_total / 1048576.0);
     printf("  CUDA Graphs      : %s\n", (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "ENABLED (native)" : "disabled");
     printf("  Prefill (128 tok): %.1f ms  (%.1f tok/s)\n", pf128_ms, 128.0 * 1000.0 / pf128_ms);
+    if (pf2k_ms > 0.0) printf("  Prefill (2K tok) : %.1f ms  (%.1f tok/s)\n", pf2k_ms, 2049.0 * 1000.0 / pf2k_ms);
     printf("  Decode (pos 128) : %.2f ms/tok  (%.1f tok/s)", dec64_ms / 64.0, dec_tps);
     if (!is_pascal_1060) printf("  [Est GTX 1060 6GB: ~%.1f tok/s]", dec_tps * gtx1060_scale);
     printf("\n");
@@ -220,6 +225,7 @@ int main(int argc, char** argv) {
         std::string kv_str = "q8";
         std::string effort = "medium";
         int ctx = 0;
+        int prefill_chunk = 256;
         uint64_t vram_cap_mib = 0;
         int dev_idx = 0;
         int port = 8080;
@@ -244,6 +250,7 @@ int main(int argc, char** argv) {
             else if (a == "--tokenizer" && i + 1 < argc) tok_path = argv[++i];
             else if (a == "--kv" && i + 1 < argc) kv_str = argv[++i];
             else if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
+            else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(1, atoi(argv[++i]));
             else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = strtoull(argv[++i], nullptr, 10);
             else if (a == "--device" && i + 1 < argc) dev_idx = atoi(argv[++i]);
             else if (a == "--port" && i + 1 < argc) port = atoi(argv[++i]);
@@ -343,6 +350,7 @@ int main(int argc, char** argv) {
 
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
+        eng.prefill_chunk = prefill_chunk;
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

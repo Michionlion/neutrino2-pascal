@@ -2,6 +2,7 @@
 #include "cuda_drv.h"
 #include "fv51_weights.h"
 #include "embedded_kernels.h"
+#include <filesystem>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -68,6 +69,42 @@ struct Neutrino2Engine {
     CUfunction fn_argmax1 = nullptr;
     CUfunction fn_argmax2 = nullptr;
     CUfunction fn_inc_pos = nullptr;
+
+    // Chunked prefill (see forward_chunk)
+    CUfunction fn_kv_prep_chunk = nullptr;
+    CUfunction fn_kv_commit_chunk = nullptr;
+    CUfunction fn_sconv_state_commit = nullptr;
+    CUfunction fn_sconv_resid_chunk = nullptr;
+    CUfunction fn_moe_wsum_chunk = nullptr;
+    CUfunction fn_gqa_chunk1 = nullptr;
+    CUfunction fn_gqa_chunk2 = nullptr;
+    CUfunction fn_attn_q_batch = nullptr;
+    CUfunction fn_attn_kv_batch_nf4 = nullptr;
+    CUfunction fn_attn_kv_batch_nf5 = nullptr;
+    CUfunction fn_oproj_batch = nullptr;
+    CUfunction fn_gqa_batch1 = nullptr;
+    CUfunction fn_moe_group = nullptr;
+    CUfunction fn_moe_gu_grouped = nullptr;
+    CUfunction fn_moe_dn_grouped = nullptr;
+    static constexpr int DENSE_NT = 8;  // tokens per block in the batched dense projections (N2_DENSE_NT)
+    static constexpr int MOE_NT = 16;   // tokens per expert segment in the grouped MoE kernels (N2_MOE_NT)
+    // Tokens per prefill chunk; <= 1 means token-by-token. Set it before init(), which allocates the chunk
+    // buffers (~0.86 MiB per token) and halves it while they would push MoE layers out of VRAM. Lowering it
+    // after init() is fine.
+    int prefill_chunk = 256;
+    int chunk_cap = 0;       // chunk buffers allocated at init for this many tokens
+    struct ChunkBufs {
+        CUdeviceptr hidden = 0, resid = 0, stack = 0, prelude_h = 0, prelude_s0 = 0, bank0 = 0, bank1 = 0;
+        CUdeviceptr msgs = 0, attn_mix = 0, gated = 0, mg_xn = 0, mg_mn = 0, mg_g = 0, x_norm = 0, x_rot = 0;
+        CUdeviceptr eora_u = 0, q_raw = 0, og_raw = 0, rel_raw = 0, k_raw = 0, v_raw = 0, q_ready = 0;
+        CUdeviceptr rel_bias = 0, sink = 0, part_out = 0, part_m = 0, part_l = 0, o_mid = 0, o_unrot = 0, o_rot = 0;
+        CUdeviceptr o_out = 0, router_scores = 0, router_biased = 0, top8_ids = 0, top8_wts = 0;
+        CUdeviceptr moe_gu = 0, moe_dn_rot = 0, moe_dn = 0, moe_sum = 0;
+        CUdeviceptr k_stage = 0, v_stage = 0, k_stage_sc = 0, v_stage_sc = 0;
+        CUdeviceptr n_segs = 0, seg_info = 0, seg_entries = 0;
+    } C;
+    static int moe_max_segments(int tm) { return 128 + (tm * 8 + MOE_NT - 1) / MOE_NT; }
+    uint64_t chunk_bytes_total = 0;
 
     // CUDA Graph execs (eliminates ~800 Windows WDDM kernel launches per token!)
     CUgraphExec graph_decode_exec = nullptr;
@@ -149,6 +186,22 @@ struct Neutrino2Engine {
     };
     StageProfile* prof = nullptr;
 
+    // Bytes of chunked-prefill scratch for chunks of up to tm tokens.
+    static size_t chunk_scratch_bytes(int tm) {
+        if (tm <= 1) return 0;
+        size_t H = HIDDEN, f = 0;
+        f += 8 * H;                 // hidden, resid, prelude_h, prelude_s0, bank0, bank1, o_out, moe_sum
+        f += 6 * H + 4 * H;         // stack, msgs
+        f += 6 * 3 * H + 3 * 64;    // attn_mix, gated, mg_xn, mg_mn, x_norm, x_rot; mg_g
+        f += 32 + 6 * 3072 + 384 + 2 * 1024;  // eora_u, q_raw, og_raw, q_ready, o_mid, o_unrot, o_rot, rel_raw, k/v_raw
+        f += 24 * 1024 + 24 + 24 * 16 * 128 + 2 * 24 * 16;  // rel_bias, sink, attention partials
+        f += 2 * 128 + 2 * 8 + 8 * H + 8 * 1152 + 8 * H;    // router, top8, moe_gu, moe_dn_rot, moe_dn
+        size_t bytes = f * sizeof(float) * (size_t)tm;
+        bytes += (size_t)tm * 8 * 128 * 2 * 2 + (size_t)tm * 8 * 4 * sizeof(float) * 2;  // K/V staging
+        bytes += 256 + (size_t)moe_max_segments(tm) * 16 + (size_t)tm * 8 * 4;            // MoE segments
+        return bytes;
+    }
+
     static size_t estimate_kv_and_scratch_bytes(int max_seq_val, KvMode mode) {
         size_t elem_b = (mode == KV_FP16) ? 2 : 1; // Q4 is 0.5 handled below
         size_t total = 0;
@@ -213,9 +266,37 @@ struct Neutrino2Engine {
         fn_argmax1            = gpu.get_fn("n2_argmax_stage1");
         fn_argmax2            = gpu.get_fn("n2_argmax_stage2");
         fn_inc_pos            = gpu.get_fn("n2_inc_pos");
+        fn_kv_prep_chunk      = gpu.get_fn("n2_kv_qkv_prep_chunk");
+        fn_kv_commit_chunk    = gpu.get_fn("n2_kv_commit_chunk");
+        fn_sconv_state_commit = gpu.get_fn("n2_sconv_state_commit");
+        fn_sconv_resid_chunk  = gpu.get_fn("n2_sconv_resid_chunk");
+        fn_moe_wsum_chunk     = gpu.get_fn("n2_moe_wsum_chunk");
+        fn_gqa_chunk1         = gpu.get_fn("n2_gqa_chunk_stage1");
+        fn_gqa_chunk2         = gpu.get_fn("n2_gqa_chunk_reduce");
+        fn_attn_q_batch       = gpu.get_fn("n2_attn_q_batch");
+        fn_attn_kv_batch_nf4  = gpu.get_fn("n2_attn_kv_batch_nf4");
+        fn_attn_kv_batch_nf5  = gpu.get_fn("n2_attn_kv_batch_nf5");
+        fn_oproj_batch        = gpu.get_fn("n2_oproj_batch");
+        fn_gqa_batch1         = gpu.get_fn("n2_gqa_batch_stage1");
+        fn_moe_group          = gpu.get_fn("n2_moe_group");
+        fn_moe_gu_grouped     = gpu.get_fn("n2_moe_gu_grouped");
+        fn_moe_dn_grouped     = gpu.get_fn("n2_moe_dn_grouped");
+
+        prefill_chunk = std::min(prefill_chunk, EMBED_RING);
+        if (gpu.vram_cap_bytes > 0 && prefill_chunk > 1) {
+            // Weights on the GPU = the file minus the ~121 MiB embedding table that stays in host RAM.
+            std::error_code ec;
+            const uint64_t file_bytes = std::filesystem::file_size(weights_path, ec);
+            const uint64_t fixed = (ec ? 0 : file_bytes - std::min<uint64_t>(file_bytes, 120ULL << 20))
+                                 + estimate_kv_and_scratch_bytes(max_seq, kv_mode);
+            const int asked = prefill_chunk;
+            while (prefill_chunk > 16 && fixed + chunk_scratch_bytes(prefill_chunk) > gpu.vram_cap_bytes) prefill_chunk /= 2;
+            if (prefill_chunk != asked && !quiet)
+                printf("[engine] Prefill chunk %d -> %d tokens to keep the weights in VRAM\n", asked, prefill_chunk);
+        }
 
         // Load weights while reserving exact room for KV + scratch inside the VRAM cap!
-        size_t reserve = estimate_kv_and_scratch_bytes(max_seq, kv_mode);
+        size_t reserve = estimate_kv_and_scratch_bytes(max_seq, kv_mode) + chunk_scratch_bytes(prefill_chunk);
         W.load(weights_path, gpu, reserve, quiet);
 
         // Allocate KV cache & short-conv states for all 48 passes
@@ -289,6 +370,36 @@ struct Neutrino2Engine {
         d_pos         = gpu.alloc(sizeof(int32_t), "pos");
         scratch_bytes_total = gpu.vram_allocated - before_scr;
 
+        chunk_cap = (prefill_chunk > 1) ? prefill_chunk : 0;
+        if (chunk_cap > 1) {
+            uint64_t before_chunk = gpu.vram_allocated;
+            const size_t TM = (size_t)prefill_chunk, H = HIDDEN, F = sizeof(float);
+            auto A = [&](size_t n_floats, const char* tag) { return gpu.alloc(n_floats * F * TM, tag); };
+            C.hidden = A(H, "c_hidden");         C.resid = A(H, "c_resid");
+            C.stack = A(6 * H, "c_stack");       C.prelude_h = A(H, "c_prelude_h");
+            C.prelude_s0 = A(H, "c_prelude_s0"); C.bank0 = A(H, "c_bank0");       C.bank1 = A(H, "c_bank1");
+            C.msgs = A(4 * H, "c_msgs");         C.attn_mix = A(3 * H, "c_attn_mix"); C.gated = A(3 * H, "c_gated");
+            C.mg_xn = A(3 * H, "c_mg_xn");       C.mg_mn = A(3 * H, "c_mg_mn");   C.mg_g = A(3 * 64, "c_mg_g");
+            C.x_norm = A(3 * H, "c_x_norm");     C.x_rot = A(3 * H, "c_x_rot");   C.eora_u = A(32, "c_eora_u");
+            C.q_raw = A(3072, "c_q_raw");        C.og_raw = A(3072, "c_og_raw");  C.rel_raw = A(384, "c_rel_raw");
+            C.k_raw = A(1024, "c_k_raw");        C.v_raw = A(1024, "c_v_raw");    C.q_ready = A(3072, "c_q_ready");
+            C.rel_bias = A(24 * 1024, "c_rel_bias"); C.sink = A(24, "c_sink");
+            C.part_out = A(24 * 16 * 128, "c_part_out"); C.part_m = A(24 * 16, "c_part_m"); C.part_l = A(24 * 16, "c_part_l");
+            C.o_mid = A(3072, "c_o_mid");        C.o_unrot = A(3072, "c_o_unrot"); C.o_rot = A(3072, "c_o_rot");
+            C.o_out = A(H, "c_o_out");           C.router_scores = A(128, "c_router_sc"); C.router_biased = A(128, "c_router_bi");
+            C.top8_ids = A(8, "c_top8_ids");     C.top8_wts = A(8, "c_top8_wts");
+            C.moe_gu = A(8 * H, "c_moe_gu");     C.moe_dn_rot = A(8 * 1152, "c_moe_dn_rot");
+            C.moe_dn = A(8 * H, "c_moe_dn");     C.moe_sum = A(H, "c_moe_sum");
+            C.k_stage = gpu.alloc(TM * 8 * 128 * 2, "c_k_stage");
+            C.v_stage = gpu.alloc(TM * 8 * 128 * 2, "c_v_stage");
+            C.k_stage_sc = gpu.alloc(TM * 8 * 4 * F, "c_k_stage_sc");
+            C.v_stage_sc = gpu.alloc(TM * 8 * 4 * F, "c_v_stage_sc");
+            C.n_segs = gpu.alloc(256, "c_n_segs");
+            C.seg_info = gpu.alloc((size_t)moe_max_segments(prefill_chunk) * 16, "c_seg_info");
+            C.seg_entries = gpu.alloc(TM * 8 * 4, "c_seg_entries");
+            chunk_bytes_total = gpu.vram_allocated - before_chunk;
+        }
+
         void* h_tmp = nullptr;
         gpu.alloc_mapped_host((size_t)EMBED_RING * HIDDEN * sizeof(float) + 256, &h_tmp, "pinned_io");
         h_embed_ring = reinterpret_cast<float*>(h_tmp);
@@ -298,10 +409,11 @@ struct Neutrino2Engine {
         reset_cache();
         if (!quiet) {
             const char* kvl = (kv_mode == KV_FP16) ? "FP16" : (kv_mode == KV_Q8 ? "Q8_0 (INT8 dp4a)" : "Q4_0 (INT4 dp4a)");
-            printf("[engine] Ready! VRAM allocated=%.1f MiB (weights=%.1f, KV[%s@%d]=%.1f, scratch=%.1f)\n",
+            printf("[engine] Ready! VRAM allocated=%.1f MiB (weights=%.1f, KV[%s@%d]=%.1f, scratch=%.1f, prefill chunk %d=%.1f)\n",
                    gpu.vram_allocated / 1048576.0,
                    W.gpu_weight_bytes / 1048576.0, kvl, max_seq,
-                   kv_bytes_total / 1048576.0, scratch_bytes_total / 1048576.0);
+                   kv_bytes_total / 1048576.0, scratch_bytes_total / 1048576.0,
+                   prefill_chunk, chunk_bytes_total / 1048576.0);
         }
     }
 
@@ -726,10 +838,362 @@ struct Neutrino2Engine {
             reset_cache();
         }
         if (out_reused) *out_reused = start_idx;
+        if (prefill_chunk > 1 && chunk_cap > 1) {
+            size_t i = start_idx, n = tokens.size();
+            const size_t step = (size_t)std::min(prefill_chunk, chunk_cap);
+            while (i < n) {
+                int T = (int)std::min(step, n - i);
+                bool last = (i + T == n);
+                uint32_t r = forward_chunk(tokens.data() + i, T, last, last ? out_logits_cpu : nullptr);
+                if (last) return r;
+                i += T;
+            }
+        }
         for (size_t i = start_idx; i + 1 < tokens.size(); ++i) {
             forward_1tok(tokens[i], false, nullptr);
         }
         return forward_1tok(tokens.back(), true, out_logits_cpu);
+    }
+
+    // Run T prompt tokens (positions pos .. pos+T-1) through all 48 passes together.
+    // Each token gets exactly the arithmetic forward_1tok would give it, so the KV cache, short-conv
+    // states and logits match a token-by-token prefill. With compute_head, the LM head runs for the
+    // last token only and the result is returned like forward_1tok's.
+    uint32_t forward_chunk(const uint32_t* toks, int T, bool compute_head, float* out_logits_cpu = nullptr) {
+        if (T < 1 || T > chunk_cap) throw std::runtime_error("forward_chunk: bad chunk size");
+        if (pos + T > max_seq) throw std::runtime_error("Context length exceeded max_seq.");
+        auto& cu = gpu.cu;
+        CUstream st = gpu.stream;
+        const float eps = 1e-6f;
+        const float qk_clip = 22.627416997969522f;
+        const float rel_clip = 8.0f;
+        const float softcap = 30.0f;
+        const int H = HIDDEN;
+        const size_t HB = (size_t)HIDDEN * sizeof(float);
+        const int stack_stride = chunk_cap * HIDDEN;  // floats between stack slots
+        const int pos_base = pos;
+        const uint32_t uT = (uint32_t)T;
+        int stack_len = 0;
+
+        auto launch_b = [&](int bucket, CUfunction fn, uint32_t gx, uint32_t gy, uint32_t gz,
+                            uint32_t bx, uint32_t by, uint32_t bz, void** args) {
+            if (!prof) {
+                cu.check(cu.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, 0, st, args, nullptr), "cuLaunchKernel");
+            } else {
+                cu.cuEventRecord(prof->ev_a, st);
+                cu.check(cu.cuLaunchKernel(fn, gx, gy, gz, bx, by, bz, 0, st, args, nullptr), "cuLaunchKernel");
+                cu.cuEventRecord(prof->ev_b, st);
+                cu.cuEventSynchronize(prof->ev_b);
+                float dt = 0.0f;
+                cu.cuEventElapsedTime(&dt, prof->ev_a, prof->ev_b);
+                prof->ms[bucket] += dt;
+                prof->launches[bucket]++;
+            }
+        };
+        auto d2d = [&](CUdeviceptr dst, CUdeviceptr src, size_t bytes, const char* what) {
+            cu.check(cu.cuMemcpyDtoDAsync_v2(dst, src, bytes, st), what);
+        };
+        auto stack_slot = [&](int s) { return C.stack + (uint64_t)s * stack_stride * sizeof(float); };
+
+        // 1. Embeddings for all T tokens -> one HtoD copy
+        cu.check(cu.cuStreamSynchronize(st), "chunk embed sync");
+        for (int t = 0; t < T; ++t) W.embed.lookup_normed(toks[t], h_embed_ring + (size_t)t * H, eps);
+        embed_ring_idx = T;
+        cu.check(cu.cuMemcpyHtoDAsync_v2(C.hidden, h_embed_ring, (size_t)T * HB, st), "chunk embed HtoD");
+
+        for (int p = 0; p < NUM_PASSES; ++p) {
+            int l = pass_layer[p];
+            int lp = pass_loop_idx[p];
+            const auto& L = W.layers[l];
+            auto& kv = passes[p];
+
+            if (p == 6) {
+                d2d(C.prelude_h, C.hidden, T * HB, "save prelude_h");
+                d2d(C.prelude_s0, stack_slot(0), T * HB, "save prelude_s0");
+            } else if (p == 18 || p == 30) {
+                d2d(C.bank0, stack_slot(2), T * HB, "save bank0");
+                d2d(C.bank1, C.hidden, T * HB, "save bank1");
+                d2d(C.hidden, C.prelude_h, T * HB, "restore prelude_h");
+                d2d(stack_slot(0), C.prelude_s0, T * HB, "restore prelude_s0");
+                stack_len = 1;
+            }
+
+            bool has_msg = (l >= 6 && l <= 17 && lp > 0);
+            if (has_msg) {
+                CUdeviceptr qptr = W.msg_input_query + (uint64_t)(l - 6) * 4ULL * HIDDEN * sizeof(float);
+                int n_st = 1, n_q = 4, sstride = stack_stride;
+                float feps = eps;
+                void* args[] = { &C.bank0, &C.bank1, &qptr, &C.msgs, &n_st, &sstride, &n_q, &feps };
+                launch_b(1, fn_block_attn_res, 1, uT, 1, 256, 1, 1, args);
+            }
+
+            CUdeviceptr attn_src = C.hidden;
+            int n_attn_streams = 1;
+            if (L.has_attn_res) {
+                int n_q = L.is_sliding ? 1 : 3;
+                int n_st = stack_len, sstride = stack_stride;
+                float feps = eps;
+                CUdeviceptr qptr = L.attn_res_q;
+                void* args[] = { &C.stack, &C.hidden, &qptr, &C.attn_mix, &n_st, &sstride, &n_q, &feps };
+                launch_b(1, fn_block_attn_res, 1, uT, 1, 256, 1, 1, args);
+                attn_src = C.attn_mix;
+                n_attn_streams = n_q;
+            }
+
+            if (has_msg) {
+                int x3 = (n_attn_streams == 3) ? 1 : 0;
+                int mb = 0;
+                float feps = eps;
+                void* args_n[] = { &attn_src, &C.msgs, &C.mg_xn, &C.mg_mn, &x3, &mb, &feps };
+                launch_b(1, fn_msg_gate_norm, 3, uT, 1, 256, 1, 1, args_n);
+                CUdeviceptr d0 = L.mg_down[0], d1 = L.mg_down[1], d2 = L.mg_down[2];
+                void* args_d[] = { &C.mg_xn, &C.mg_mn, &d0, &d1, &d2, &C.mg_g };
+                launch_b(1, fn_msg_gate_down_par, 8, 3, uT, 256, 1, 1, args_d);
+                CUdeviceptr f0 = L.mg_forget[0], f1 = L.mg_forget[1], f2 = L.mg_forget[2];
+                CUdeviceptr g0 = L.mg_gain[0],   g1 = L.mg_gain[1],   g2 = L.mg_gain[2];
+                void* args_u[] = { &attn_src, &C.msgs, &C.mg_g, &f0, &f1, &f2, &g0, &g1, &g2, &C.gated, &x3, &mb };
+                launch_b(1, fn_msg_gate_apply_par, 9, 3, uT, 256, 1, 1, args_u);
+                attn_src = C.gated;
+                n_attn_streams = 3;
+            }
+
+            const int xs_attn = n_attn_streams * HIDDEN;
+            {
+                CUdeviceptr nw0 = L.is_sliding ? L.in_norm : L.q_in_norm;
+                CUdeviceptr nw1 = L.is_sliding ? L.in_norm : L.k_in_norm;
+                CUdeviceptr nw2 = L.is_sliding ? L.in_norm : L.v_in_norm;
+                CUdeviceptr sg = L.sg_attn_in, q9 = L.Q_attn_in;
+                int xs = xs_attn, os = xs_attn;
+                float feps = eps;
+                void* args[] = { &attn_src, &nw0, &nw1, &nw2, &sg, &q9, &C.x_norm, &C.x_rot, &xs, &os, &feps };
+                launch_b(2, fn_rmsnorm_r51_2304, (uint32_t)n_attn_streams, uT, 1, 256, 1, 1, args);
+            }
+
+            if (L.has_eora) {
+                CUdeviceptr bw = L.q_eora_B;
+                int din = HIDDEN, xs = xs_attn;
+                void* args[] = { &bw, &C.x_norm, &C.eora_u, &din, &xs };
+                launch_b(3, fn_eora_b, 32, uT, 1, 128, 1, 1, args);
+            }
+
+            {
+                CUdeviceptr qp = L.q_pay, qs = L.q_sc, ogp = L.og_pay, ogs = L.og_sc;
+                CUdeviceptr rp = L.rel_pay, rs = L.rel_sc, kp = L.k_pay, ks = L.k_sc, vp = L.v_pay, vs = L.v_sc;
+                CUdeviceptr ea = L.has_eora ? L.q_eora_A : 0;
+                CUdeviceptr eu = L.has_eora ? C.eora_u : 0;
+                int shared_qkv = (n_attn_streams == 1) ? 1 : 0;
+                int xs = xs_attn;
+                int iT = T;
+                const uint32_t gy = (uT + DENSE_NT - 1) / DENSE_NT;
+                void* args_q[] = { &qp, &qs, &ogp, &ogs, &rp, &rs, &C.x_rot, &ea, &eu,
+                                   &C.q_raw, &C.og_raw, &C.rel_raw, &xs, &iT };
+                launch_b(4, fn_attn_q_batch, 13, gy, 1, 128, 1, 1, args_q);
+                void* args_kv[] = { &kp, &ks, &vp, &vs, &C.x_rot, &C.k_raw, &C.v_raw, &shared_qkv, &xs, &iT };
+                launch_b(4, L.kv_is_nf5 ? fn_attn_kv_batch_nf5 : fn_attn_kv_batch_nf4, 4, gy, 1, 128, 1, 1, args_kv);
+            }
+
+            {
+                int is_sl = L.is_sliding ? 1 : 0;
+                int kvm = (int)kv_mode;
+                int pb = pos_base, xs = xs_attn;
+                CUdeviceptr qns = L.q_norm_scale, rns = L.rel_norm_scale, rpr = L.rel_proj, sw = L.sink_w;
+                CUdeviceptr kcw = L.k_sconv_w, kdw = L.k_dyn_wp, vcw = L.v_sconv_w, vdw = L.v_dyn_wp;
+                float fqc = qk_clip, frc = rel_clip, feps = eps;
+                void* args[] = { &C.q_raw, &C.rel_raw, &C.k_raw, &C.v_raw, &C.x_norm,
+                                 &qns, &rns, &rpr, &sw, &kcw, &kdw, &vcw, &vdw,
+                                 &kv.k_sconv, &kv.v_sconv,
+                                 &C.q_ready, &C.rel_bias, &C.sink,
+                                 &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc,
+                                 &is_sl, &kvm, &pb, &xs, &fqc, &frc, &feps };
+                launch_b(5, fn_kv_prep_chunk, 40, uT, 1, 128, 1, 1, args);
+                int c1024 = 1024, iT = T, stride = 1024;
+                void* a_k[] = { &C.k_raw, &stride, &kv.k_sconv, &c1024, &iT };
+                launch_b(5, fn_sconv_state_commit, 4, 1, 1, 256, 1, 1, a_k);
+                void* a_v[] = { &C.v_raw, &stride, &kv.v_sconv, &c1024, &iT };
+                launch_b(5, fn_sconv_state_commit, 4, 1, 1, 256, 1, 1, a_v);
+            }
+
+            {
+                int win = L.is_sliding ? SLIDING_WINDOW : 0;
+                int cap = kv.cap;
+                int kvm = (int)kv_mode;
+                int pb = pos_base;
+                void* a1[] = { &C.q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc,
+                               &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc,
+                               &C.rel_bias, &C.part_out, &C.part_m, &C.part_l, &pb, &win, &cap, &kvm };
+                if (kv_mode != KV_FP16) {
+                    int iT = T;
+                    void* ab[] = { &C.q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc,
+                                   &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc,
+                                   &C.rel_bias, &C.part_out, &C.part_m, &C.part_l, &pb, &win, &cap, &kvm, &iT };
+                    launch_b(6, fn_gqa_batch1, 8, 16, (uint32_t)((pos_base % 16 + T + 15) / 16), 96, 1, 1, ab);
+                } else {
+                    launch_b(6, fn_gqa_chunk1, 8, 16, uT, 128, 1, 1, a1);
+                }
+                CUdeviceptr osg = L.sg_o_in;
+                CUdeviceptr oun = L.has_eora ? C.o_unrot : 0;
+                void* a2[] = { &C.part_out, &C.part_m, &C.part_l, &C.sink, &C.og_raw, &osg, &C.o_mid, &oun };
+                launch_b(6, fn_gqa_chunk2, 24, uT, 1, 128, 1, 1, a2);
+                int is_sl = L.is_sliding ? 1 : 0;
+                void* ac[] = { &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc,
+                               &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc, &is_sl, &cap, &kvm, &pb };
+                launch_b(5, fn_kv_commit_chunk, 8, uT, 1, 128, 1, 1, ac);
+            }
+
+            {
+                CUdeviceptr q3 = L.Q_o_in;
+                void* args[] = { &C.o_mid, &q3, &C.o_rot };
+                launch_b(7, fn_o_h8q3, 1, uT, 1, 128, 1, 1, args);
+            }
+            if (L.has_eora) {
+                CUdeviceptr bw = L.o_eora_B;
+                int din = 3072, xs = 3072;
+                void* args[] = { &bw, &C.o_unrot, &C.eora_u, &din, &xs };
+                launch_b(3, fn_eora_b, 32, uT, 1, 128, 1, 1, args);
+            }
+            {
+                CUdeviceptr op = L.o_pay, os = L.o_sc;
+                CUdeviceptr ea = L.has_eora ? L.o_eora_A : 0;
+                CUdeviceptr eu = L.has_eora ? C.eora_u : 0;
+                int iT = T;
+                void* args[] = { &op, &os, &C.o_rot, &ea, &eu, &C.o_out, &iT };
+                launch_b(7, fn_oproj_batch, 5, (uT + DENSE_NT - 1) / DENSE_NT, 1, 128, 1, 1, args);
+
+                int rep = ((l % 6) == 0) ? 1 : 0;
+                CUdeviceptr push_dst = rep ? stack_slot(stack_len) : 0;
+                CUdeviceptr pac = L.post_attn_conv;
+                int fused0 = 0;
+                void* a_c[] = { &C.o_out, &pac, &kv.o_sconv, &C.hidden, &C.resid, &push_dst, &rep, &fused0 };
+                launch_b(7, fn_sconv_resid_chunk, 9, uT, 1, 256, 1, 1, a_c);
+                int c2304 = 2304, stride = 2304;
+                void* a_s[] = { &C.o_out, &stride, &kv.o_sconv, &c2304, &iT };
+                launch_b(7, fn_sconv_state_commit, 9, 1, 1, 256, 1, 1, a_s);
+                if (rep) stack_len++;
+            }
+
+            CUdeviceptr ffn_in = C.attn_mix;
+            {
+                int n_st = stack_len, sstride = stack_stride, n_q = 1;
+                float feps = eps;
+                CUdeviceptr fq = L.ffn_res_q;
+                void* args[] = { &C.stack, &C.resid, &fq, &C.attn_mix, &n_st, &sstride, &n_q, &feps };
+                launch_b(1, fn_block_attn_res, 1, uT, 1, 256, 1, 1, args);
+            }
+            if (has_msg) {
+                int x3 = 0, mb = 3;
+                float feps = eps;
+                void* args_n[] = { &C.attn_mix, &C.msgs, &C.mg_xn, &C.mg_mn, &x3, &mb, &feps };
+                launch_b(1, fn_msg_gate_norm, 1, uT, 1, 256, 1, 1, args_n);
+                CUdeviceptr d0 = L.mg_down[3];
+                void* args_d[] = { &C.mg_xn, &C.mg_mn, &d0, &d0, &d0, &C.mg_g };
+                launch_b(1, fn_msg_gate_down_par, 8, 1, uT, 256, 1, 1, args_d);
+                CUdeviceptr f0 = L.mg_forget[3], g0 = L.mg_gain[3];
+                void* args_u[] = { &C.attn_mix, &C.msgs, &C.mg_g, &f0, &f0, &f0, &g0, &g0, &g0, &C.gated, &x3, &mb };
+                launch_b(1, fn_msg_gate_apply_par, 9, 1, uT, 256, 1, 1, args_u);
+                ffn_in = C.gated;
+            }
+            {
+                CUdeviceptr nw = L.post_attn_norm, sg = L.sg_gu, q9 = L.Q_gu;
+                int xs = HIDDEN, os = HIDDEN;
+                float feps = eps;
+                void* args[] = { &ffn_in, &nw, &nw, &nw, &sg, &q9, &C.x_norm, &C.x_rot, &xs, &os, &feps };
+                launch_b(2, fn_rmsnorm_r51_2304, 1, uT, 1, 256, 1, 1, args);
+            }
+            {
+                CUdeviceptr rw = L.router_w, rb = L.router_bias;
+                void* a_l[] = { &C.x_norm, &rw, &rb, &C.router_scores, &C.router_biased };
+                launch_b(8, fn_router_logits, 16, uT, 1, 256, 1, 1, a_l);
+                void* a_s[] = { &C.router_scores, &C.router_biased, &C.top8_ids, &C.top8_wts };
+                launch_b(8, fn_router_select, 1, uT, 1, 128, 1, 1, a_s);
+            }
+            {
+                CUdeviceptr gup = L.moe_gu_pay, gua = L.moe_gu_al, meta = L.moe_meta;
+                int iT = T, ntm = MOE_NT;
+                void* a_g[] = { &C.top8_ids, &iT, &ntm, &C.n_segs, &C.seg_info, &C.seg_entries };
+                launch_b(8, fn_moe_group, 1, 1, 1, 256, 1, 1, a_g);
+                void* args[] = { &gup, &gua, &meta, &C.n_segs, &C.seg_info, &C.seg_entries,
+                                 &C.x_rot, &W.exp_lut_i8, &C.moe_gu };
+                launch_b(9, fn_moe_gu_grouped, 9, (uint32_t)moe_max_segments(T), 1, 256, 1, 1, args);
+            }
+            {
+                CUdeviceptr dsg = L.sg_dn, dq9 = L.Q_dn;
+                void* args[] = { &C.moe_gu, &dsg, &dq9, &C.moe_dn_rot };
+                launch_b(10, fn_swiglu_r51_dn, 8, uT, 1, 128, 1, 1, args);
+            }
+            {
+                CUdeviceptr dnp = L.moe_dn_pay, dna = L.moe_dn_al, meta = L.moe_meta;
+                void* args[] = { &dnp, &dna, &meta, &C.n_segs, &C.seg_info, &C.seg_entries,
+                                 &C.moe_dn_rot, &W.exp_lut_i8, &C.moe_dn };
+                launch_b(11, fn_moe_dn_grouped, 9, (uint32_t)moe_max_segments(T), 1, 256, 1, 1, args);
+            }
+            {
+                void* a_w[] = { &C.moe_dn, &C.top8_wts, &C.moe_sum };
+                launch_b(11, fn_moe_wsum_chunk, 9, uT, 1, 256, 1, 1, a_w);
+                CUdeviceptr pmc = L.post_mlp_conv;
+                CUdeviceptr no_push = 0;
+                int rep0 = 0;
+                int fused1 = 1;
+                void* a_c[] = { &C.moe_sum, &pmc, &kv.mlp_sconv, &C.resid, &C.hidden, &no_push, &rep0, &fused1 };
+                launch_b(11, fn_sconv_resid_chunk, 9, uT, 1, 256, 1, 1, a_c);
+                int c2304 = 2304, iT = T, stride = 2304;
+                void* a_s[] = { &C.moe_sum, &stride, &kv.mlp_sconv, &c2304, &iT };
+                launch_b(11, fn_sconv_state_commit, 9, 1, 1, 256, 1, 1, a_s);
+            }
+        }
+
+        pos += T;
+        kv_tokens.insert(kv_tokens.end(), toks, toks + T);
+        cu.check(cu.cuMemsetD32Async(d_pos, (unsigned int)pos, 1, st), "chunk set d_pos");
+        if (!compute_head) return 0;
+
+        // ---- Head for the last token only (into the single-token scratch buffers) ----
+        {
+            CUdeviceptr last_stack = C.stack + (uint64_t)(T - 1) * HB;
+            CUdeviceptr last_hidden = C.hidden + (uint64_t)(T - 1) * HB;
+            int n_st = stack_len, sstride = stack_stride, n_q = 1;
+            float feps = eps;
+            void* args[] = { &last_stack, &last_hidden, &W.final_res_q, &d_attn_mix, &n_st, &sstride, &n_q, &feps };
+            launch_b(1, fn_block_attn_res, 1, 1, 1, 256, 1, 1, args);
+        }
+        {
+            int xs = HIDDEN, os = HIDDEN;
+            float feps = eps;
+            void* args[] = { &d_attn_mix, &W.final_norm_w, &W.final_norm_w, &W.final_norm_w,
+                             &W.head_sg, &W.head_Q, &d_x_norm, &d_x_rot, &xs, &os, &feps };
+            launch_b(2, fn_rmsnorm_r51_2304, 1, 1, 1, 256, 1, 1, args);
+        }
+        {
+            float sc = softcap;
+            void* a1[] = { &W.head_t1_pay, &W.head_t1_sc, &d_x_rot, &W.head_inv_perm, &d_logits, &sc };
+            launch_b(12, fn_lm_t1, 1024, 1, 1, 192, 1, 1, a1);
+            void* a2[] = { &W.head_t2_pay, &W.head_t2_sc, &d_x_rot, &W.head_inv_perm, &d_logits, &sc };
+            launch_b(12, fn_lm_t2, 2048, 1, 1, 192, 1, 1, a2);
+            int n3 = 101696;
+            void* a3[] = { &W.head_t3_pay, &W.head_t3_al, &d_x_rot, &W.vocab_lut_i8, &W.head_inv_perm, &d_logits, &n3, &sc };
+            launch_b(12, fn_lm_t3, 795, 1, 1, 128, 1, 1, a3);
+            int n0 = 58;
+            void* a0[] = { &W.head_t0_w, &d_x_norm, &W.head_inv_perm, &d_logits, &n0, &sc };
+            launch_b(12, fn_lm_t0, 58, 1, 1, 128, 1, 1, a0);
+        }
+        {
+            int vsz = VOCAB, nblks = 256;
+            CUdeviceptr no_pos = 0;
+            void* ag1[] = { &d_logits, &d_arg_vals, &d_arg_ids, &vsz };
+            launch_b(12, fn_argmax1, (uint32_t)nblks, 1, 1, 256, 1, 1, ag1);
+            void* ag2[] = { &d_arg_vals, &d_arg_ids, &d_arg_out_id, &d_arg_out_val, &no_pos, &nblks };
+            launch_b(12, fn_argmax2, 1, 1, 1, 256, 1, 1, ag2);
+        }
+        if (out_logits_cpu) {
+            cu.check(cu.cuMemcpyDtoHAsync_v2(out_logits_cpu, d_logits, VOCAB * sizeof(float), st), "logits DtoH");
+            cu.check(cu.cuStreamSynchronize(st), "logits sync");
+            uint32_t best = 0;
+            float bv = out_logits_cpu[0];
+            for (int i = 1; i < VOCAB; ++i) if (out_logits_cpu[i] > bv) { bv = out_logits_cpu[i]; best = (uint32_t)i; }
+            return best;
+        }
+        cu.check(cu.cuMemcpyDtoHAsync_v2(h_argmax_id, d_arg_out_id, sizeof(uint32_t), st), "argmax DtoH");
+        cu.check(cu.cuStreamSynchronize(st), "argmax sync");
+        return *h_argmax_id;
     }
 
     // Standard top-p / top-k / temperature sampler on CPU (runs only when temp > 0)

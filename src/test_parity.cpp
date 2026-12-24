@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cmath>
 #include "n2_engine.h"
 #include <chrono>
 #include <fstream>
@@ -35,6 +37,8 @@ int main(int argc, char** argv) {
         uint64_t cap_mib = 5350;
         int n_steps = 8;
         bool do_profile = false;
+        bool compare = false;
+        std::vector<uint32_t> chunks = { 64 };  // prefill chunk sizes; --compare checks each of them
         std::vector<uint32_t> prompt = { 200002 };
 
         for (int i = 1; i < argc; ++i) {
@@ -51,11 +55,70 @@ int main(int argc, char** argv) {
             else if (a == "--steps" && i + 1 < argc) n_steps = atoi(argv[++i]);
             else if (a == "--ids" && i + 1 < argc) prompt = parse_id_list(argv[++i]);
             else if (a == "--profile") do_profile = true;
+            else if (a == "--chunk" && i + 1 < argc) chunks = parse_id_list(argv[++i]);
+            else if (a == "--compare") compare = true;
         }
 
         Neutrino2Engine eng;
+        eng.prefill_chunk = (int)*std::max_element(chunks.begin(), chunks.end());
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights, ctx, kv, cap_mib, 0, false);
+        if (compare) {
+            // Token-by-token prefill vs chunked prefill: logits after the prompt and the greedy continuation.
+            auto run = [&](int ch, std::vector<float>& lg, std::vector<uint32_t>& gen, double& ms) {
+                eng.prefill_chunk = ch;
+                eng.reset_cache();
+                auto ta = std::chrono::steady_clock::now();
+                uint32_t t = eng.prefill(prompt, lg.data());
+                ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
+                gen.assign(1, t);
+                for (int s = 1; s < n_steps; ++s) { t = eng.forward_1tok(t, true, nullptr); gen.push_back(t); }
+            };
+            std::vector<float> l_ref(Neutrino2Engine::VOCAB), l_chk(Neutrino2Engine::VOCAB);
+            std::vector<uint32_t> g_ref, g_chk;
+            double ms_ref = 0, ms_chk = 0;
+            run(1, l_ref, g_ref, ms_ref);
+            const std::vector<uint32_t> full = prompt;
+            bool ok = true;
+            for (uint32_t chunk : chunks) {
+                prompt.assign(full.begin(), full.begin() + std::min<size_t>(full.size(), chunk));
+                run((int)chunk, l_chk, g_chk, ms_chk);  // warm-up: first-use kernel overheads
+                prompt = full;
+                run((int)chunk, l_chk, g_chk, ms_chk);
+                double maxd = 0.0, maxv = 0.0;
+                size_t arg_r = 0, arg_c = 0;
+                for (size_t i = 0; i < l_ref.size(); ++i) {
+                    maxd = std::max(maxd, (double)fabsf(l_ref[i] - l_chk[i]));
+                    maxv = std::max(maxv, (double)fabsf(l_ref[i]));
+                    if (l_ref[i] > l_ref[arg_r]) arg_r = i;
+                    if (l_chk[i] > l_chk[arg_c]) arg_c = i;
+                }
+                size_t same = 0;
+                while (same < g_ref.size() && same < g_chk.size() && g_ref[same] == g_chk[same]) ++same;
+                printf("[compare] prompt %zu tok | token-by-token %.1f ms (%.1f tok/s) | chunk %u: %.1f ms (%.1f tok/s, %.2fx)\n",
+                       prompt.size(), ms_ref, prompt.size() * 1000.0 / ms_ref, chunk, ms_chk,
+                       prompt.size() * 1000.0 / ms_chk, ms_ref / ms_chk);
+                printf("[compare] logits max |diff| = %.6g (max |logit| %.3g), argmax %zu vs %zu, greedy continuation identical for %zu/%zu tokens\n",
+                       maxd, maxv, arg_r, arg_c, same, g_ref.size());
+                ok = ok && maxd == 0.0 && same == g_ref.size();  // chunking must not change a single bit
+                if (!do_profile) continue;
+                Neutrino2Engine::StageProfile sp;
+                eng.gpu.cu.cuEventCreate(&sp.ev_a, CU_EVENT_DEFAULT);
+                eng.gpu.cu.cuEventCreate(&sp.ev_b, CU_EVENT_DEFAULT);
+                eng.reset_cache();
+                eng.prof = &sp;
+                eng.prefill(prompt, l_chk.data());
+                eng.prof = nullptr;
+                double tot = 0;
+                for (int b = 0; b < Neutrino2Engine::StageProfile::N; ++b) tot += sp.ms[b];
+                printf("[profile] chunk %u: %.2f ms GPU per prompt token |", chunk, tot / prompt.size());
+                for (int b = 0; b < Neutrino2Engine::StageProfile::N; ++b)
+                    if (sp.launches[b]) printf(" %s %.2f", Neutrino2Engine::StageProfile::NAMES[b], sp.ms[b] / prompt.size());
+                printf("\n");
+            }
+            printf("[compare] %s\n", ok ? "PASS" : "FAIL");
+            return ok ? 0 : 1;
+        }
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         printf("[parity] Loaded in %.2fs (peak VRAM=%.1f MiB / cap=%llu MiB)\n",
                load_s, eng.gpu.vram_peak / 1048576.0, (unsigned long long)cap_mib);
