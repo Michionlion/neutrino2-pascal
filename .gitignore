@@ -1,0 +1,19 @@
+# Build artifacts & local virtualenvs
+.venv/
+build/
+analysis/
+release/
+models/
+*.zip
+*.exe
+*.obj
+*.pdb
+*.cubin
+*.ptx
+*.weights
+*.weights.part
+tokenizer.json
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,339 @@
+#pragma once
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <stdexcept>
+#include <algorithm>
+
+// Minimal CUDA Driver API types (zero CUDA Toolkit headers needed at compile or runtime!)
+typedef int CUresult;
+typedef int CUdevice;
+typedef void* CUcontext;
+typedef void* CUmodule;
+typedef void* CUfunction;
+typedef void* CUstream;
+typedef void* CUevent;
+typedef void* CUgraph;
+typedef void* CUgraphExec;
+typedef void* CUgraphNode;
+typedef uint64_t CUdeviceptr;
+
+enum {
+    CUDA_SUCCESS = 0,
+    CU_STREAM_CAPTURE_MODE_GLOBAL = 0,
+    CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1,
+    CU_STREAM_CAPTURE_MODE_RELAXED = 2,
+    CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 1,
+    CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK = 8,
+    CU_DEVICE_ATTRIBUTE_WARP_SIZE = 10,
+    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75,
+    CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76,
+    CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE = 36,
+    CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH = 37,
+    CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY = 19,
+    CU_CTX_SCHED_AUTO = 0x00,
+    CU_CTX_SCHED_SPIN = 0x01,
+    CU_CTX_SCHED_YIELD = 0x02,
+    CU_CTX_MAP_HOST = 0x08,
+    CU_MEMHOSTALLOC_PORTABLE = 0x01,
+    CU_MEMHOSTALLOC_DEVICEMAP = 0x02,
+    CU_MEMHOSTALLOC_WRITECOMBINED = 0x04,
+    CU_STREAM_NON_BLOCKING = 0x01,
+    CU_EVENT_DEFAULT = 0x00,
+    CU_EVENT_DISABLE_TIMING = 0x02,
+};
+
+struct CudaDriver {
+    HMODULE dll = nullptr;
+
+    CUresult (*cuInit)(unsigned int) = nullptr;
+    CUresult (*cuDriverGetVersion)(int*) = nullptr;
+    CUresult (*cuDeviceGetCount)(int*) = nullptr;
+    CUresult (*cuDeviceGet)(CUdevice*, int) = nullptr;
+    CUresult (*cuDeviceGetName)(char*, int, CUdevice) = nullptr;
+    CUresult (*cuDeviceGetAttribute)(int*, int, CUdevice) = nullptr;
+    CUresult (*cuDeviceTotalMem_v2)(size_t*, CUdevice) = nullptr;
+    CUresult (*cuCtxCreate_v2)(CUcontext*, unsigned int, CUdevice) = nullptr;
+    CUresult (*cuCtxDestroy_v2)(CUcontext) = nullptr;
+    CUresult (*cuCtxSynchronize)() = nullptr;
+    CUresult (*cuMemGetInfo_v2)(size_t*, size_t*) = nullptr;
+    CUresult (*cuMemAlloc_v2)(CUdeviceptr*, size_t) = nullptr;
+    CUresult (*cuMemFree_v2)(CUdeviceptr) = nullptr;
+    CUresult (*cuMemHostAlloc)(void**, size_t, unsigned int) = nullptr;
+    CUresult (*cuMemFreeHost)(void*) = nullptr;
+    CUresult (*cuMemHostGetDevicePointer_v2)(CUdeviceptr*, void*, unsigned int) = nullptr;
+    CUresult (*cuMemcpyHtoD_v2)(CUdeviceptr, const void*, size_t) = nullptr;
+    CUresult (*cuMemcpyDtoH_v2)(void*, CUdeviceptr, size_t) = nullptr;
+    CUresult (*cuMemcpyDtoD_v2)(CUdeviceptr, CUdeviceptr, size_t) = nullptr;
+    CUresult (*cuMemcpyHtoDAsync_v2)(CUdeviceptr, const void*, size_t, CUstream) = nullptr;
+    CUresult (*cuMemcpyDtoHAsync_v2)(void*, CUdeviceptr, size_t, CUstream) = nullptr;
+    CUresult (*cuMemcpyDtoDAsync_v2)(CUdeviceptr, CUdeviceptr, size_t, CUstream) = nullptr;
+    CUresult (*cuMemsetD8_v2)(CUdeviceptr, unsigned char, size_t) = nullptr;
+    CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream) = nullptr;
+    CUresult (*cuMemsetD32_v2)(CUdeviceptr, unsigned int, size_t) = nullptr;
+    CUresult (*cuMemsetD32Async)(CUdeviceptr, unsigned int, size_t, CUstream) = nullptr;
+    CUresult (*cuModuleLoadData)(CUmodule*, const void*) = nullptr;
+    CUresult (*cuModuleLoadDataEx)(CUmodule*, const void*, unsigned int, int*, void**) = nullptr;
+    CUresult (*cuModuleUnload)(CUmodule) = nullptr;
+    CUresult (*cuModuleGetFunction)(CUfunction*, CUmodule, const char*) = nullptr;
+    CUresult (*cuLaunchKernel)(CUfunction,
+                               unsigned int, unsigned int, unsigned int,
+                               unsigned int, unsigned int, unsigned int,
+                               unsigned int, CUstream, void**, void**) = nullptr;
+    CUresult (*cuStreamCreate)(CUstream*, unsigned int) = nullptr;
+    CUresult (*cuStreamDestroy_v2)(CUstream) = nullptr;
+    CUresult (*cuStreamSynchronize)(CUstream) = nullptr;
+    CUresult (*cuEventCreate)(CUevent*, unsigned int) = nullptr;
+    CUresult (*cuEventDestroy_v2)(CUevent) = nullptr;
+    CUresult (*cuEventRecord)(CUevent, CUstream) = nullptr;
+    CUresult (*cuEventSynchronize)(CUevent) = nullptr;
+    CUresult (*cuEventElapsedTime)(float*, CUevent, CUevent) = nullptr;
+    CUresult (*cuGetErrorString)(CUresult, const char**) = nullptr;
+
+    // CUDA Graphs (Driver API 10.0+ — eliminates Windows WDDM kernel launch overhead!)
+    CUresult (*cuStreamBeginCapture_v2)(CUstream, int) = nullptr;
+    CUresult (*cuStreamEndCapture)(CUstream, CUgraph*) = nullptr;
+    CUresult (*cuGraphInstantiateWithFlags)(CUgraphExec*, CUgraph, unsigned long long) = nullptr;
+    CUresult (*cuGraphInstantiate_v2)(CUgraphExec*, CUgraph, CUgraphNode*, char*, size_t) = nullptr;
+    CUresult (*cuGraphLaunch)(CUgraphExec, CUstream) = nullptr;
+    CUresult (*cuGraphExecDestroy)(CUgraphExec) = nullptr;
+    CUresult (*cuGraphDestroy)(CUgraph) = nullptr;
+    bool has_graphs = false;
+
+    template<typename T>
+    void load_sym(T& fn, const char* name, bool optional = false) {
+        fn = reinterpret_cast<T>(GetProcAddress(dll, name));
+        if (!fn && !optional) {
+            throw std::runtime_error(std::string("Missing nvcuda.dll symbol: ") + name);
+        }
+    }
+
+    void init() {
+        if (dll) return;
+        dll = LoadLibraryA("nvcuda.dll");
+        if (!dll) {
+            throw std::runtime_error(
+                "Could not load nvcuda.dll. Please install/update your NVIDIA GeForce driver.");
+        }
+        load_sym(cuInit, "cuInit");
+        load_sym(cuDriverGetVersion, "cuDriverGetVersion");
+        load_sym(cuDeviceGetCount, "cuDeviceGetCount");
+        load_sym(cuDeviceGet, "cuDeviceGet");
+        load_sym(cuDeviceGetName, "cuDeviceGetName");
+        load_sym(cuDeviceGetAttribute, "cuDeviceGetAttribute");
+        load_sym(cuDeviceTotalMem_v2, "cuDeviceTotalMem_v2");
+        load_sym(cuCtxCreate_v2, "cuCtxCreate_v2");
+        load_sym(cuCtxDestroy_v2, "cuCtxDestroy_v2");
+        load_sym(cuCtxSynchronize, "cuCtxSynchronize");
+        load_sym(cuMemGetInfo_v2, "cuMemGetInfo_v2");
+        load_sym(cuMemAlloc_v2, "cuMemAlloc_v2");
+        load_sym(cuMemFree_v2, "cuMemFree_v2");
+        load_sym(cuMemHostAlloc, "cuMemHostAlloc");
+        load_sym(cuMemFreeHost, "cuMemFreeHost");
+        load_sym(cuMemHostGetDevicePointer_v2, "cuMemHostGetDevicePointer_v2");
+        load_sym(cuMemcpyHtoD_v2, "cuMemcpyHtoD_v2");
+        load_sym(cuMemcpyDtoH_v2, "cuMemcpyDtoH_v2");
+        load_sym(cuMemcpyDtoD_v2, "cuMemcpyDtoD_v2");
+        load_sym(cuMemcpyHtoDAsync_v2, "cuMemcpyHtoDAsync_v2");
+        load_sym(cuMemcpyDtoHAsync_v2, "cuMemcpyDtoHAsync_v2");
+        load_sym(cuMemcpyDtoDAsync_v2, "cuMemcpyDtoDAsync_v2");
+        load_sym(cuMemsetD8_v2, "cuMemsetD8_v2");
+        load_sym(cuMemsetD8Async, "cuMemsetD8Async");
+        load_sym(cuMemsetD32_v2, "cuMemsetD32_v2");
+        load_sym(cuMemsetD32Async, "cuMemsetD32Async");
+        load_sym(cuModuleLoadData, "cuModuleLoadData");
+        load_sym(cuModuleLoadDataEx, "cuModuleLoadDataEx", true);
+        load_sym(cuModuleUnload, "cuModuleUnload");
+        load_sym(cuModuleGetFunction, "cuModuleGetFunction");
+        load_sym(cuLaunchKernel, "cuLaunchKernel");
+        load_sym(cuStreamCreate, "cuStreamCreate");
+        load_sym(cuStreamDestroy_v2, "cuStreamDestroy_v2");
+        load_sym(cuStreamSynchronize, "cuStreamSynchronize");
+        load_sym(cuEventCreate, "cuEventCreate");
+        load_sym(cuEventDestroy_v2, "cuEventDestroy_v2");
+        load_sym(cuEventRecord, "cuEventRecord");
+        load_sym(cuEventSynchronize, "cuEventSynchronize");
+        load_sym(cuEventElapsedTime, "cuEventElapsedTime");
+        load_sym(cuGetErrorString, "cuGetErrorString", true);
+
+        load_sym(cuStreamBeginCapture_v2, "cuStreamBeginCapture_v2", true);
+        load_sym(cuStreamEndCapture, "cuStreamEndCapture", true);
+        load_sym(cuGraphInstantiateWithFlags, "cuGraphInstantiateWithFlags", true);
+        load_sym(cuGraphInstantiate_v2, "cuGraphInstantiate_v2", true);
+        load_sym(cuGraphLaunch, "cuGraphLaunch", true);
+        load_sym(cuGraphExecDestroy, "cuGraphExecDestroy", true);
+        load_sym(cuGraphDestroy, "cuGraphDestroy", true);
+        has_graphs = (cuStreamBeginCapture_v2 && cuStreamEndCapture && cuGraphLaunch &&
+                      cuGraphExecDestroy && cuGraphDestroy &&
+                      (cuGraphInstantiateWithFlags || cuGraphInstantiate_v2));
+
+        check(cuInit(0), "cuInit");
+    }
+
+    void check(CUresult rc, const char* what) const {
+        if (rc != CUDA_SUCCESS) {
+            const char* msg = "unknown CUDA error";
+            if (cuGetErrorString) cuGetErrorString(rc, &msg);
+            char buf[512];
+            snprintf(buf, sizeof(buf), "CUDA error in %s: %s (code %d)", what, msg ? msg : "?", rc);
+            throw std::runtime_error(buf);
+        }
+    }
+};
+
+struct GpuInfo {
+    int device_index = 0;
+    std::string name;
+    int cc_major = 0;
+    int cc_minor = 0;
+    int sm_count = 0;
+    int driver_version = 0;
+    size_t total_vram = 0;
+    size_t free_vram = 0;
+    double est_bw_gbs = 0.0;
+};
+
+struct GpuContext {
+    CudaDriver cu;
+    CUdevice dev = 0;
+    CUcontext ctx = nullptr;
+    CUstream stream = nullptr;
+    CUmodule mod = nullptr;
+    GpuInfo info;
+
+    // Strict VRAM budget enforcement (for GTX 1060 6GB mobile guarantee & 4070 Ti simulation!)
+    uint64_t vram_cap_bytes = 0;       // 0 = unlimited
+    uint64_t vram_allocated = 0;
+    uint64_t vram_peak = 0;
+    uint64_t host_pinned_allocated = 0;
+
+    struct AllocRec { CUdeviceptr ptr; size_t sz; std::string tag; };
+    struct HostRec { void* host; CUdeviceptr dev; size_t sz; std::string tag; };
+    std::vector<AllocRec> allocs;
+    std::vector<HostRec> host_allocs;
+
+    void init(int dev_idx = 0, uint64_t cap_mib = 0) {
+        cu.init();
+        int count = 0;
+        cu.check(cu.cuDeviceGetCount(&count), "cuDeviceGetCount");
+        if (count <= 0) throw std::runtime_error("No NVIDIA CUDA GPU detected.");
+        if (dev_idx >= count) dev_idx = 0;
+
+        info.device_index = dev_idx;
+        cu.check(cu.cuDriverGetVersion(&info.driver_version), "cuDriverGetVersion");
+        cu.check(cu.cuDeviceGet(&dev, dev_idx), "cuDeviceGet");
+        char name_buf[256] = {};
+        cu.check(cu.cuDeviceGetName(name_buf, sizeof(name_buf), dev), "cuDeviceGetName");
+        info.name = name_buf;
+        cu.check(cu.cuDeviceGetAttribute(&info.cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "cc_major");
+        cu.check(cu.cuDeviceGetAttribute(&info.cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev), "cc_minor");
+        cu.check(cu.cuDeviceGetAttribute(&info.sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev), "sm_count");
+        cu.check(cu.cuDeviceTotalMem_v2(&info.total_vram, dev), "cuDeviceTotalMem");
+
+        int mem_khz = 0, bus_bits = 0;
+        cu.cuDeviceGetAttribute(&mem_khz, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, dev);
+        cu.cuDeviceGetAttribute(&bus_bits, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, dev);
+        if (mem_khz > 0 && bus_bits > 0) {
+            info.est_bw_gbs = (double)mem_khz * 1e3 * 2.0 * ((double)bus_bits / 8.0) / 1e9;
+        }
+
+        cu.check(cu.cuCtxCreate_v2(&ctx, CU_CTX_SCHED_AUTO | CU_CTX_MAP_HOST, dev), "cuCtxCreate");
+        cu.check(cu.cuMemGetInfo_v2(&info.free_vram, &info.total_vram), "cuMemGetInfo");
+        cu.check(cu.cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
+
+        if (cap_mib > 0) {
+            vram_cap_bytes = cap_mib * 1024ULL * 1024ULL;
+        } else if (info.total_vram <= 6500ULL * 1024ULL * 1024ULL) {
+            // Auto-enforce safe 6GB mobile floor: leave ~350 MiB headroom below currently free VRAM
+            size_t safe = info.free_vram > (350ULL << 20) ? (info.free_vram - (350ULL << 20)) : (5200ULL << 20);
+            vram_cap_bytes = std::min<uint64_t>(safe, 5450ULL << 20);
+        }
+    }
+
+    void load_module(const unsigned char* cubin, size_t cubin_sz,
+                     const unsigned char* ptx, size_t ptx_sz) {
+        // On Pascal sm_61 (GTX 1060 / 1070 / 1080 / Titan X), load native CUBIN directly (0 ms JIT!)
+        // On newer GPUs (sm_70..sm_120, e.g., RTX 4070 Ti), JIT from embedded compute_61 PTX!
+        if (info.cc_major == 6 && info.cc_minor == 1 && cubin && cubin_sz > 0) {
+            CUresult rc = cu.cuModuleLoadData(&mod, cubin);
+            if (rc == CUDA_SUCCESS) return;
+        }
+        if (ptx && ptx_sz > 0) {
+            // Ensure null-terminated PTX string
+            std::vector<char> ptx_buf(ptx_sz + 1, 0);
+            memcpy(ptx_buf.data(), ptx, ptx_sz);
+            cu.check(cu.cuModuleLoadData(&mod, ptx_buf.data()), "cuModuleLoadData(PTX)");
+            return;
+        }
+        throw std::runtime_error("Failed to load embedded CUDA sm_61 module.");
+    }
+
+    CUfunction get_fn(const char* name) {
+        CUfunction fn = nullptr;
+        cu.check(cu.cuModuleGetFunction(&fn, mod, name), name);
+        return fn;
+    }
+
+    bool can_alloc(size_t bytes) const {
+        if (vram_cap_bytes == 0) return true;
+        return (vram_allocated + bytes) <= vram_cap_bytes;
+    }
+
+    CUdeviceptr alloc(size_t bytes, const char* tag = "buf") {
+        if (bytes == 0) bytes = 256;
+        // Align to 256 bytes
+        bytes = (bytes + 255ULL) & ~255ULL;
+        if (vram_cap_bytes > 0 && (vram_allocated + bytes) > vram_cap_bytes) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                "VRAM budget exceeded allocating %s (%.1f MiB): used=%.1f MiB + req=%.1f MiB > cap=%.1f MiB",
+                tag, bytes / 1048576.0, vram_allocated / 1048576.0, bytes / 1048576.0,
+                vram_cap_bytes / 1048576.0);
+            throw std::runtime_error(msg);
+        }
+        CUdeviceptr p = 0;
+        cu.check(cu.cuMemAlloc_v2(&p, bytes), tag);
+        vram_allocated += bytes;
+        if (vram_allocated > vram_peak) vram_peak = vram_allocated;
+        allocs.push_back({p, bytes, tag});
+        return p;
+    }
+
+    // Zero-copy pinned host memory mapped into GPU address space (for graceful overflow on cluttered 6GB laptops!)
+    CUdeviceptr alloc_mapped_host(size_t bytes, void** out_host, const char* tag = "host_map") {
+        if (bytes == 0) bytes = 256;
+        bytes = (bytes + 255ULL) & ~255ULL;
+        void* hptr = nullptr;
+        cu.check(cu.cuMemHostAlloc(&hptr, bytes, CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE), tag);
+        CUdeviceptr dptr = 0;
+        cu.check(cu.cuMemHostGetDevicePointer_v2(&dptr, hptr, 0), "cuMemHostGetDevicePointer");
+        host_pinned_allocated += bytes;
+        host_allocs.push_back({hptr, dptr, bytes, tag});
+        if (out_host) *out_host = hptr;
+        return dptr;
+    }
+
+    void free_all() {
+        if (!ctx) return;
+        cu.cuStreamSynchronize(stream);
+        for (auto& a : allocs) cu.cuMemFree_v2(a.ptr);
+        allocs.clear();
+        for (auto& h : host_allocs) cu.cuMemFreeHost(h.host);
+        host_allocs.clear();
+        vram_allocated = 0;
+        host_pinned_allocated = 0;
+        if (mod) { cu.cuModuleUnload(mod); mod = nullptr; }
+        if (stream) { cu.cuStreamDestroy_v2(stream); stream = nullptr; }
+        cu.cuCtxDestroy_v2(ctx);
+        ctx = nullptr;
+    }
+
+    ~GpuContext() { free_all(); }
+};

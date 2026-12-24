@@ -1,0 +1,129 @@
+#include "n2_engine.h"
+#include <chrono>
+#include <fstream>
+#include <sstream>
+
+static std::vector<uint32_t> parse_id_list(const std::string& s) {
+    std::vector<uint32_t> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] < '0' || s[i] > '9')) i++;
+        if (i >= s.size()) break;
+        uint32_t v = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            v = v * 10 + (uint32_t)(s[i] - '0');
+            i++;
+        }
+        out.push_back(v);
+    }
+    return out;
+}
+
+int main(int argc, char** argv) {
+    try {
+        const char* up = getenv("USERPROFILE");
+        std::string weights = up ? (std::string(up) + "\\.fermion\\models\\neutrino-2-mac.weights")
+                                 : "models\\neutrino-2-mac.weights";
+        KvMode kv = KV_FP16;
+        int ctx = 4096;
+        uint64_t cap_mib = 5350;
+        int n_steps = 8;
+        bool do_profile = false;
+        std::vector<uint32_t> prompt = { 200002 };
+
+        for (int i = 1; i < argc; ++i) {
+            std::string a = argv[i];
+            if (a == "--weights" && i + 1 < argc) weights = argv[++i];
+            else if (a == "--kv" && i + 1 < argc) {
+                std::string k = argv[++i];
+                if (k == "fp16") kv = KV_FP16;
+                else if (k == "q8") kv = KV_Q8;
+                else if (k == "q4") kv = KV_Q4;
+            }
+            else if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
+            else if (a == "--cap" && i + 1 < argc) cap_mib = strtoull(argv[++i], nullptr, 10);
+            else if (a == "--steps" && i + 1 < argc) n_steps = atoi(argv[++i]);
+            else if (a == "--ids" && i + 1 < argc) prompt = parse_id_list(argv[++i]);
+            else if (a == "--profile") do_profile = true;
+        }
+
+        Neutrino2Engine eng;
+        auto t0 = std::chrono::steady_clock::now();
+        eng.init(weights, ctx, kv, cap_mib, 0, false);
+        double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        printf("[parity] Loaded in %.2fs (peak VRAM=%.1f MiB / cap=%llu MiB)\n",
+               load_s, eng.gpu.vram_peak / 1048576.0, (unsigned long long)cap_mib);
+
+        std::vector<float> logits(Neutrino2Engine::VOCAB);
+        auto tp0 = std::chrono::steady_clock::now();
+        uint32_t tok = eng.prefill(prompt, logits.data());
+        double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+
+        // Top-5 logits after prefill
+        std::vector<std::pair<float, uint32_t>> top(logits.size());
+        for (size_t i = 0; i < logits.size(); ++i) top[i] = { logits[i], (uint32_t)i };
+        std::partial_sort(top.begin(), top.begin() + 5, top.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        printf("[parity] Prefill %zu tok in %.2f ms (%.1f tok/s). Top-5:\n",
+               prompt.size(), pf_ms, prompt.size() * 1000.0 / pf_ms);
+        for (int i = 0; i < 5; ++i) {
+            printf("  #%d: id=%u logit=%.5f\n", i + 1, top[i].second, top[i].first);
+        }
+
+        std::vector<uint32_t> gen;
+        gen.push_back(tok);
+        auto td0 = std::chrono::steady_clock::now();
+        for (int s = 1; s < n_steps; ++s) {
+            tok = eng.forward_1tok(tok, true, nullptr);
+            gen.push_back(tok);
+        }
+        double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        printf("[parity] Generated (%d tok): [", (int)gen.size());
+        for (size_t i = 0; i < gen.size(); ++i) printf("%s%u", i ? ", " : "", gen[i]);
+        printf("]\n");
+        if (n_steps > 1) {
+            double tps = (n_steps - 1) * 1000.0 / dec_ms;
+            printf("[speed] 4070 Ti decode: %.2f ms/tok (%.1f tok/s) | Est GTX 1060 (192 GB/s): ~%.1f tok/s\n",
+                   dec_ms / (n_steps - 1), tps, tps * (192.0 / 504.0));
+        }
+
+        if (do_profile) {
+            // 1. Measure unprofiled wall-clock over 32 tokens after warmup
+            for (int i = 0; i < 4; ++i) tok = eng.forward_1tok(tok, true, nullptr);
+            auto tw0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 32; ++i) tok = eng.forward_1tok(tok, true, nullptr);
+            double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count() / 32.0;
+
+            // 2. Measure per-kernel GPU time over 5 steps
+            Neutrino2Engine::StageProfile sp;
+            eng.gpu.cu.cuEventCreate(&sp.ev_a, CU_EVENT_DEFAULT);
+            eng.gpu.cu.cuEventCreate(&sp.ev_b, CU_EVENT_DEFAULT);
+            eng.prof = &sp;
+            for (int i = 0; i < 5; ++i) tok = eng.forward_1tok(tok, true, nullptr);
+            eng.prof = nullptr;
+            eng.gpu.cu.cuEventDestroy_v2(sp.ev_a);
+            eng.gpu.cu.cuEventDestroy_v2(sp.ev_b);
+
+            double gpu_sum = 0.0;
+            int tot_l = 0;
+            for (int b = 0; b < Neutrino2Engine::StageProfile::N; ++b) {
+                gpu_sum += sp.ms[b] / sp.steps;
+                tot_l += sp.launches[b] / sp.steps;
+            }
+            printf("\n[profile] Wall=%.2f ms/tok (%.1f tok/s) | Pure GPU sum=%.2f ms/tok | WDDM/Launch gap=%.2f ms/tok (%d launches/tok)\n",
+                   wall_ms, 1000.0 / wall_ms, gpu_sum, wall_ms - gpu_sum, tot_l);
+            for (int b = 0; b < Neutrino2Engine::StageProfile::N; ++b) {
+                double m = sp.ms[b] / sp.steps;
+                int nl = sp.launches[b] / sp.steps;
+                if (nl > 0) {
+                    printf("  %-14s : %6.3f ms (%5.1f%%)  [%3d launches, %5.1f us/launch]\n",
+                           Neutrino2Engine::StageProfile::NAMES[b], m, 100.0 * m / gpu_sum, nl, m * 1000.0 / nl);
+                }
+            }
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        fprintf(stderr, "FATAL: %s\n", e.what());
+        return 1;
+    }
+}
