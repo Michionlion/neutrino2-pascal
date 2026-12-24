@@ -21,9 +21,15 @@ static std::vector<uint32_t> parse_id_list(const std::string& s) {
 
 int main(int argc, char** argv) {
     try {
+#ifdef _WIN32
         const char* up = getenv("USERPROFILE");
         std::string weights = up ? (std::string(up) + "\\.fermion\\models\\neutrino-2-mac.weights")
                                  : "models\\neutrino-2-mac.weights";
+#else
+        const char* hm = getenv("HOME");
+        std::string weights = hm ? (std::string(hm) + "/.fermion/models/neutrino-2-mac.weights")
+                                 : "models/neutrino-2-mac.weights";
+#endif
         KvMode kv = KV_FP16;
         int ctx = 4096;
         uint64_t cap_mib = 5350;

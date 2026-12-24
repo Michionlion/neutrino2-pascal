@@ -11,15 +11,29 @@
 #include <random>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <unistd.h>
+#include <limits.h>
+#endif
 
 namespace fs = std::filesystem;
 
 static constexpr const char* APP_VERSION = "1.0.0";
 
 static std::string get_exe_dir() {
+#ifdef _WIN32
     char buf[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, buf, MAX_PATH);
     return fs::path(buf).parent_path().string();
+#else
+    char buf[PATH_MAX] = {};
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return fs::path(buf).parent_path().string();
+    }
+    return ".";
+#endif
 }
 
 static std::string find_file(const std::string& explicit_path, const std::vector<std::string>& candidates) {
@@ -191,12 +205,14 @@ static void run_bench(Neutrino2Engine& eng) {
 }
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
     // Enable ANSI colors on Windows 10/11 console
     HANDLE hOut = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD dwMode = 0;
     if (GetConsoleMode(hOut, &dwMode)) SetConsoleMode(hOut, dwMode | 0x0004);
+#endif
 
     try {
         std::string mode = "serve";
@@ -241,17 +257,21 @@ int main(int argc, char** argv) {
             else if (a == "--max-tokens" && i + 1 < argc) max_tokens = atoi(argv[++i]);
         }
 
-        std::string exe_dir = get_exe_dir();
+        fs::path exe_dir(get_exe_dir());
+#ifdef _WIN32
         const char* home_env = getenv("USERPROFILE");
-        std::string home_dir = home_env ? std::string(home_env) : "";
+#else
+        const char* home_env = getenv("HOME");
+#endif
+        fs::path home_dir = home_env ? fs::path(home_env) : fs::path();
 
         // Locate tokenizer.json
         tok_path = find_file(tok_path, {
-            exe_dir + "\\tokenizer.json",
+            (exe_dir / "tokenizer.json").string(),
             "tokenizer.json",
-            exe_dir + "\\models\\tokenizer.json",
-            home_dir + "\\.fermion\\models\\tokenizer.json",
-            exe_dir + "\\..\\.venv\\Lib\\site-packages\\fermion\\_neutrino2\\tokenizer\\tokenizer.json"
+            (exe_dir / "models" / "tokenizer.json").string(),
+            home_dir.empty() ? "" : (home_dir / ".fermion" / "models" / "tokenizer.json").string(),
+            (exe_dir.parent_path() / ".venv" / "Lib" / "site-packages" / "fermion" / "_neutrino2" / "tokenizer" / "tokenizer.json").string()
         });
 
         if (mode == "encode") {
@@ -268,14 +288,13 @@ int main(int argc, char** argv) {
         print_banner();
 
         // Locate or auto-download neutrino-2-mac.weights
-        std::string default_dl_dir = exe_dir + "\\models";
-        std::string default_dl_path = default_dl_dir + "\\neutrino-2-mac.weights";
+        std::string default_dl_path = (exe_dir / "models" / "neutrino-2-mac.weights").string();
         weights_path = find_file(weights_path, {
             default_dl_path,
-            exe_dir + "\\neutrino-2-mac.weights",
-            "models\\neutrino-2-mac.weights",
+            (exe_dir / "neutrino-2-mac.weights").string(),
+            (fs::path("models") / "neutrino-2-mac.weights").string(),
             "neutrino-2-mac.weights",
-            home_dir + "\\.fermion\\models\\neutrino-2-mac.weights"
+            home_dir.empty() ? "" : (home_dir / ".fermion" / "models" / "neutrino-2-mac.weights").string()
         });
 
         if (weights_path.empty() || mode == "download") {

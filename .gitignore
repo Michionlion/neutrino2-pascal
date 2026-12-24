@@ -3,8 +3,10 @@
 build/
 analysis/
 release/
+release-linux/
 models/
 *.zip
+*.tar.gz
 *.exe
 *.obj
 *.pdb

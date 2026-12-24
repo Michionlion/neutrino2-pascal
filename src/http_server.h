@@ -1,10 +1,27 @@
 #pragma once
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
+using NetSocket = SOCKET;
+static constexpr NetSocket BAD_SOCKET = INVALID_SOCKET;
+static inline void close_net_socket(NetSocket s) { closesocket(s); }
+static constexpr int SEND_FLAGS = 0;
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include <signal.h>
+using NetSocket = int;
+static constexpr NetSocket BAD_SOCKET = -1;
+static inline void close_net_socket(NetSocket s) { close(s); }
+static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
+#endif
 #include "n2_engine.h"
 #include "bpe_tokenizer.h"
 #include <atomic>
@@ -305,16 +322,16 @@ struct HttpServer {
     // Prefix KV cache tracking: if new prompt starts with exact previous tokens, reuse KV!
     std::vector<uint32_t> cached_tokens;
 
-    static void send_all(SOCKET s, const char* data, size_t len) {
+    static void send_all(NetSocket s, const char* data, size_t len) {
         size_t sent = 0;
         while (sent < len) {
-            int n = send(s, data + sent, (int)std::min<size_t>(len - sent, 65536), 0);
+            int n = (int)send(s, data + sent, (int)std::min<size_t>(len - sent, 65536), SEND_FLAGS);
             if (n <= 0) break;
             sent += (size_t)n;
         }
     }
 
-    static void send_http(SOCKET s, const char* status, const char* ctype, const std::string& body) {
+    static void send_http(NetSocket s, const char* status, const char* ctype, const std::string& body) {
         std::ostringstream oss;
         oss << "HTTP/1.1 " << status << "\r\n"
             << "Content-Type: " << ctype << "\r\n"
@@ -327,14 +344,14 @@ struct HttpServer {
         send_all(s, body.data(), body.size());
     }
 
-    void handle_client(SOCKET cs) {
+    void handle_client(NetSocket cs) {
         std::string req;
         req.reserve(8192);
         char buf[4096];
         size_t hdr_end = std::string::npos;
         size_t content_len = 0;
         while (true) {
-            int n = recv(cs, buf, sizeof(buf), 0);
+            int n = (int)recv(cs, buf, sizeof(buf), 0);
             if (n <= 0) break;
             req.append(buf, n);
             if (hdr_end == std::string::npos) {
@@ -349,7 +366,7 @@ struct HttpServer {
             }
             if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
         }
-        if (hdr_end == std::string::npos) { closesocket(cs); return; }
+        if (hdr_end == std::string::npos) { close_net_socket(cs); return; }
 
         std::string first_line = req.substr(0, req.find("\r\n"));
         std::string method, path;
@@ -361,11 +378,11 @@ struct HttpServer {
 
         if (method == "OPTIONS") {
             send_http(cs, "204 No Content", "text/plain", "");
-            closesocket(cs); return;
+            close_net_socket(cs); return;
         }
         if (method == "GET" && (path == "/" || path == "/index.html")) {
             send_http(cs, "200 OK", "text/html; charset=utf-8", EMBEDDED_WEB_UI);
-            closesocket(cs); return;
+            close_net_socket(cs); return;
         }
         if (method == "GET" && path == "/health") {
             const char* kvl = (eng.kv_mode == KV_FP16) ? "fp16" : (eng.kv_mode == KV_Q8 ? "q8" : "q4");
@@ -379,23 +396,23 @@ struct HttpServer {
                 eng.gpu.info.total_vram / 1048576.0,
                 kvl, eng.max_seq);
             send_http(cs, "200 OK", "application/json", j);
-            closesocket(cs); return;
+            close_net_socket(cs); return;
         }
         if (method == "GET" && path == "/v1/models") {
             send_http(cs, "200 OK", "application/json",
                 "{\"object\":\"list\",\"data\":[{\"id\":\"neutrino-2\",\"object\":\"model\",\"owned_by\":\"fermion-research\"}]}");
-            closesocket(cs); return;
+            close_net_socket(cs); return;
         }
         if (method == "POST" && path == "/v1/chat/completions") {
             handle_chat_completion(cs, body);
-            closesocket(cs); return;
+            close_net_socket(cs); return;
         }
 
         send_http(cs, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
-        closesocket(cs);
+        close_net_socket(cs);
     }
 
-    void handle_chat_completion(SOCKET cs, const std::string& body) {
+    void handle_chat_completion(NetSocket cs, const std::string& body) {
         std::lock_guard<std::mutex> lock(mu);
 
         auto msgs = JsonUtil::extract_messages(body);
@@ -505,11 +522,15 @@ struct HttpServer {
 
     void run(int bind_port, bool open_browser) {
         port = bind_port;
+#ifdef _WIN32
         WSADATA wsa;
         if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) throw std::runtime_error("WSAStartup failed");
+#else
+        signal(SIGPIPE, SIG_IGN);
+#endif
 
-        SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-        if (srv == INVALID_SOCKET) throw std::runtime_error("socket() failed");
+        NetSocket srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (srv == BAD_SOCKET) throw std::runtime_error("socket() failed");
         int opt = 1;
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
 
@@ -518,7 +539,7 @@ struct HttpServer {
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         addr.sin_port = htons((uint16_t)port);
         if (bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0) {
-            closesocket(srv);
+            close_net_socket(srv);
             throw std::runtime_error("Could not bind port " + std::to_string(port) + " (already in use?)");
         }
         listen(srv, 16);
@@ -533,12 +554,22 @@ struct HttpServer {
 
         if (open_browser) {
             std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
+#ifdef _WIN32
             ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
+            if (getenv("DISPLAY") || getenv("WAYLAND_DISPLAY")) {
+                pid_t pid = fork();
+                if (pid == 0) {
+                    execlp("xdg-open", "xdg-open", url.c_str(), (char*)nullptr);
+                    _exit(127);
+                }
+            }
+#endif
         }
 
         while (true) {
-            SOCKET cs = accept(srv, nullptr, nullptr);
-            if (cs == INVALID_SOCKET) continue;
+            NetSocket cs = accept(srv, nullptr, nullptr);
+            if (cs == BAD_SOCKET) continue;
             std::thread([this, cs]() { handle_client(cs); }).detach();
         }
     }

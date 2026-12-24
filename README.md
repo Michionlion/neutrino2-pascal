@@ -1,6 +1,6 @@
 # Neutrino-2 Pascal (`sm_61`) — Standalone CUDA Engine for GTX 1060 6GB Mobile
 
-A zero-dependency native Windows CUDA inference engine for **[Fermion Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)** (26.4B MoE looped architecture), written from scratch in C++20 + CUDA Driver API and heavily optimized for **NVIDIA GeForce GTX 1060 6GB Mobile** (`GP106`, Pascal `sm_61`, 192 GB/s GDDR5, 6,144 MiB VRAM) — and forward-compatible with all newer NVIDIA GPUs (GTX 10-series through RTX 50-series) via embedded `compute_61` PTX.
+A zero-dependency native **Windows & Linux** CUDA inference engine for **[Fermion Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)** (26.4B MoE looped architecture), written from scratch in C++20 + CUDA Driver API and heavily optimized for **NVIDIA GeForce GTX 1060 6GB Mobile** (`GP106`, Pascal `sm_61`, 192 GB/s GDDR5, 6,144 MiB VRAM) — and forward-compatible with all newer NVIDIA GPUs (GTX 10-series through RTX 50-series) via embedded `compute_61` PTX.
 
 > **Powered by Neutrino, Fermion Research.**  
 > Engine source code is MIT-licensed ([LICENSE](LICENSE)). Neutrino-2 model weights and tokenizer are governed by the Fermion Community License 1.1 ([MODEL_LICENSE.md](MODEL_LICENSE.md), [NOTICE](NOTICE)).
@@ -9,18 +9,29 @@ A zero-dependency native Windows CUDA inference engine for **[Fermion Neutrino-2
 
 ## Download & Run (Zero Installs)
 
+### Windows x64
 1. Download **`neutrino2-pascal-gtx1060-win64.zip`** (~4.5 MiB) from the [latest GitHub Release](https://github.com/jan-bures/neutrino2-pascal/releases/latest).
 2. Extract anywhere (e.g., `C:\Neutrino2\`).
-3. Double-click **`Start-Neutrino2.bat`**.
-   - **No CUDA Toolkit**, **no Python**, and **no VC++ Redistributable** required (statically linked `/MT`; only links 5 standard Windows OS DLLs and dynamically loads `nvcuda.dll` from your GeForce driver).
-   - On first launch, press **Enter** to auto-download `neutrino-2-mac.weights` (4.51 GiB, resumable) directly from HuggingFace into `models\`.
-   - Opens the built-in dark-mode Web Chat UI at `http://127.0.0.1:8080/` and exposes an OpenAI-compatible API at `/v1/chat/completions`.
+3. Double-click **`Start-Neutrino2.bat`** (`Q8_0@16K`, ~4.73 GiB VRAM) or **`Start-Neutrino2-32K.bat`** (`Q4_0@32K`, ~4.75 GiB VRAM).
+   - **No CUDA Toolkit**, **no Python**, and **no VC++ Redistributable** required (statically linked `/MT`; dynamically loads `nvcuda.dll` from your GeForce driver).
+
+### Linux x64 (glibc >= 2.35 — Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch, WSL2)
+1. Download **`neutrino2-pascal-gtx1060-linux-x64.tar.gz`** (~4.4 MiB) from the [latest GitHub Release](https://github.com/jan-bures/neutrino2-pascal/releases/latest).
+2. Extract and run:
+   ```bash
+   tar -xzf neutrino2-pascal-gtx1060-linux-x64.tar.gz
+   cd Neutrino2-GTX1060-Linux
+   ./start-neutrino2.sh
+   ```
+   - **No CUDA Toolkit**, **no Python**, and **no external `.so` deps** (only `libc.so.6` + `libm.so.6`; dynamically loads `libcuda.so.1` from your NVIDIA driver).
+
+On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.weights` (4.51 GiB, resumable) directly from HuggingFace into `models/`, then open **`http://127.0.0.1:8080/`** (Web Chat UI + OpenAI API at `/v1/chat/completions`).
 
 ### Included Launchers
-- **`Start-Neutrino2.bat`** — Web Chat UI + OpenAI API (`Q8_0` INT8 KV cache @ 16K context, **4,844 MiB VRAM**)
-- **`Start-Neutrino2-32K.bat`** — Long-context mode (`Q4_0` per-32-group INT4 KV cache @ 32K context, **4,868 MiB VRAM**)
-- **`Start-CLI.bat`** — Streaming terminal chat (`/think none|low|medium|high`, `/clear`, `/stats`, `/quit`)
-- **`Benchmark-My-GPU.bat`** — Measures prefill, short/long-context decode speed, and VRAM on your GPU
+- **`Start-Neutrino2.bat` / `start-neutrino2.sh`** — Web Chat UI + OpenAI API (`Q8_0` INT8 KV cache @ 16K context, **4,844 MiB VRAM**)
+- **`Start-Neutrino2-32K.bat` / `start-neutrino2-32k.sh`** — Long-context mode (`Q4_0` per-32-group INT4 KV cache @ 32K context, **4,868 MiB VRAM**)
+- **`Start-CLI.bat` / `start-cli.sh`** — Streaming terminal chat (`/think none|low|medium|high`, `/clear`, `/stats`, `/quit`)
+- **`Benchmark-My-GPU.bat` / `benchmark-my-gpu.sh`** — Measures prefill, short/long-context decode speed, and VRAM on your GPU
 
 ---
 
@@ -56,25 +67,37 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 | Check | Result |
 |---|---|
-| **`T=0` Parity vs Official Fermion CUDA Oracle** | **90 / 90 exact tokens** (`hello`, `capital`, `code` across `FP16@4K` 30/30, `Q8@16K` 30/30, `Q4@32K` 30/30) |
+| **`T=0` Parity vs Official Fermion CUDA Oracle** | **90 / 90 exact tokens** on **both Windows & Linux/WSL2** (`hello`, `capital`, `code` across `FP16@4K` 30/30, `Q8@16K` 30/30, `Q4@32K` 30/30) |
 | **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** across all 25 compiled `sm_61` kernels (`<= 64` regs/thread) |
 | **C++ BPE Tokenizer vs HuggingFace `tokenizers`** | **5 / 5 exact token-ID match** (prose, CamelCase code, contractions, special tokens, chat template) |
-| **DLL Dependency Audit (`dumpbin /dependents`)** | **5 Windows OS DLLs only** (`WS2_32.dll`, `WINHTTP.dll`, `bcrypt.dll`, `SHELL32.dll`, `KERNEL32.dll`; loads `nvcuda.dll` dynamically) |
-| **Live `--prompt` & HTTP/SSE OpenAI Server E2E** | Passed (`GET /`, `/health`, `/v1/models`, non-streaming JSON `17*23 -> 391`, multi-turn SSE `+9 -> 400` with `240 ms` TTFT via prefix KV reuse) |
-| **Decode Speed (short / pos 128, Q8@16K)** | **~90–130 tok/s** on RTX 4070 Ti (**~34–49 tok/s** est. on GTX 1060 6GB Mobile, up from ~17.8 tok/s baseline) |
-| **Decode Speed (long / pos 2048, Q8@16K)** | **73.5 tok/s** on RTX 4070 Ti (**~28.0 tok/s** est. on GTX 1060 6GB Mobile, 3.0× over pre-Split-K) |
-| **Prefill Speed (128 tok, Q8@16K)** | **128.0 tok/s** on RTX 4070 Ti (**~49 tok/s** est. on GTX 1060 6GB Mobile) |
+| **Windows DLL Audit (`dumpbin /dependents`)** | **5 Windows OS DLLs only** (`WS2_32.dll`, `WINHTTP.dll`, `bcrypt.dll`, `SHELL32.dll`, `KERNEL32.dll`; loads `nvcuda.dll` dynamically) |
+| **Linux Shared Lib Audit (`ldd`)** | **2 glibc libs only** (`libc.so.6`, `libm.so.6`; statically links `libstdc++`/`libgcc`; loads `libcuda.so.1` dynamically) |
+| **Live `--prompt` & HTTP/SSE OpenAI Server E2E** | Passed on **Windows & Linux/WSL2** (`GET /`, `/health`, `/v1/models`, non-streaming JSON `17*23 -> 391`, multi-turn SSE `+9 -> 400` in `202–240 ms` TTFT via prefix KV reuse, built-in SHA-256 verified) |
+| **Decode Speed (short / pos 128, Q8@16K)** | **112.5 tok/s** Linux / **~90–130 tok/s** Windows on RTX 4070 Ti (**~34–49 tok/s** est. on GTX 1060 6GB Mobile) |
+| **Decode Speed (long / pos 2048, Q8@16K)** | **74.0 tok/s** Linux / **73.5 tok/s** Windows on RTX 4070 Ti (**~28.0 tok/s** est. on GTX 1060 6GB Mobile, 3.0× over pre-Split-K) |
+| **Prefill Speed (128 tok, Q8@16K)** | **114–128 tok/s** on RTX 4070 Ti (**~43–49 tok/s** est. on GTX 1060 6GB Mobile) |
 
 ---
 
-## Building from Source (Windows)
+## Building from Source (Windows & Linux)
 
-Requirements: Visual Studio 2022/2026 (MSVC x64) + Python 3.10+ with `nvidia-cuda-nvrtc-cu12==12.9.86`, `nvidia-cuda-nvcc-cu12==12.9.86`, and `nvidia-cuda-runtime-cu12` (CUDA 12.9 is the last NVIDIA toolkit supporting `sm_61` Pascal code generation).
+Requirements:
+- **Windows:** Visual Studio 2022/2026 (MSVC x64) + Python 3.10+
+- **Linux:** `g++` (C++20) + Python 3.10+
+- CUDA 12.9 Python wheels (`nvidia-cuda-nvrtc-cu12==12.9.86`, `nvidia-cuda-nvcc-cu12==12.9.86`, `nvidia-cuda-runtime-cu12==12.9.79` — CUDA 12.9 is the last NVIDIA toolkit supporting `sm_61` Pascal code generation).
 
 ```powershell
+# Windows:
 python -m venv .venv
 .\.venv\Scripts\pip install nvidia-cuda-nvrtc-cu12==12.9.86 nvidia-cuda-nvcc-cu12==12.9.86 nvidia-cuda-runtime-cu12==12.9.79
 .\.venv\Scripts\python.exe tools\build.py --src src/main.cpp --out build/neutrino2.exe
+```
+
+```bash
+# Linux:
+python3 -m venv .venv-linux
+./.venv-linux/bin/pip install nvidia-cuda-nvrtc-cu12==12.9.86 nvidia-cuda-nvcc-cu12==12.9.86 nvidia-cuda-runtime-cu12==12.9.79
+./.venv-linux/bin/python tools/build.py --src src/main.cpp --out build/neutrino2
 ```
 
 ## Project Layout

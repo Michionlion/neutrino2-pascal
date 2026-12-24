@@ -1,7 +1,11 @@
 #pragma once
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -51,7 +55,11 @@ enum {
 };
 
 struct CudaDriver {
+#ifdef _WIN32
     HMODULE dll = nullptr;
+#else
+    void* dll = nullptr;
+#endif
 
     CUresult (*cuInit)(unsigned int) = nullptr;
     CUresult (*cuDriverGetVersion)(int*) = nullptr;
@@ -109,19 +117,41 @@ struct CudaDriver {
 
     template<typename T>
     void load_sym(T& fn, const char* name, bool optional = false) {
+#ifdef _WIN32
         fn = reinterpret_cast<T>(GetProcAddress(dll, name));
+#else
+        fn = reinterpret_cast<T>(dlsym(dll, name));
+#endif
         if (!fn && !optional) {
-            throw std::runtime_error(std::string("Missing nvcuda.dll symbol: ") + name);
+            throw std::runtime_error(std::string("Missing CUDA driver symbol: ") + name);
         }
     }
 
     void init() {
         if (dll) return;
+#ifdef _WIN32
         dll = LoadLibraryA("nvcuda.dll");
         if (!dll) {
             throw std::runtime_error(
                 "Could not load nvcuda.dll. Please install/update your NVIDIA GeForce driver.");
         }
+#else
+        const char* candidates[] = {
+            "libcuda.so.1",
+            "/usr/lib/wsl/lib/libcuda.so.1",
+            "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+            "/usr/lib64/libcuda.so.1",
+            "libcuda.so"
+        };
+        for (const char* path : candidates) {
+            dll = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+            if (dll) break;
+        }
+        if (!dll) {
+            throw std::runtime_error(
+                "Could not load libcuda.so.1. Please install/update your NVIDIA Linux driver.");
+        }
+#endif
         load_sym(cuInit, "cuInit");
         load_sym(cuDriverGetVersion, "cuDriverGetVersion");
         load_sym(cuDeviceGetCount, "cuDeviceGetCount");
