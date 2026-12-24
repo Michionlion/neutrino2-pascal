@@ -1,0 +1,174 @@
+// Checks src/chat_format.h against tests/chat_golden.json (rendered by tools/chat_golden.py from the
+// official jinja template), and checks the tool-call output parser on the model's own output format.
+// Build: g++ -std=c++20 -O2 -Isrc src/test_chat_format.cpp -o build/test_chat_format
+#include "chat_format.h"
+#include "tool_parser.h"
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+static int failures = 0;
+
+static void expect(bool ok, const std::string& what) {
+    if (!ok) { ++failures; printf("FAIL %s\n", what.c_str()); }
+}
+
+static std::string first_diff(const std::string& a, const std::string& b) {
+    size_t i = 0;
+    while (i < a.size() && i < b.size() && a[i] == b[i]) ++i;
+    size_t s = i > 40 ? i - 40 : 0;
+    return "at byte " + std::to_string(i) + "\n  got:      " + json::escape(a.substr(s, 120)) +
+           "\n  expected: " + json::escape(b.substr(s, 120));
+}
+
+// Same conversation with every tool call's arguments object replaced by its JSON string.
+static json::Value stringify_args(json::Value msgs) {
+    for (auto& m : msgs.arr) {
+        for (auto& kv : m.obj) {
+            if (kv.first != "tool_calls" || !kv.second.is_array()) continue;
+            for (auto& tc : kv.second.arr)
+                for (auto& f : tc.obj)
+                    if (f.first == "function")
+                        for (auto& a : f.second.obj)
+                            if (a.first == "arguments" && a.second.is_object())
+                                a.second = json::Value::make_string(json::dump(a.second));
+        }
+    }
+    return msgs;
+}
+
+static void golden(const char* path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { printf("FAIL cannot open %s\n", path); ++failures; return; }
+    std::stringstream ss;
+    ss << f.rdbuf();
+    json::Value cases = json::parse(ss.str());
+    int n = 0;
+    for (const auto& c : cases.arr) {
+        std::string name = c.get_string("name");
+        chat::Options o;
+        const json::Value* opts = c.get("opts");
+        if (opts) {
+            o.reasoning_effort = opts->get("reasoning_effort");
+            o.enable_thinking = opts->get("enable_thinking");
+            o.add_generation_prompt = opts->get_bool("add_generation_prompt", true);
+        }
+        const json::Value* tools = c.get("tools");
+        std::string expected = c.get_string("expected");
+        for (int variant = 0; variant < 2; ++variant) {
+            json::Value msgs = variant ? stringify_args(*c.get("messages")) : *c.get("messages");
+            std::string got;
+            try {
+                got = chat::render(msgs, tools, o);
+            } catch (const std::exception& e) {
+                got = std::string("<exception: ") + e.what() + ">";
+            }
+            expect(got == expected, name + (variant ? " (string arguments)" : "") + ": " + first_diff(got, expected));
+            ++n;
+        }
+    }
+    printf("golden: %d renders checked\n", n);
+}
+
+static void errors() {
+    auto throws = [](const std::string& msgs, const std::string& effort) {
+        json::Value m = json::parse(msgs);
+        json::Value e = json::parse(effort);
+        chat::Options o;
+        o.reasoning_effort = &e;
+        try { chat::render(m, nullptr, o); } catch (const chat::TemplateError&) { return true; }
+        return false;
+    };
+    expect(throws(R"([{"role":"user","content":"x"}])", R"("turbo")"), "unknown effort raises");
+    expect(throws(R"([{"role":"user","content":"x"}])", "1.0"), "effort > 0.99 raises");
+    expect(throws(R"([{"role":"robot","content":"x"}])", "null"), "unknown role raises");
+    expect(throws(R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}])", "null"), "image raises");
+    expect(throws(R"([{"role":"assistant","content":"","tool_calls":[{"function":{}}]}])", "null"), "nameless tool call raises");
+}
+
+static void json_roundtrip() {
+    auto rt = [](const std::string& in, const std::string& want) {
+        std::string got = json::dump(json::parse(in));
+        expect(got == want, "json " + in + " -> " + got + " (want " + want + ")");
+    };
+    rt(R"({"b":1,"a":[1.0,1e2,-0,0.5,1E-5,12345678901234567890,1.5e300]})",
+       R"({"b":1,"a":[1.0,100.0,0,0.5,1e-05,12345678901234567890,1.5e+300]})");
+    rt(R"("\u00e9\ud83d\ude00\/\u0007")", "\"\xc3\xa9\xf0\x9f\x98\x80/\\u0007\"");
+    rt(R"({"k":1,"k":2,"j":3})", R"({"k":2,"j":3})");
+    expect(json::dump(json::parse(R"({"b":{"d":1,"c":2},"a":0})"), true) == R"({"a":0,"b":{"c":2,"d":1}})", "sort_keys");
+    for (const char* bad : { "", "{", "[1,]", "{\"a\" 1}", "01", "1.", "\"\x01\"", "tru", "[1] x", "\"\\q\"" }) {
+        bool threw = false;
+        try { json::parse(bad); } catch (const json::ParseError&) { threw = true; }
+        expect(threw, std::string("rejects ") + json::escape(bad));
+    }
+}
+
+// Feed text through the output parser one byte at a time (worst case for streaming boundaries).
+struct Collected {
+    std::string content, reasoning;
+    std::vector<ToolCallParser::Call> calls;
+};
+static Collected run_parser(const std::vector<std::pair<int, std::string>>& stream) {
+    Collected c;
+    ToolCallParser p;
+    p.on_content = [&](const std::string& s) { c.content += s; };
+    p.on_reasoning = [&](const std::string& s) { c.reasoning += s; };
+    p.on_tool_call = [&](const ToolCallParser::Call& call) { c.calls.push_back(call); };
+    for (const auto& [kind, text] : stream) {
+        if (kind == 0) for (char ch : text) p.text(std::string(1, ch));
+        else p.special((ToolCallParser::Special)kind);
+    }
+    p.finish();
+    return c;
+}
+
+static void parser() {
+    using S = ToolCallParser::Special;
+    // Exactly what the model generated in check/toolprobe.py (case "call").
+    auto c = run_parser({
+        { (int)S::MessageModel, "" }, { (int)S::ContentThinking, "" }, { 0, "Call both." }, { (int)S::EndMessage, "" },
+        { (int)S::MessageModel, "" }, { 0, "get_weather" }, { (int)S::ContentInvokeToolJson, "" },
+        { 0, R"({"name":"get_weather","args":{"city":"Paris","unit":"c"}})" }, { (int)S::EndMessage, "" },
+        { (int)S::MessageModel, "" }, { 0, "get_weather" }, { (int)S::ContentInvokeToolJson, "" },
+        { 0, R"({"name":"get_weather","args":{"city":"Tokyo","unit":"c"}})" }, { (int)S::EndMessage, "" } });
+    expect(c.reasoning == "Call both.", "parser reasoning: " + c.reasoning);
+    expect(c.content.empty(), "parser: header name not leaked into content: " + c.content);
+    expect(c.calls.size() == 2, "parser: two calls");
+    if (c.calls.size() == 2) {
+        expect(c.calls[0].name == "get_weather" && c.calls[0].arguments == R"({"city":"Paris","unit":"c"})",
+               "parser call 0: " + c.calls[0].name + " " + c.calls[0].arguments);
+        expect(c.calls[1].arguments == R"({"city":"Tokyo","unit":"c"})", "parser call 1: " + c.calls[1].arguments);
+    }
+    // Plain answer, with and without a leading message header.
+    c = run_parser({ { (int)S::MessageModel, "" }, { (int)S::ContentText, "" }, { 0, "391" }, { (int)S::EndMessage, "" } });
+    expect(c.content == "391" && c.calls.empty(), "parser text: " + c.content);
+    c = run_parser({ { 0, "plain" } });
+    expect(c.content == "plain", "parser bare text: " + c.content);
+    // Malformed call JSON is kept as content instead of being dropped.
+    c = run_parser({ { (int)S::MessageModel, "" }, { 0, "f" }, { (int)S::ContentInvokeToolJson, "" }, { 0, "{\"name\":\"f\",\"args\":" },
+                     { (int)S::EndMessage, "" } });
+    expect(c.calls.empty() && c.content == "{\"name\":\"f\",\"args\":", "parser malformed -> content: " + c.content);
+    // Truncated call (generation stopped mid-JSON).
+    c = run_parser({ { (int)S::MessageModel, "" }, { 0, "f" }, { (int)S::ContentInvokeToolJson, "" }, { 0, "{\"name\":\"f\"" } });
+    expect(c.calls.empty() && c.content == "{\"name\":\"f\"", "parser truncated -> content: " + c.content);
+    // The header name wins when the JSON lacks one; args may be missing.
+    c = run_parser({ { (int)S::MessageModel, "" }, { 0, "noop" }, { (int)S::ContentInvokeToolJson, "" }, { 0, "{}" }, { (int)S::EndMessage, "" } });
+    expect(c.calls.size() == 1 && c.calls[0].name == "noop" && c.calls[0].arguments == "{}", "parser header name");
+    // A named text message: the name is dropped, the text kept.
+    c = run_parser({ { (int)S::MessageModel, "" }, { 0, "helper" }, { (int)S::ContentText, "" }, { 0, "hi" }, { (int)S::EndMessage, "" } });
+    expect(c.content == "hi", "parser named text: " + c.content);
+    // Arguments keep the model's key order and spacing-free form; unicode passes through.
+    c = run_parser({ { (int)S::MessageModel, "" }, { 0, "s" }, { (int)S::ContentInvokeToolJson, "" },
+                     { 0, "{\"name\":\"s\",\"args\":{\"q\":\"Z\xc3\xbcrich\",\"n\":{\"b\":1,\"a\":2.50}}}" }, { (int)S::EndMessage, "" } });
+    expect(c.calls.size() == 1 && c.calls[0].arguments == "{\"q\":\"Z\xc3\xbcrich\",\"n\":{\"b\":1,\"a\":2.5}}",
+           "parser args form: " + (c.calls.empty() ? std::string() : c.calls[0].arguments));
+}
+
+int main(int argc, char** argv) {
+    golden(argc > 1 ? argv[1] : "tests/chat_golden.json");
+    errors();
+    json_roundtrip();
+    parser();
+    printf(failures ? "%d FAILURES\n" : "all passed\n", failures);
+    return failures ? 1 : 0;
+}

@@ -8,6 +8,7 @@
 #include <vector>
 #include <algorithm>
 #include <stdexcept>
+#include "chat_format.h"
 
 // Fast zero-dependency C++20 ByteLevel BPE Tokenizer + Neutrino-2 Chat Template
 // Loads HuggingFace tokenizer.json (~26 MB) in ~150-250 ms with zero external libraries.
@@ -22,6 +23,8 @@ struct Neutrino2Tokenizer {
     static constexpr uint32_t END_MSG_ID = 200010;     // <|end_message|>
     static constexpr uint32_t CONTENT_TEXT_ID = 200004;
     static constexpr uint32_t CONTENT_THINK_ID = 200008;
+    static constexpr uint32_t MESSAGE_MODEL_ID = 200001;     // <|message_model|>
+    static constexpr uint32_t CONTENT_TOOL_JSON_ID = 200049; // <|content_invoke_tool_json|>
 
     std::vector<std::string> id_to_token;
     std::vector<std::string> id_to_bytes;
@@ -439,72 +442,24 @@ struct Neutrino2Tokenizer {
         return out;
     }
 
-    // Exact Neutrino-2 chat template formatter (matches chat_template.jinja)
+    // Neutrino-2 chat template for the CLI (see chat_format.h, which also serves the HTTP API).
+    // Unknown effort names fall back to medium; "off" and "0" mean none.
     static std::string format_chat(const std::vector<ChatMessage>& messages, const std::string& effort = "medium") {
-        const std::string default_id = "You are Neutrino-2, a model by Fermion Research.";
-        double eff_num = 0.45;
-        std::string elow = effort;
-        for (char& c : elow) c = (char)tolower((unsigned char)c);
-        if (elow == "none" || elow == "off" || elow == "0") eff_num = 0.0;
-        else if (elow == "minimal") eff_num = 0.1;
-        else if (elow == "low") eff_num = 0.2;
-        else if (elow == "medium") eff_num = 0.45;
-        else if (elow == "high") eff_num = 0.8;
-        else if (elow == "xhigh" || elow == "max") eff_num = 0.95;
-
-        std::string out;
-        bool has_sys = false;
-        for (const auto& m : messages) if (m.role == "system" || m.role == "developer") has_sys = true;
-        if (!has_sys) {
-            out += "<|message_system|><|content_text|>" + default_id + "<|end_message|>";
-        }
-
-        auto emit_effort = [&]() {
-            char ebuf[32];
-            if (eff_num == 0.0) snprintf(ebuf, sizeof(ebuf), "0");
-            else snprintf(ebuf, sizeof(ebuf), "%g", eff_num);
-            out += "<|message_system|><|content_text|>Thinking effort level: ";
-            out += ebuf;
-            out += "<|end_message|>";
-        };
-
-        bool effort_emitted = false;
-        bool sys_id_done = false;
+        json::Value msgs = json::Value::make_array();
         for (const auto& m : messages) {
-            if (!effort_emitted && m.role != "system" && m.role != "developer") {
-                emit_effort();
-                effort_emitted = true;
-            }
-            std::string rtok = "<|message_user|>";
-            if (m.role == "system" || m.role == "developer") rtok = "<|message_system|>";
-            else if (m.role == "assistant") rtok = "<|message_model|>";
-            else if (m.role == "tool") rtok = "<|message_tool|>";
-
-            if (m.role == "assistant" && !m.reasoning.empty()) {
-                out += rtok + "<|content_thinking|>" + m.reasoning + "<|end_message|>";
-            }
-            if ((m.role == "system" || m.role == "developer") && !sys_id_done) {
-                sys_id_done = true;
-                std::string low = m.content;
-                for (char& c : low) c = (char)tolower((unsigned char)c);
-                if (m.content.empty()) {
-                    out += rtok + "<|content_text|>" + default_id + "<|end_message|>";
-                } else if (low.find("neutrino") == std::string::npos) {
-                    out += rtok + "<|content_text|>" + default_id + "\n\n" + m.content + "<|end_message|>";
-                } else {
-                    out += rtok + "<|content_text|>" + m.content + "<|end_message|>";
-                }
-            } else {
-                out += rtok + "<|content_text|>" + m.content + "<|end_message|>";
-            }
-            if (m.role == "assistant") {
-                out += "<|content_model_end_sampling|>";
-            }
+            json::Value o = json::Value::make_object();
+            o.set("role", json::Value::make_string(m.role));
+            o.set("content", json::Value::make_string(m.content));
+            if (!m.reasoning.empty()) o.set("reasoning_content", json::Value::make_string(m.reasoning));
+            msgs.arr.push_back(std::move(o));
         }
-        if (!effort_emitted) emit_effort();
-        if (eff_num == 0.0 && (messages.empty() || messages.back().role != "assistant")) {
-            out += "<|message_model|><|content_text|>";
-        }
-        return out;
+        std::string e = chat::lower(chat::trim(effort));
+        double unused;
+        if (e == "off" || e == "0") e = "none";
+        if (!chat::effort_from_key(e, unused)) e = "medium";
+        json::Value ev = json::Value::make_string(e);
+        chat::Options o;
+        o.reasoning_effort = &ev;
+        return chat::render(msgs, nullptr, o);
     }
 };

@@ -35,111 +35,63 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 #include <thread>
 #include <vector>
 
-// Minimal JSON helpers for OpenAI API requests/responses
-namespace JsonUtil {
+#include "json.h"
+#include "chat_format.h"
+#include "tool_parser.h"
+#include <ctime>
 
-static std::string escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 16);
-    for (unsigned char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\b': out += "\\b"; break;
-            case '\f': out += "\\f"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c < 0x20) {
-                    char buf[8]; snprintf(buf, sizeof(buf), "\\u%04x", c); out += buf;
-                } else {
-                    out.push_back((char)c);
-                }
+// Passes text through only once it is a complete UTF-8 sequence, so a streamed chunk never ends
+// inside a multi-byte character (tokens are byte pieces).
+struct Utf8Holdback {
+    std::string pending;
+    std::string push(const std::string& piece) {
+        pending += piece;
+        size_t n = pending.size(), cut = n;
+        // Look back at most 3 bytes for the start of an incomplete sequence.
+        for (size_t i = 0; i < 4 && i < n; ++i) {
+            unsigned char c = (unsigned char)pending[n - 1 - i];
+            if ((c & 0xC0) == 0x80) continue;          // continuation byte
+            size_t need = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
+            if (i + 1 < need) cut = n - 1 - i;         // sequence still incomplete
+            break;
         }
+        std::string out = pending.substr(0, cut);
+        pending.erase(0, cut);
+        return out;
     }
-    return out;
-}
+    std::string flush() { std::string out; out.swap(pending); return out; }
+};
 
-static bool extract_bool(const std::string& body, const char* key, bool def) {
-    std::string pat = std::string("\"") + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return def;
-    p = body.find(':', p + pat.size());
-    if (p == std::string::npos) return def;
-    p++;
-    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) p++;
-    if (body.compare(p, 4, "true") == 0) return true;
-    if (body.compare(p, 5, "false") == 0) return false;
-    return def;
-}
-
-static double extract_num(const std::string& body, const char* key, double def) {
-    std::string pat = std::string("\"") + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return def;
-    p = body.find(':', p + pat.size());
-    if (p == std::string::npos) return def;
-    p++;
-    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) p++;
-    char* endp = nullptr;
-    double v = strtod(body.c_str() + p, &endp);
-    return (endp != body.c_str() + p) ? v : def;
-}
-
-static std::string extract_str(const std::string& body, const char* key, const std::string& def = "") {
-    std::string pat = std::string("\"") + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return def;
-    p = body.find(':', p + pat.size());
-    if (p == std::string::npos) return def;
-    p++;
-    while (p < body.size() && (body[p] == ' ' || body[p] == '\t')) p++;
-    if (p >= body.size() || body[p] != '"') return def;
-    return Neutrino2Tokenizer::parse_json_string(body.data(), body.size(), p);
-}
-
-static std::vector<ChatMessage> extract_messages(const std::string& body) {
-    std::vector<ChatMessage> msgs;
-    size_t p = body.find("\"messages\"");
-    if (p == std::string::npos) return msgs;
-    p = body.find('[', p);
-    if (p == std::string::npos) return msgs;
-    p++;
-    int depth = 1;
-    while (p < body.size() && depth > 0) {
-        if (body[p] == '[') { depth++; p++; continue; }
-        if (body[p] == ']') { depth--; p++; continue; }
-        if (body[p] == '{' && depth == 1) {
-            // Find matching '}' respecting strings
-            size_t start = p;
-            int od = 0;
-            bool in_str = false;
-            while (p < body.size()) {
-                char c = body[p++];
-                if (in_str) {
-                    if (c == '\\' && p < body.size()) p++;
-                    else if (c == '"') in_str = false;
-                } else {
-                    if (c == '"') in_str = true;
-                    else if (c == '{') od++;
-                    else if (c == '}') { od--; if (od == 0) break; }
-                }
-            }
-            std::string obj = body.substr(start, p - start);
-            ChatMessage m;
-            m.role = extract_str(obj, "role", "user");
-            m.content = extract_str(obj, "content", "");
-            m.reasoning = extract_str(obj, "reasoning_content", "");
-            msgs.push_back(std::move(m));
-        } else {
-            p++;
+// Holds back answer text that could be the start of a stop sequence; reports when one is hit.
+struct StopFilter {
+    std::vector<std::string> stops;
+    std::string pending;
+    bool hit = false;
+    std::string push(const std::string& piece) {
+        if (hit) return "";
+        pending += piece;
+        size_t first = std::string::npos;
+        for (const auto& st : stops) {
+            size_t at = pending.find(st);
+            if (at != std::string::npos && at < first) first = at;
         }
+        if (first != std::string::npos) {
+            hit = true;
+            std::string out = pending.substr(0, first);
+            pending.clear();
+            return out;
+        }
+        size_t keep = 0;
+        for (const auto& st : stops)
+            for (size_t k = std::min(st.size() - 1, pending.size()); k > keep; --k)
+                if (pending.compare(pending.size() - k, k, st, 0, k) == 0) { keep = k; break; }
+        std::string out = pending.substr(0, pending.size() - keep);
+        pending.erase(0, pending.size() - keep);
+        return out;
     }
-    return msgs;
-}
+    std::string flush() { std::string out; if (!hit) out.swap(pending); pending.clear(); return out; }
+};
 
-} // namespace JsonUtil
 
 static const char* EMBEDDED_WEB_UI = R"HTML(<!DOCTYPE html>
 <html lang="en">
@@ -318,17 +270,16 @@ struct HttpServer {
     Neutrino2Tokenizer& tok;
     std::mutex mu;
     int port = 8080;
+    static constexpr size_t MAX_BODY = 64u << 20;
 
-    // Prefix KV cache tracking: if new prompt starts with exact previous tokens, reuse KV!
-    std::vector<uint32_t> cached_tokens;
-
-    static void send_all(NetSocket s, const char* data, size_t len) {
+    static bool send_all(NetSocket s, const char* data, size_t len) {
         size_t sent = 0;
         while (sent < len) {
             int n = (int)send(s, data + sent, (int)std::min<size_t>(len - sent, 65536), SEND_FLAGS);
-            if (n <= 0) break;
+            if (n <= 0) return false;
             sent += (size_t)n;
         }
+        return true;
     }
 
     static void send_http(NetSocket s, const char* status, const char* ctype, const std::string& body) {
@@ -344,6 +295,33 @@ struct HttpServer {
         send_all(s, body.data(), body.size());
     }
 
+    // OpenAI-shaped error body.
+    static void send_error(NetSocket s, const char* status, const std::string& message,
+                           const char* type = "invalid_request_error", const char* code = nullptr) {
+        std::string body = "{\"error\":{\"message\":" + json::quote(message) + ",\"type\":\"" + type +
+                           "\",\"param\":null,\"code\":" + (code ? std::string("\"") + code + "\"" : std::string("null")) + "}}";
+        send_http(s, status, "application/json", body);
+    }
+
+    // True once the client has closed its end (polled during generation). POSIX only.
+    static bool peer_closed(NetSocket s) {
+#ifdef _WIN32
+        (void)s;
+        return false;
+#else
+        char c;
+        ssize_t n = recv(s, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        return n == 0;
+#endif
+    }
+
+    static std::string random_hex(std::mt19937_64& rng, int n) {
+        static const char* hx = "0123456789abcdef";
+        std::string s;
+        for (int i = 0; i < n; ++i) s.push_back(hx[rng() & 15]);
+        return s;
+    }
+
     void handle_client(NetSocket cs) {
         std::string req;
         req.reserve(8192);
@@ -357,10 +335,13 @@ struct HttpServer {
             if (hdr_end == std::string::npos) {
                 hdr_end = req.find("\r\n\r\n");
                 if (hdr_end != std::string::npos) {
-                    size_t cl = req.find("Content-Length:");
-                    if (cl == std::string::npos) cl = req.find("content-length:");
-                    if (cl != std::string::npos && cl < hdr_end) {
-                        content_len = strtoull(req.c_str() + cl + 15, nullptr, 10);
+                    std::string head = req.substr(0, hdr_end);
+                    for (char& ch : head) ch = (char)tolower((unsigned char)ch);
+                    size_t cl = head.find("\r\ncontent-length:");
+                    if (cl != std::string::npos) content_len = strtoull(req.c_str() + cl + 17, nullptr, 10);
+                    if (content_len > MAX_BODY) {
+                        send_error(cs, "413 Payload Too Large", "request body too large");
+                        close_net_socket(cs); return;
                     }
                 }
             }
@@ -390,7 +371,7 @@ struct HttpServer {
             snprintf(j, sizeof(j),
                 "{\"status\":\"ok\",\"model\":\"neutrino-2\",\"gpu\":\"%s\",\"sm\":\"sm_%d%d\","
                 "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f,\"kv_mode\":\"%s\",\"max_seq\":%d}",
-                JsonUtil::escape(eng.gpu.info.name).c_str(),
+                json::escape(eng.gpu.info.name).c_str(),
                 eng.gpu.info.cc_major, eng.gpu.info.cc_minor,
                 eng.gpu.vram_allocated / 1048576.0,
                 eng.gpu.info.total_vram / 1048576.0,
@@ -399,8 +380,10 @@ struct HttpServer {
             close_net_socket(cs); return;
         }
         if (method == "GET" && path == "/v1/models") {
+            std::string ctx = std::to_string(eng.max_seq);
             send_http(cs, "200 OK", "application/json",
-                "{\"object\":\"list\",\"data\":[{\"id\":\"neutrino-2\",\"object\":\"model\",\"owned_by\":\"fermion-research\"}]}");
+                "{\"object\":\"list\",\"data\":[{\"id\":\"neutrino-2\",\"object\":\"model\",\"owned_by\":\"fermion-research\","
+                "\"context_length\":" + ctx + ",\"max_model_len\":" + ctx + "}]}");
             close_net_socket(cs); return;
         }
         if (method == "POST" && path == "/v1/chat/completions") {
@@ -413,22 +396,83 @@ struct HttpServer {
     }
 
     void handle_chat_completion(NetSocket cs, const std::string& body) {
-        std::lock_guard<std::mutex> lock(mu);
-
-        auto msgs = JsonUtil::extract_messages(body);
-        bool stream = JsonUtil::extract_bool(body, "stream", false);
-        float temp = (float)JsonUtil::extract_num(body, "temperature", 0.6);
-        float top_p = (float)JsonUtil::extract_num(body, "top_p", 0.95);
-        int top_k = (int)JsonUtil::extract_num(body, "top_k", 64);
-        int max_tokens = (int)JsonUtil::extract_num(body, "max_tokens", 2048);
-        std::string effort = JsonUtil::extract_str(body, "reasoning_effort", "medium");
-
-        std::string prompt_str = Neutrino2Tokenizer::format_chat(msgs, effort);
-        auto prompt_ids = tok.encode(prompt_str);
-        if (prompt_ids.empty()) {
-            send_http(cs, "400 Bad Request", "application/json", "{\"error\":\"empty prompt\"}");
+        // ---- Parse and validate the request (before taking the engine lock) ----
+        json::Value req;
+        try {
+            req = json::parse(body);
+        } catch (const json::ParseError& e) {
+            send_error(cs, "400 Bad Request", e.what());
             return;
         }
+        if (!req.is_object()) { send_error(cs, "400 Bad Request", "request body must be a JSON object"); return; }
+        const json::Value* messages = req.get("messages");
+        if (!messages || !messages->is_array()) { send_error(cs, "400 Bad Request", "'messages' must be an array"); return; }
+
+        bool stream = req.get_bool("stream", false);
+        bool include_usage = false;
+        if (const json::Value* so = req.find("stream_options")) include_usage = so->get_bool("include_usage", false);
+        float temp = (float)req.get_number("temperature", 0.6);
+        float top_p = (float)req.get_number("top_p", 0.95);
+        int top_k = (int)req.get_number("top_k", 64);
+        double max_tok_d = req.get_number("max_completion_tokens", req.get_number("max_tokens", -1));
+        bool parallel_tool_calls = req.get_bool("parallel_tool_calls", true);
+
+        // Reasoning effort: chat_template_kwargs > reasoning_effort > reasoning {enabled, effort}.
+        json::Value effort_v, thinking_v;
+        chat::Options opts;
+        if (const json::Value* r = req.find("reasoning"); r && r->is_object()) {
+            if (r->get_bool("enabled", true) == false) effort_v = json::Value::make_string("none");
+            else if (const json::Value* e = r->find("effort")) effort_v = *e;
+        }
+        if (const json::Value* e = req.find("reasoning_effort")) effort_v = *e;
+        if (const json::Value* k = req.find("chat_template_kwargs"); k && k->is_object()) {
+            if (const json::Value* e = k->find("reasoning_effort")) effort_v = *e;
+            if (const json::Value* t = k->get("enable_thinking")) thinking_v = *t;
+        }
+        opts.reasoning_effort = &effort_v;
+        opts.enable_thinking = &thinking_v;
+
+        const json::Value* tools = req.find("tools");
+        if (tools && !tools->is_array()) { send_error(cs, "400 Bad Request", "'tools' must be an array"); return; }
+        if (const json::Value* tc = req.find("tool_choice"); tc && tc->is_string() && tc->str == "none") tools = nullptr;
+
+        std::vector<std::string> stops;
+        if (const json::Value* st = req.find("stop")) {
+            if (st->is_string() && !st->str.empty()) stops.push_back(st->str);
+            else if (st->is_array())
+                for (const auto& x : st->arr) if (x.is_string() && !x.str.empty()) stops.push_back(x.str);
+        }
+
+        std::string prompt_str;
+        try {
+            prompt_str = chat::render(*messages, tools, opts);
+        } catch (const chat::TemplateError& e) {
+            send_error(cs, "400 Bad Request", e.what());
+            return;
+        }
+        auto prompt_ids = tok.encode(prompt_str);
+        if (prompt_ids.empty()) { send_error(cs, "400 Bad Request", "empty prompt"); return; }
+        if ((int)prompt_ids.size() >= eng.max_seq) {
+            send_error(cs, "400 Bad Request",
+                       "This model's maximum context length is " + std::to_string(eng.max_seq) +
+                       " tokens. However, your messages resulted in " + std::to_string(prompt_ids.size()) + " tokens.",
+                       "invalid_request_error", "context_length_exceeded");
+            return;
+        }
+        int room = eng.max_seq - (int)prompt_ids.size();
+        int max_tokens = (max_tok_d > 0) ? (int)std::min<double>(max_tok_d, room) : room;
+
+        std::lock_guard<std::mutex> lock(mu);
+
+        std::mt19937_64 idrng((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::string resp_id = "chatcmpl-" + random_hex(idrng, 24);
+        const std::string created = std::to_string((long long)time(nullptr));
+        const std::string chunk_head = "data: {\"id\":\"" + resp_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                                       created + ",\"model\":\"neutrino-2\",\"choices\":[{\"index\":0,\"delta\":";
+        bool client_gone = false;
+        auto send_event = [&](const std::string& ev) {
+            if (!client_gone && !send_all(cs, ev.data(), ev.size())) client_gone = true;
+        };
 
         if (stream) {
             std::string hdr =
@@ -437,52 +481,78 @@ struct HttpServer {
                 "Cache-Control: no-cache\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
                 "Connection: close\r\n\r\n";
-            send_all(cs, hdr.data(), hdr.size());
+            send_event(hdr);
+            send_event(chunk_head + "{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
         }
 
+        // ---- Output routing: parser -> (stop filter) -> UTF-8 holdback -> SSE / buffers ----
+        std::string full_content, full_reasoning;
+        std::vector<ToolCallParser::Call> calls;
+        std::vector<std::string> call_ids;
+        Utf8Holdback u8_content, u8_reasoning;
+        StopFilter stopper;
+        stopper.stops = stops;
+
+        auto emit_text = [&](const char* field, const std::string& piece) {
+            if (piece.empty()) return;
+            if (field[0] == 'c') full_content += piece; else full_reasoning += piece;
+            if (stream) send_event(chunk_head + "{\"" + field + "\":" + json::quote(piece) + "},\"finish_reason\":null}]}\n\n");
+        };
+        ToolCallParser parser;
+        parser.on_content = [&](const std::string& s) { emit_text("content", u8_content.push(stopper.push(s))); };
+        parser.on_reasoning = [&](const std::string& s) { emit_text("reasoning_content", u8_reasoning.push(s)); };
+        parser.on_tool_call = [&](const ToolCallParser::Call& c) {
+            size_t idx = calls.size();
+            calls.push_back(c);
+            call_ids.push_back("call_" + random_hex(idrng, 24));
+            if (stream) {
+                send_event(chunk_head + "{\"tool_calls\":[{\"index\":" + std::to_string(idx) + ",\"id\":\"" + call_ids.back() +
+                           "\",\"type\":\"function\",\"function\":{\"name\":" + json::quote(c.name) +
+                           ",\"arguments\":" + json::quote(c.arguments) + "}}]},\"finish_reason\":null}]}\n\n");
+            }
+        };
+        auto special_of = [](uint32_t id) {
+            using S = ToolCallParser::Special;
+            switch (id) {
+                case Neutrino2Tokenizer::MESSAGE_MODEL_ID: return S::MessageModel;
+                case Neutrino2Tokenizer::CONTENT_TEXT_ID: return S::ContentText;
+                case Neutrino2Tokenizer::CONTENT_THINK_ID: return S::ContentThinking;
+                case Neutrino2Tokenizer::CONTENT_TOOL_JSON_ID: return S::ContentInvokeToolJson;
+                case Neutrino2Tokenizer::END_MSG_ID: return S::EndMessage;
+                default: return S::None;
+            }
+        };
+
+        // ---- Generate ----
         std::vector<float> logits(Neutrino2Engine::VOCAB);
-        std::mt19937 rng((uint32_t)std::chrono::steady_clock::now().time_since_epoch().count());
+        uint64_t seed = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
+        if (const json::Value* sd = req.find("seed"); sd && sd->is_number()) seed = (uint64_t)sd->num();
+        std::mt19937 rng((uint32_t)seed);
 
         auto t0 = std::chrono::steady_clock::now();
         size_t reused_toks = 0;
         uint32_t cur_tok = eng.prefill(prompt_ids, (temp > 1e-4f) ? logits.data() : nullptr, true, &reused_toks);
-        if (temp > 1e-4f) {
-            cur_tok = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, {}, 1.0f, rng);
-        }
+        if (temp > 1e-4f) cur_tok = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, {}, 1.0f, rng);
         auto t_first = std::chrono::steady_clock::now();
         double ttft_ms = std::chrono::duration<double, std::milli>(t_first - t0).count();
 
-        bool in_thinking = false;
-        std::string full_content, full_reasoning;
         std::vector<uint32_t> recent;
-        int dec_toks = 0;
-
-        auto emit_sse = [&](const std::string& field, const std::string& piece) {
-            if (!stream || piece.empty()) return;
-            std::string ev = "data: {\"id\":\"chatcmpl-n2\",\"object\":\"chat.completion.chunk\",\"model\":\"neutrino-2\","
-                             "\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" + JsonUtil::escape(piece) + "\"},\"finish_reason\":null}]}\n\n";
-            send_all(cs, ev.data(), ev.size());
-        };
-
+        int generated = 0, dec_toks = 0;
+        const char* finish = "length";
         auto t_dec0 = std::chrono::steady_clock::now();
-        for (int step = 0; step < max_tokens; ++step) {
-            if (cur_tok == Neutrino2Tokenizer::EOS_ID) break;
-            if (cur_tok == Neutrino2Tokenizer::CONTENT_THINK_ID) {
-                in_thinking = true;
-            } else if (cur_tok == Neutrino2Tokenizer::CONTENT_TEXT_ID) {
-                in_thinking = false;
-            } else if (cur_tok == Neutrino2Tokenizer::END_MSG_ID) {
-                if (in_thinking) in_thinking = false;
-            } else if (cur_tok < 199998) {
-                std::string piece = tok.decode_token(cur_tok);
-                if (in_thinking) { full_reasoning += piece; emit_sse("reasoning_content", piece); }
-                else { full_content += piece; emit_sse("content", piece); }
-            }
+        while (true) {
+            if (cur_tok == Neutrino2Tokenizer::EOS_ID) { finish = "stop"; break; }
+            ++generated;
+            if (cur_tok < 199998) parser.text(tok.decode_token(cur_tok));
+            else parser.special(special_of(cur_tok));
+            if (stopper.hit) { finish = "stop"; break; }
+            if (!parallel_tool_calls && !calls.empty()) { finish = "stop"; break; }
+            if ((generated & 15) == 0 && peer_closed(cs)) client_gone = true;
+            if (client_gone) break;
+            if (generated >= max_tokens || eng.pos + 1 >= eng.max_seq) break;
 
-            if (eng.pos + 1 >= eng.max_seq) break;
             recent.push_back(cur_tok);
             if (recent.size() > 64) recent.erase(recent.begin());
-
             if (temp > 1e-4f) {
                 eng.forward_1tok(cur_tok, true, logits.data());
                 cur_tok = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, recent, 1.05f, rng);
@@ -491,32 +561,54 @@ struct HttpServer {
             }
             dec_toks++;
         }
+        parser.finish();
+        emit_text("content", u8_content.push(stopper.flush()));
+        emit_text("content", u8_content.flush());
+        emit_text("reasoning_content", u8_reasoning.flush());
+        if (!calls.empty() && std::string(finish) == "stop") finish = "tool_calls";
 
         double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
         double dec_tps = (dec_toks > 0 && dec_ms > 0.1) ? (dec_toks * 1000.0 / dec_ms) : 0.0;
+        if (client_gone) {
+            fprintf(stderr, "[server] client disconnected after %d tokens\n", generated);
+            return;
+        }
+
+        std::string usage = "{\"prompt_tokens\":" + std::to_string(prompt_ids.size()) +
+                            ",\"completion_tokens\":" + std::to_string(generated) +
+                            ",\"total_tokens\":" + std::to_string(prompt_ids.size() + generated) +
+                            ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(reused_toks) + "}}";
+        char timings[256];
+        snprintf(timings, sizeof(timings),
+                 "{\"ttft_ms\":%.1f,\"prompt_tokens\":%zu,\"cached_tokens\":%zu,\"decode_tokens\":%d,\"decode_tps\":%.2f}",
+                 ttft_ms, prompt_ids.size(), reused_toks, dec_toks, dec_tps);
 
         if (stream) {
-            char fin[512];
-            snprintf(fin, sizeof(fin),
-                "data: {\"id\":\"chatcmpl-n2\",\"object\":\"chat.completion.chunk\",\"model\":\"neutrino-2\","
-                "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],"
-                "\"timings\":{\"ttft_ms\":%.1f,\"decode_tokens\":%d,\"decode_tps\":%.2f}}\n\n"
-                "data: [DONE]\n\n",
-                ttft_ms, dec_toks, dec_tps);
-            send_all(cs, fin, strlen(fin));
-        } else {
-            std::ostringstream oss;
-            oss << "{\"id\":\"chatcmpl-n2\",\"object\":\"chat.completion\",\"model\":\"neutrino-2\","
-                << "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
-                << JsonUtil::escape(full_content) << "\"";
-            if (!full_reasoning.empty()) {
-                oss << ",\"reasoning_content\":\"" << JsonUtil::escape(full_reasoning) << "\"";
+            std::string fin = chunk_head + "{},\"finish_reason\":\"" + finish + "\"}],\"timings\":" + timings + "}\n\n";
+            if (include_usage) {
+                fin += "data: {\"id\":\"" + resp_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + created +
+                       ",\"model\":\"neutrino-2\",\"choices\":[],\"usage\":" + usage + "}\n\n";
             }
-            oss << "},\"finish_reason\":\"stop\"}],"
-                << "\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
-                << ",\"completion_tokens\":" << dec_toks
-                << ",\"total_tokens\":" << (prompt_ids.size() + dec_toks) << "}}";
-            send_http(cs, "200 OK", "application/json", oss.str());
+            fin += "data: [DONE]\n\n";
+            send_event(fin);
+        } else {
+            std::string msg = "{\"role\":\"assistant\",\"content\":";
+            msg += (full_content.empty() && !calls.empty()) ? std::string("null") : json::quote(full_content);
+            if (!full_reasoning.empty()) msg += ",\"reasoning_content\":" + json::quote(full_reasoning);
+            if (!calls.empty()) {
+                msg += ",\"tool_calls\":[";
+                for (size_t i = 0; i < calls.size(); ++i) {
+                    if (i) msg += ",";
+                    msg += "{\"id\":\"" + call_ids[i] + "\",\"type\":\"function\",\"function\":{\"name\":" +
+                           json::quote(calls[i].name) + ",\"arguments\":" + json::quote(calls[i].arguments) + "}}";
+                }
+                msg += "]";
+            }
+            msg += "}";
+            std::string out = "{\"id\":\"" + resp_id + "\",\"object\":\"chat.completion\",\"created\":" + created +
+                              ",\"model\":\"neutrino-2\",\"choices\":[{\"index\":0,\"message\":" + msg +
+                              ",\"finish_reason\":\"" + finish + "\"}],\"usage\":" + usage + ",\"timings\":" + timings + "}";
+            send_http(cs, "200 OK", "application/json", out);
         }
     }
 

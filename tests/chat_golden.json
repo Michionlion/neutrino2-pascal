@@ -1,0 +1,681 @@
+[
+ {
+  "name": "user_only",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hello!<|end_message|>"
+ },
+ {
+  "name": "system_plain",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be terse."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.\n\nBe terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+ },
+ {
+  "name": "system_mentions_neutrino",
+  "messages": [
+   {
+    "role": "system",
+    "content": "  You are NEUTRINO, a pirate.  "
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>  You are NEUTRINO, a pirate.  <|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+ },
+ {
+  "name": "system_blank",
+  "messages": [
+   {
+    "role": "system",
+    "content": " \n "
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+ },
+ {
+  "name": "developer_then_system",
+  "messages": [
+   {
+    "role": "developer",
+    "content": "Rule one."
+   },
+   {
+    "role": "system",
+    "content": "Rule two."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.\n\nRule one.<|end_message|><|message_system|><|content_text|>Rule two.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+ },
+ {
+  "name": "multi_turn_reasoning",
+  "opts": {
+   "reasoning_effort": "high"
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "4",
+    "reasoning_content": "Simple addition."
+   },
+   {
+    "role": "user",
+    "content": "And 3+3?"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.8<|end_message|><|message_user|><|content_text|>What is 2+2?<|end_message|><|message_model|><|content_thinking|>Simple addition.<|end_message|><|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And 3+3?<|end_message|>"
+ },
+ {
+  "name": "assistant_reasoning_only",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Think."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Hmm."
+   },
+   {
+    "role": "user",
+    "content": "Go on."
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Think.<|end_message|><|message_model|><|content_thinking|>Hmm.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Go on.<|end_message|>"
+ },
+ {
+  "name": "empty_user",
+  "messages": [
+   {
+    "role": "user",
+    "content": ""
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|><|end_message|>"
+ },
+ {
+  "name": "null_content_user",
+  "messages": [
+   {
+    "role": "user",
+    "content": null
+   },
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+ },
+ {
+  "name": "effort_none",
+  "opts": {
+   "reasoning_effort": "none"
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|><|content_text|>"
+ },
+ {
+  "name": "effort_none_caps",
+  "opts": {
+   "reasoning_effort": " None "
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|><|content_text|>"
+ },
+ {
+  "name": "effort_number",
+  "opts": {
+   "reasoning_effort": 0.3
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.3<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+ },
+ {
+  "name": "effort_zero",
+  "opts": {
+   "reasoning_effort": 0
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|><|content_text|>"
+ },
+ {
+  "name": "effort_minimal",
+  "opts": {
+   "reasoning_effort": "minimal"
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+ },
+ {
+  "name": "effort_max",
+  "opts": {
+   "reasoning_effort": "max"
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.95<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+ },
+ {
+  "name": "thinking_disabled",
+  "opts": {
+   "enable_thinking": false,
+   "reasoning_effort": "high"
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|><|content_text|>"
+ },
+ {
+  "name": "no_generation_prompt",
+  "opts": {
+   "reasoning_effort": "none",
+   "add_generation_prompt": false
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+ },
+ {
+  "name": "ends_with_assistant",
+  "opts": {
+   "reasoning_effort": "none"
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|><|content_text|>Hello<|end_message|><|content_model_end_sampling|>"
+ },
+ {
+  "name": "only_system",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Just a system prompt."
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.\n\nJust a system prompt.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|>"
+ },
+ {
+  "name": "no_messages",
+  "messages": [],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|>"
+ },
+ {
+  "name": "tools_declared",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city",
+     "parameters": {
+      "type": "object",
+      "required": [
+       "city"
+      ],
+      "properties": {
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ],
+        "default": "c"
+       },
+       "city": {
+        "type": "string",
+        "description": "City name, e.g. Zürich"
+       }
+      }
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "search_files",
+     "description": "Search the workspace for text",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "max_results": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+       },
+       "threshold": {
+        "type": "number",
+        "default": 0.5,
+        "minimum": 1e-07,
+        "maximum": 1e+16
+       },
+       "weights": {
+        "type": "array",
+        "items": {
+         "type": "number"
+        },
+        "default": [
+         0.1,
+         100.0,
+         0.30000000000000004,
+         -2.5e-05
+        ]
+       },
+       "regex": {
+        "type": "boolean",
+        "default": false
+       },
+       "scope": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "default": null
+       }
+      }
+     }
+    }
+   },
+   {
+    "name": "noop"
+   }
+  ],
+  "messages": [
+   {
+    "role": "system",
+    "content": "Use tools."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Zürich? ☕"
+   }
+  ],
+  "expected": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Current weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"description\":\"City name, e.g. Zürich\",\"type\":\"string\"},\"unit\":{\"default\":\"c\",\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"Search the workspace for text\",\"name\":\"search_files\",\"parameters\":{\"properties\":{\"max_results\":{\"maximum\":100,\"minimum\":1,\"type\":\"integer\"},\"query\":{\"type\":\"string\"},\"regex\":{\"default\":false,\"type\":\"boolean\"},\"scope\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"threshold\":{\"default\":0.5,\"maximum\":1e+16,\"minimum\":1e-07,\"type\":\"number\"},\"weights\":{\"default\":[0.1,100.0,0.30000000000000004,-2.5e-05],\"items\":{\"type\":\"number\"},\"type\":\"array\"}},\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"noop\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.\n\nUse tools.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Weather in Zürich? ☕<|end_message|>"
+ },
+ {
+  "name": "tool_round_trip",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Current weather for a city",
+     "parameters": {
+      "type": "object",
+      "required": [
+       "city"
+      ],
+      "properties": {
+       "unit": {
+        "type": "string",
+        "enum": [
+         "c",
+         "f"
+        ],
+        "default": "c"
+       },
+       "city": {
+        "type": "string",
+        "description": "City name, e.g. Zürich"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "opts": {
+   "reasoning_effort": "low"
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "Weather in Paris and Tokyo?"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "reasoning_content": "Call both.",
+    "tool_calls": [
+     {
+      "id": "call_0",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "unit": "c",
+        "city": "Paris"
+       }
+      }
+     },
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Tokyo",
+        "unit": "c"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_0",
+    "content": "{\"temp_c\": 7}"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "{\"temp_c\": 12}"
+   },
+   {
+    "role": "user",
+    "content": "Thanks"
+   }
+  ],
+  "expected": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Current weather for a city\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"description\":\"City name, e.g. Zürich\",\"type\":\"string\"},\"unit\":{\"default\":\"c\",\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Weather in Paris and Tokyo?<|end_message|><|message_model|><|content_thinking|>Call both.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"c\"}}<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Tokyo\",\"unit\":\"c\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>{\"temp_c\": 7}<|end_message|><|message_tool|>get_weather<|content_text|>{\"temp_c\": 12}<|end_message|><|message_user|><|content_text|>Thanks<|end_message|>"
+ },
+ {
+  "name": "tool_call_with_text",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "search_files",
+     "description": "Search the workspace for text",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "max_results": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+       },
+       "threshold": {
+        "type": "number",
+        "default": 0.5,
+        "minimum": 1e-07,
+        "maximum": 1e+16
+       },
+       "weights": {
+        "type": "array",
+        "items": {
+         "type": "number"
+        },
+        "default": [
+         0.1,
+         100.0,
+         0.30000000000000004,
+         -2.5e-05
+        ]
+       },
+       "regex": {
+        "type": "boolean",
+        "default": false
+       },
+       "scope": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "default": null
+       }
+      }
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Find it"
+   },
+   {
+    "role": "assistant",
+    "content": "Searching now.",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "search_files",
+       "arguments": {
+        "query": "TODO \"quoted\"\n",
+        "weights": [
+         1,
+         2.0,
+         1e-07
+        ],
+        "opts": {
+         "z": true,
+         "a": null,
+         "nested": {
+          "b": 1,
+          "a": "ü"
+         }
+        },
+        "max_results": 5
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "name": "search_files",
+    "content": "3 matches"
+   }
+  ],
+  "expected": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Search the workspace for text\",\"name\":\"search_files\",\"parameters\":{\"properties\":{\"max_results\":{\"maximum\":100,\"minimum\":1,\"type\":\"integer\"},\"query\":{\"type\":\"string\"},\"regex\":{\"default\":false,\"type\":\"boolean\"},\"scope\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"threshold\":{\"default\":0.5,\"maximum\":1e+16,\"minimum\":1e-07,\"type\":\"number\"},\"weights\":{\"default\":[0.1,100.0,0.30000000000000004,-2.5e-05],\"items\":{\"type\":\"number\"},\"type\":\"array\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Find it<|end_message|><|message_model|><|content_text|>Searching now.<|end_message|><|message_model|>search_files<|content_invoke_tool_json|>{\"name\":\"search_files\",\"args\":{\"max_results\":5,\"opts\":{\"z\":true,\"a\":null,\"nested\":{\"b\":1,\"a\":\"ü\"}},\"query\":\"TODO \\\"quoted\\\"\\n\",\"weights\":[1,2.0,1e-07]}}<|end_message|><|content_model_end_sampling|><|message_tool|>search_files<|content_text|>3 matches<|end_message|>"
+ },
+ {
+  "name": "tool_call_empty_args",
+  "tools": [
+   {
+    "name": "noop"
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "noop"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "n",
+      "type": "function",
+      "function": {
+       "name": "noop",
+       "arguments": {}
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "n",
+    "content": "done"
+   }
+  ],
+  "expected": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"noop\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>noop<|end_message|><|message_model|>noop<|content_invoke_tool_json|>{\"name\":\"noop\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_tool|>noop<|content_text|>done<|end_message|>"
+ },
+ {
+  "name": "tool_message_unknown_id",
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "missing",
+    "content": "orphan"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>x<|end_message|><|message_tool|><|content_text|>orphan<|end_message|>"
+ },
+ {
+  "name": "assistant_named",
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   },
+   {
+    "role": "assistant",
+    "name": "helper",
+    "content": "hi"
+   },
+   {
+    "role": "user",
+    "content": "y"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>x<|end_message|><|message_model|>helper<|content_text|>hi<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>y<|end_message|>"
+ },
+ {
+  "name": "content_parts",
+  "messages": [
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "Part A. "
+     },
+     "Part B"
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "one"
+     },
+     {
+      "type": "input_text",
+      "text": "two"
+     },
+     {
+      "text": "three"
+     },
+     "four"
+    ]
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Part A. <|end_message|><|message_system|><|content_text|>Part B<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>one<|end_message|><|message_user|><|content_text|>two<|end_message|><|message_user|><|content_text|>three<|end_message|><|message_user|><|content_text|>four<|end_message|>"
+ },
+ {
+  "name": "system_parts_neutrino",
+  "messages": [
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": "You are Neutrino-2."
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+ },
+ {
+  "name": "control_chars",
+  "messages": [
+   {
+    "role": "user",
+    "content": "tab\there\u0001 nul-ish   end"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>tab\there\u0001 nul-ish   end<|end_message|>"
+ }
+]
