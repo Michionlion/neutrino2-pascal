@@ -51,7 +51,19 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 | `Q4_0` (per-32-group `__dp4a`) | 32,768 | 4,868 MiB | **30 / 30 exact** | ~80–120 tok/s (pos 128)<br>62.8 tok/s (pos 2048) | ~30–46 tok/s (pos 128)<br>~24.0 tok/s (pos 2048) |
 
 - **Prefill (128 tok, Q8@16K):** `128.0 tok/s` on RTX 4070 Ti (~49 tok/s est. on GTX 1060 6GB)
-- **DLL Audit (`dumpbin /dependents neutrino2.exe`):** `WS2_32.dll`, `WINHTTP.dll`, `bcrypt.dll`, `SHELL32.dll`, `KERNEL32.dll` only
+
+### End-to-End Verification Checklist
+
+| Check | Result |
+|---|---|
+| **`T=0` Parity vs Official Fermion CUDA Oracle** | **90 / 90 exact tokens** (`hello`, `capital`, `code` across `FP16@4K` 30/30, `Q8@16K` 30/30, `Q4@32K` 30/30) |
+| **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** across all 25 compiled `sm_61` kernels (`<= 64` regs/thread) |
+| **C++ BPE Tokenizer vs HuggingFace `tokenizers`** | **5 / 5 exact token-ID match** (prose, CamelCase code, contractions, special tokens, chat template) |
+| **DLL Dependency Audit (`dumpbin /dependents`)** | **5 Windows OS DLLs only** (`WS2_32.dll`, `WINHTTP.dll`, `bcrypt.dll`, `SHELL32.dll`, `KERNEL32.dll`; loads `nvcuda.dll` dynamically) |
+| **Live `--prompt` & HTTP/SSE OpenAI Server E2E** | Passed (`GET /`, `/health`, `/v1/models`, non-streaming JSON `17*23 -> 391`, multi-turn SSE `+9 -> 400` with `240 ms` TTFT via prefix KV reuse) |
+| **Decode Speed (short / pos 128, Q8@16K)** | **~90–130 tok/s** on RTX 4070 Ti (**~34–49 tok/s** est. on GTX 1060 6GB Mobile, up from ~17.8 tok/s baseline) |
+| **Decode Speed (long / pos 2048, Q8@16K)** | **73.5 tok/s** on RTX 4070 Ti (**~28.0 tok/s** est. on GTX 1060 6GB Mobile, 3.0× over pre-Split-K) |
+| **Prefill Speed (128 tok, Q8@16K)** | **128.0 tok/s** on RTX 4070 Ti (**~49 tok/s** est. on GTX 1060 6GB Mobile) |
 
 ---
 
