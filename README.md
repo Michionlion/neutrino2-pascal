@@ -10,13 +10,13 @@ A zero-dependency native **Windows & Linux** CUDA inference engine for **[Fermio
 ## Download & Run (Zero Installs)
 
 ### Windows x64
-1. Download **`neutrino2-pascal-gtx1060-win64.zip`** (~4.5 MiB) from the [latest GitHub Release](https://github.com/jan-bures/neutrino2-pascal/releases/latest).
+1. Download **`neutrino2-pascal-gtx1060-win64.zip`** (~7.0 MiB) from the [latest GitHub Release](https://github.com/jan-bures/neutrino2-pascal/releases/latest).
 2. Extract anywhere (e.g., `C:\Neutrino2\`).
 3. Double-click **`Start-Neutrino2.bat`** (`Q8_0@16K`, ~4.84 GiB VRAM) or **`Start-Neutrino2-32K.bat`** (`Q4_0@32K`, ~4.81 GiB VRAM).
    - **No CUDA Toolkit**, **no Python**, and **no VC++ Redistributable** required (statically linked `/MT`; dynamically loads `nvcuda.dll` from your GeForce driver).
 
 ### Linux x64 (glibc >= 2.35 — Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch, WSL2)
-1. Download **`neutrino2-pascal-gtx1060-linux-x64.tar.gz`** (~4.4 MiB) from the [latest GitHub Release](https://github.com/jan-bures/neutrino2-pascal/releases/latest).
+1. Download **`neutrino2-pascal-gtx1060-linux-x64.tar.gz`** (~7.4 MiB) from the [latest GitHub Release](https://github.com/jan-bures/neutrino2-pascal/releases/latest).
 2. Extract and run:
    ```bash
    tar -xzf neutrino2-pascal-gtx1060-linux-x64.tar.gz

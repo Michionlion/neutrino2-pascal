@@ -19,7 +19,7 @@
 
 namespace fs = std::filesystem;
 
-static constexpr const char* APP_VERSION = "1.0.0";
+static constexpr const char* APP_VERSION = "1.1.0";
 
 static std::string get_exe_dir() {
 #ifdef _WIN32

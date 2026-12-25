@@ -173,7 +173,7 @@ def compile_cpp_linux(out_bin: pathlib.Path, src_cpp: pathlib.Path, rebuild_kern
     cxx = os.environ.get("CXX", "g++")
     kobj = BUILD_DIR / "embedded_kernels_linux.o"
     kcpp = BUILD_DIR / "embedded_kernels.cpp"
-    if rebuild_kernels_obj or not kobj.exists():
+    if rebuild_kernels_obj or not kobj.exists() or kcpp.stat().st_mtime > kobj.stat().st_mtime:
         subprocess.run([cxx, "-c", "-O1", f"-I{BUILD_DIR}", str(kcpp), "-o", str(kobj)], check=True)
     cmd = [
         cxx, "-std=c++20", "-O2", "-pthread",
@@ -200,7 +200,7 @@ def compile_cpp(out_exe: pathlib.Path, src_cpp: pathlib.Path, rebuild_kernels_ob
         "@echo off",
         f'call "{vcvars}" >nul',
     ]
-    if rebuild_kernels_obj or not kobj.exists():
+    if rebuild_kernels_obj or not kobj.exists() or kcpp.stat().st_mtime > kobj.stat().st_mtime:
         lines.append(
             f'cl.exe /nologo /c /O1 /MT /I"{BUILD_DIR}" "{kcpp}" /Fo:"{kobj}" || exit /b 1'
         )

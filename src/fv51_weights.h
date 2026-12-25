@@ -336,14 +336,6 @@ struct Neutrino2Weights {
                 throw std::runtime_error("Weights file is truncated at " + e.name + ": " + path);
         };
         std::vector<uint8_t> io_buf;
-        auto read_cpu = [&](const std::string& name, void* dst, size_t expected_bytes) {
-            auto it = entries.find(name);
-            if (it == entries.end()) throw std::runtime_error("Missing tensor: " + name);
-            if (expected_bytes && it->second.nbytes != expected_bytes) {
-                throw std::runtime_error("Size mismatch on " + name);
-            }
-            read_at(it->second, dst);
-        };
 
         auto load_vec = [&](const std::string& name, auto& vec) {
             auto it = entries.find(name);
@@ -398,8 +390,6 @@ struct Neutrino2Weights {
             gpu_weight_bytes += nb;
             return dptr;
         };
-
-        auto has_t = [&](const std::string& name) { return entries.find(name) != entries.end(); };
 
         // 2. Global tensors & LM head (load non-MoE first so hot attention + LM-head always stay on GPU!)
         exp_lut_i8      = upload_gpu("exp_lut_i8");
