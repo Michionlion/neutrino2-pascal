@@ -1464,27 +1464,41 @@ extern "C" __global__ void n2_router_select_top8(
 //       dot((-rp if bit else rp), xq) == __dp4a(rp ^ flip, xq, __dp4a(add1, xq, iacc))
 //     4.3x FEWER ALU ops than FP32+I2F, 4x smaller shared x_q (2.25 KB), 15.2 TOPS on GTX 1060!
 // ============================================================================
-__device__ __forceinline__ int32_t trellis_dot1_dp4a(
-    uint16_t state,
-    const uint32_t* __restrict__ s_lut,
-    int32_t xq,
-    int32_t iacc
-) {
-    uint16_t h = (uint16_t)(state ^ (state >> 8));
-    h = (uint16_t)(h * 34997u);
-    h = (uint16_t)(h ^ (h >> 7));
-    h = (uint16_t)(h * 56109u);
-    uint32_t lut_idx = ((uint32_t)h ^ ((uint32_t)h >> 9)) & 1023u;
-    uint32_t smask = ((uint32_t)h >> 10) & 15u;
-    uint32_t rot = ((uint32_t)h >> 14) & 3u;
+// One trellis state decodes to 4 int8 weights: a 16-bit hash of the state picks a shared LUT word (10 bits), a byte
+// rotation (2) and 4 signs. This is the hot spot of the model (~40% of a decode step), so it is written for the fewest
+// Maxwell/Pascal instructions: XMAD and BFE read just the bits they need, so 16-bit wrap-around needs no masking.
+// Bits 16 and up of `state` and of every intermediate are garbage and never reach the result.
+template <int P, int N> __device__ __forceinline__ uint32_t bfe32(uint32_t x) {
+    uint32_t r; asm("bfe.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(x), "n"(P), "n"(N)); return r;
+}
+template <int M> __device__ __forceinline__ uint32_t mulw16(uint32_t x) {
+    uint32_t r; asm("mul.wide.u16 %0, %1, %2;" : "=r"(r) : "h"((uint16_t)x), "n"(M)); return r;
+}
+template <int P, int N> __device__ __forceinline__ uint32_t bfi32(uint32_t f, uint32_t b) {
+    uint32_t r; asm("bfi.b32 %0, %1, %2, %3, %4;" : "=r"(r) : "r"(f), "r"(b), "n"(P), "n"(N)); return r;
+}
 
-    uint32_t packed = s_lut[lut_idx];
-    uint32_t rp = __byte_perm(packed, packed, 0x32103210u >> (rot << 2));
-
-    uint32_t add1 = (smask * 0x00204081u) & 0x01010101u;
-    uint32_t flip = add1 * 255u;
-    iacc = __dp4a((int32_t)(rp ^ flip), xq, iacc);
-    return __dp4a((int32_t)add1, xq, iacc);
+#define N2_TRELLIS_LUT 1040      // shared LUT words: 1024 packed int8x4, then 16 sign masks (bit i set -> byte i = 0xFF)
+__device__ __forceinline__ uint32_t trellis_sign_mask(int i) {
+    return ((i & 1) ? 0xFFu : 0u) | ((i & 2) ? 0xFF00u : 0u) | ((i & 4) ? 0xFF0000u : 0u) | ((i & 8) ? 0xFF000000u : 0u);
+}
+// Weight i of the state is (int8)w.i - (int8)neg.i: w is the one's complement where neg.i = 0xFF (-1).
+__device__ __forceinline__ uint32_t trellis_decode(uint32_t state, const uint32_t* __restrict__ s_lut, uint32_t& neg) {
+    uint32_t h = state ^ bfe32<8, 8>(state);
+    h = mulw16<34997>(h);
+    h ^= bfe32<7, 9>(h);
+    h = mulw16<56109>(h);
+    const uint32_t idx = h ^ bfe32<9, 7>(h);
+    const uint32_t packed = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(s_lut) + bfi32<2, 10>(idx, 0u));
+    neg = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(s_lut + 1024) + ((h >> 8) & 0x3Cu));
+    return __funnelshift_r(packed, packed, (h >> 11) & 24u) ^ neg;
+}
+// The dot product with xq is iacc - nacc.
+__device__ __forceinline__ void trellis_dot1(uint32_t state, const uint32_t* __restrict__ s_lut, int32_t xq, int32_t& iacc, int32_t& nacc) {
+    uint32_t neg;
+    const uint32_t w = trellis_decode(state, s_lut, neg);
+    iacc = __dp4a((int32_t)w, xq, iacc);
+    nacc = __dp4a((int32_t)neg, xq, nacc);
 }
 
 // Warp-cooperative quantization of 576 Hadamard-rotated floats -> 144 int32 (int8x4) in shared mem!
@@ -1532,7 +1546,7 @@ __device__ __forceinline__ float trellis_subblock_dot_dp4a(
     int rate,
     float x_sc
 ) {
-    int32_t iacc = 0;
+    int32_t iacc = 0, nacc = 0;
     if (rate == 4) {
         const uint2* p = reinterpret_cast<const uint2*>(sub_ptr);
         uint32_t prev = __ldg(p + 256 + lane).y;
@@ -1541,23 +1555,23 @@ __device__ __forceinline__ float trellis_subblock_dot_dp4a(
             uint2 v = __ldg(p + (k << 5) + lane);
             uint32_t w0 = v.x, w1 = v.y;
             int xi = k << 4;
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, w0, 4),  s_lut, x_sub[xi + 0], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, w0, 8),  s_lut, x_sub[xi + 1], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, w0, 12), s_lut, x_sub[xi + 2], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 16),           s_lut, x_sub[xi + 3], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 12),           s_lut, x_sub[xi + 4], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 8),            s_lut, x_sub[xi + 5], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 4),            s_lut, x_sub[xi + 6], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0),                 s_lut, x_sub[xi + 7], iacc);
+            trellis_dot1(fshl32(prev, w0, 4), s_lut, x_sub[xi + 0], iacc, nacc);
+            trellis_dot1(fshl32(prev, w0, 8), s_lut, x_sub[xi + 1], iacc, nacc);
+            trellis_dot1(fshl32(prev, w0, 12), s_lut, x_sub[xi + 2], iacc, nacc);
+            trellis_dot1((w0 >> 16), s_lut, x_sub[xi + 3], iacc, nacc);
+            trellis_dot1((w0 >> 12), s_lut, x_sub[xi + 4], iacc, nacc);
+            trellis_dot1((w0 >> 8), s_lut, x_sub[xi + 5], iacc, nacc);
+            trellis_dot1((w0 >> 4), s_lut, x_sub[xi + 6], iacc, nacc);
+            trellis_dot1((w0), s_lut, x_sub[xi + 7], iacc, nacc);
 
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w0, w1, 4),    s_lut, x_sub[xi + 8], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w0, w1, 8),    s_lut, x_sub[xi + 9], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w0, w1, 12),   s_lut, x_sub[xi + 10], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 16),           s_lut, x_sub[xi + 11], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 12),           s_lut, x_sub[xi + 12], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 8),            s_lut, x_sub[xi + 13], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 4),            s_lut, x_sub[xi + 14], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1),                 s_lut, x_sub[xi + 15], iacc);
+            trellis_dot1(fshl32(w0, w1, 4), s_lut, x_sub[xi + 8], iacc, nacc);
+            trellis_dot1(fshl32(w0, w1, 8), s_lut, x_sub[xi + 9], iacc, nacc);
+            trellis_dot1(fshl32(w0, w1, 12), s_lut, x_sub[xi + 10], iacc, nacc);
+            trellis_dot1((w1 >> 16), s_lut, x_sub[xi + 11], iacc, nacc);
+            trellis_dot1((w1 >> 12), s_lut, x_sub[xi + 12], iacc, nacc);
+            trellis_dot1((w1 >> 8), s_lut, x_sub[xi + 13], iacc, nacc);
+            trellis_dot1((w1 >> 4), s_lut, x_sub[xi + 14], iacc, nacc);
+            trellis_dot1((w1), s_lut, x_sub[xi + 15], iacc, nacc);
             prev = w1;
         }
     } else if (rate == 5) {
@@ -1569,23 +1583,23 @@ __device__ __forceinline__ float trellis_subblock_dot_dp4a(
             uint32_t w2 = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(ch + 256) + lane);
             uint32_t w0 = v.x, w1 = v.y;
             int xi = k << 4;
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, w0, 5),  s_lut, x_sub[xi + 0], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, w0, 10), s_lut, x_sub[xi + 1], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, w0, 15), s_lut, x_sub[xi + 2], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 12),           s_lut, x_sub[xi + 3], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 7),            s_lut, x_sub[xi + 4], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 2),            s_lut, x_sub[xi + 5], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w0, w1, 3),    s_lut, x_sub[xi + 6], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w0, w1, 8),    s_lut, x_sub[xi + 7], iacc);
+            trellis_dot1(fshl32(prev, w0, 5), s_lut, x_sub[xi + 0], iacc, nacc);
+            trellis_dot1(fshl32(prev, w0, 10), s_lut, x_sub[xi + 1], iacc, nacc);
+            trellis_dot1(fshl32(prev, w0, 15), s_lut, x_sub[xi + 2], iacc, nacc);
+            trellis_dot1((w0 >> 12), s_lut, x_sub[xi + 3], iacc, nacc);
+            trellis_dot1((w0 >> 7), s_lut, x_sub[xi + 4], iacc, nacc);
+            trellis_dot1((w0 >> 2), s_lut, x_sub[xi + 5], iacc, nacc);
+            trellis_dot1(fshl32(w0, w1, 3), s_lut, x_sub[xi + 6], iacc, nacc);
+            trellis_dot1(fshl32(w0, w1, 8), s_lut, x_sub[xi + 7], iacc, nacc);
 
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w0, w1, 13),   s_lut, x_sub[xi + 8], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 14),           s_lut, x_sub[xi + 9], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 9),            s_lut, x_sub[xi + 10], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 4),            s_lut, x_sub[xi + 11], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)((w1 << 1) | (w2 >> 15)),  s_lut, x_sub[xi + 12], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)((w1 << 6) | (w2 >> 10)),  s_lut, x_sub[xi + 13], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)((w1 << 11) | (w2 >> 5)),  s_lut, x_sub[xi + 14], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w2),                      s_lut, x_sub[xi + 15], iacc);
+            trellis_dot1(fshl32(w0, w1, 13), s_lut, x_sub[xi + 8], iacc, nacc);
+            trellis_dot1((w1 >> 14), s_lut, x_sub[xi + 9], iacc, nacc);
+            trellis_dot1((w1 >> 9), s_lut, x_sub[xi + 10], iacc, nacc);
+            trellis_dot1((w1 >> 4), s_lut, x_sub[xi + 11], iacc, nacc);
+            trellis_dot1(((w1 << 1) | (w2 >> 15)), s_lut, x_sub[xi + 12], iacc, nacc);
+            trellis_dot1(((w1 << 6) | (w2 >> 10)), s_lut, x_sub[xi + 13], iacc, nacc);
+            trellis_dot1(((w1 << 11) | (w2 >> 5)), s_lut, x_sub[xi + 14], iacc, nacc);
+            trellis_dot1((w2), s_lut, x_sub[xi + 15], iacc, nacc);
             prev = w2;
         }
     } else if (rate == 6) {
@@ -1597,23 +1611,23 @@ __device__ __forceinline__ float trellis_subblock_dot_dp4a(
             uint32_t w2 = __ldg(reinterpret_cast<const uint32_t*>(ch + 256) + lane);
             uint32_t w0 = v.x, w1 = v.y;
             int xi = k << 4;
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, w0, 6),  s_lut, x_sub[xi + 0], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, w0, 12), s_lut, x_sub[xi + 1], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 14),           s_lut, x_sub[xi + 2], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 8),            s_lut, x_sub[xi + 3], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 2),            s_lut, x_sub[xi + 4], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w0, w1, 4),    s_lut, x_sub[xi + 5], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w0, w1, 10),   s_lut, x_sub[xi + 6], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 16),           s_lut, x_sub[xi + 7], iacc);
+            trellis_dot1(fshl32(prev, w0, 6), s_lut, x_sub[xi + 0], iacc, nacc);
+            trellis_dot1(fshl32(prev, w0, 12), s_lut, x_sub[xi + 1], iacc, nacc);
+            trellis_dot1((w0 >> 14), s_lut, x_sub[xi + 2], iacc, nacc);
+            trellis_dot1((w0 >> 8), s_lut, x_sub[xi + 3], iacc, nacc);
+            trellis_dot1((w0 >> 2), s_lut, x_sub[xi + 4], iacc, nacc);
+            trellis_dot1(fshl32(w0, w1, 4), s_lut, x_sub[xi + 5], iacc, nacc);
+            trellis_dot1(fshl32(w0, w1, 10), s_lut, x_sub[xi + 6], iacc, nacc);
+            trellis_dot1((w1 >> 16), s_lut, x_sub[xi + 7], iacc, nacc);
 
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 10),           s_lut, x_sub[xi + 8], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 4),            s_lut, x_sub[xi + 9], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w1, w2, 2),    s_lut, x_sub[xi + 10], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w1, w2, 8),    s_lut, x_sub[xi + 11], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w1, w2, 14),   s_lut, x_sub[xi + 12], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w2 >> 12),           s_lut, x_sub[xi + 13], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w2 >> 6),            s_lut, x_sub[xi + 14], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w2),                 s_lut, x_sub[xi + 15], iacc);
+            trellis_dot1((w1 >> 10), s_lut, x_sub[xi + 8], iacc, nacc);
+            trellis_dot1((w1 >> 4), s_lut, x_sub[xi + 9], iacc, nacc);
+            trellis_dot1(fshl32(w1, w2, 2), s_lut, x_sub[xi + 10], iacc, nacc);
+            trellis_dot1(fshl32(w1, w2, 8), s_lut, x_sub[xi + 11], iacc, nacc);
+            trellis_dot1(fshl32(w1, w2, 14), s_lut, x_sub[xi + 12], iacc, nacc);
+            trellis_dot1((w2 >> 12), s_lut, x_sub[xi + 13], iacc, nacc);
+            trellis_dot1((w2 >> 6), s_lut, x_sub[xi + 14], iacc, nacc);
+            trellis_dot1((w2), s_lut, x_sub[xi + 15], iacc, nacc);
             prev = w2;
         }
     } else if (rate == 7) {
@@ -1626,23 +1640,23 @@ __device__ __forceinline__ float trellis_subblock_dot_dp4a(
             uint32_t w3 = (uint32_t)__ldg(reinterpret_cast<const uint16_t*>(ch + 384) + lane);
             uint32_t w0 = v.x, w1 = v.y;
             int xi = k << 4;
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, w0, 7),  s_lut, x_sub[xi + 0], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, w0, 14), s_lut, x_sub[xi + 1], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 11),           s_lut, x_sub[xi + 2], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w0 >> 4),            s_lut, x_sub[xi + 3], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w0, w1, 3),    s_lut, x_sub[xi + 4], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w0, w1, 10),   s_lut, x_sub[xi + 5], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 15),           s_lut, x_sub[xi + 6], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 8),            s_lut, x_sub[xi + 7], iacc);
+            trellis_dot1(fshl32(prev, w0, 7), s_lut, x_sub[xi + 0], iacc, nacc);
+            trellis_dot1(fshl32(prev, w0, 14), s_lut, x_sub[xi + 1], iacc, nacc);
+            trellis_dot1((w0 >> 11), s_lut, x_sub[xi + 2], iacc, nacc);
+            trellis_dot1((w0 >> 4), s_lut, x_sub[xi + 3], iacc, nacc);
+            trellis_dot1(fshl32(w0, w1, 3), s_lut, x_sub[xi + 4], iacc, nacc);
+            trellis_dot1(fshl32(w0, w1, 10), s_lut, x_sub[xi + 5], iacc, nacc);
+            trellis_dot1((w1 >> 15), s_lut, x_sub[xi + 6], iacc, nacc);
+            trellis_dot1((w1 >> 8), s_lut, x_sub[xi + 7], iacc, nacc);
 
-            iacc = trellis_dot1_dp4a((uint16_t)(w1 >> 1),            s_lut, x_sub[xi + 8], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w1, w2, 6),    s_lut, x_sub[xi + 9], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(w1, w2, 13),   s_lut, x_sub[xi + 10], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w2 >> 12),           s_lut, x_sub[xi + 11], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w2 >> 5),            s_lut, x_sub[xi + 12], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)((w2 << 2) | (w3 >> 14)), s_lut, x_sub[xi + 13], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)((w2 << 9) | (w3 >> 7)),  s_lut, x_sub[xi + 14], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(w3),                     s_lut, x_sub[xi + 15], iacc);
+            trellis_dot1((w1 >> 1), s_lut, x_sub[xi + 8], iacc, nacc);
+            trellis_dot1(fshl32(w1, w2, 6), s_lut, x_sub[xi + 9], iacc, nacc);
+            trellis_dot1(fshl32(w1, w2, 13), s_lut, x_sub[xi + 10], iacc, nacc);
+            trellis_dot1((w2 >> 12), s_lut, x_sub[xi + 11], iacc, nacc);
+            trellis_dot1((w2 >> 5), s_lut, x_sub[xi + 12], iacc, nacc);
+            trellis_dot1(((w2 << 2) | (w3 >> 14)), s_lut, x_sub[xi + 13], iacc, nacc);
+            trellis_dot1(((w2 << 9) | (w3 >> 7)), s_lut, x_sub[xi + 14], iacc, nacc);
+            trellis_dot1((w3), s_lut, x_sub[xi + 15], iacc, nacc);
             prev = w3;
         }
     } else { // rate == 8
@@ -1652,29 +1666,29 @@ __device__ __forceinline__ float trellis_subblock_dot_dp4a(
         for (int k = 0; k < 9; ++k) {
             uint4 v = __ldg(p + (k << 5) + lane);
             int xi = k << 4;
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(prev, v.x, 8), s_lut, x_sub[xi + 0], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.x >> 16),          s_lut, x_sub[xi + 1], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.x >> 8),           s_lut, x_sub[xi + 2], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.x),                s_lut, x_sub[xi + 3], iacc);
+            trellis_dot1(fshl32(prev, v.x, 8), s_lut, x_sub[xi + 0], iacc, nacc);
+            trellis_dot1((v.x >> 16), s_lut, x_sub[xi + 1], iacc, nacc);
+            trellis_dot1((v.x >> 8), s_lut, x_sub[xi + 2], iacc, nacc);
+            trellis_dot1((v.x), s_lut, x_sub[xi + 3], iacc, nacc);
 
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(v.x, v.y, 8),  s_lut, x_sub[xi + 4], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.y >> 16),          s_lut, x_sub[xi + 5], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.y >> 8),           s_lut, x_sub[xi + 6], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.y),                s_lut, x_sub[xi + 7], iacc);
+            trellis_dot1(fshl32(v.x, v.y, 8), s_lut, x_sub[xi + 4], iacc, nacc);
+            trellis_dot1((v.y >> 16), s_lut, x_sub[xi + 5], iacc, nacc);
+            trellis_dot1((v.y >> 8), s_lut, x_sub[xi + 6], iacc, nacc);
+            trellis_dot1((v.y), s_lut, x_sub[xi + 7], iacc, nacc);
 
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(v.y, v.z, 8),  s_lut, x_sub[xi + 8], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.z >> 16),          s_lut, x_sub[xi + 9], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.z >> 8),           s_lut, x_sub[xi + 10], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.z),                s_lut, x_sub[xi + 11], iacc);
+            trellis_dot1(fshl32(v.y, v.z, 8), s_lut, x_sub[xi + 8], iacc, nacc);
+            trellis_dot1((v.z >> 16), s_lut, x_sub[xi + 9], iacc, nacc);
+            trellis_dot1((v.z >> 8), s_lut, x_sub[xi + 10], iacc, nacc);
+            trellis_dot1((v.z), s_lut, x_sub[xi + 11], iacc, nacc);
 
-            iacc = trellis_dot1_dp4a((uint16_t)fshl32(v.z, v.w, 8),  s_lut, x_sub[xi + 12], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.w >> 16),          s_lut, x_sub[xi + 13], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.w >> 8),           s_lut, x_sub[xi + 14], iacc);
-            iacc = trellis_dot1_dp4a((uint16_t)(v.w),                s_lut, x_sub[xi + 15], iacc);
+            trellis_dot1(fshl32(v.z, v.w, 8), s_lut, x_sub[xi + 12], iacc, nacc);
+            trellis_dot1((v.w >> 16), s_lut, x_sub[xi + 13], iacc, nacc);
+            trellis_dot1((v.w >> 8), s_lut, x_sub[xi + 14], iacc, nacc);
+            trellis_dot1((v.w), s_lut, x_sub[xi + 15], iacc, nacc);
             prev = v.w;
         }
     }
-    return (float)iacc * x_sc;
+    return (float)(iacc - nacc) * x_sc;
 }
 
 // ============================================================================
@@ -1697,12 +1711,13 @@ extern "C" __global__ void n2_moe_gu_trellis(
     const int sub  = tid >> 5;        // 0..3
     const int lane = tid & 31;
 
-    __shared__ uint32_t s_lut[1024];
+    __shared__ uint32_t s_lut[N2_TRELLIS_LUT];
     __shared__ int32_t s_xq[4][144];  // 2.25 KB: 4x smaller than float4 -> zero occupancy loss!
     __shared__ float s_red[128];
 
     #pragma unroll
     for (int i = tid; i < 1024; i += 128) s_lut[i] = __ldg(exp_lut_i8 + i);
+    if (tid < 16) s_lut[1024 + tid] = trellis_sign_mask(tid);
     const float4* x_sub = reinterpret_cast<const float4*>(x_rot + (size_t)tok * 2304) + sub * 144;
     float x_sc = warp_quantize_576_i8(x_sub, s_xq[sub], lane);
     __syncthreads();
@@ -1814,13 +1829,14 @@ extern "C" __global__ void n2_moe_dn_trellis(
     const int sub  = wid & 1;             // 0 or 1 (which of the 2 subblocks of 576)
     const int lane = tid & 31;
 
-    __shared__ uint32_t s_lut[1024];
+    __shared__ uint32_t s_lut[N2_TRELLIS_LUT];
     __shared__ int32_t s_xq[2][144];  // 1.125 KB shared across warps 0..1 & 2..3!
     __shared__ float s_xsc[2];
     __shared__ float s_red[128];
 
     #pragma unroll
     for (int i = tid; i < 1024; i += 128) s_lut[i] = __ldg(exp_lut_i8 + i);
+    if (tid < 16) s_lut[1024 + tid] = trellis_sign_mask(tid);
     if (t_in == 0) {
         const float4* x_sub = reinterpret_cast<const float4*>(dn_rot + ((size_t)tok * 8 + slot) * 1152) + sub * 144;
         float x_sc = warp_quantize_576_i8(x_sub, s_xq[sub], lane);
@@ -1989,11 +2005,12 @@ extern "C" __global__ void n2_lmhead_t3_trellis_r8(
     const int sub = tid >> 5;         // 0..3
     const int lane = tid & 31;
 
-    __shared__ uint32_t s_lut[1024];
+    __shared__ uint32_t s_lut[N2_TRELLIS_LUT];
     __shared__ int32_t s_xq[4][144];
     __shared__ float s_red[128];
     #pragma unroll
     for (int i = tid; i < 1024; i += 128) s_lut[i] = __ldg(vocab_lut_i8 + i);
+    if (tid < 16) s_lut[1024 + tid] = trellis_sign_mask(tid);
     const float4* x_sub = reinterpret_cast<const float4*>(x_rot) + sub * 144;
     float x_sc = warp_quantize_576_i8(x_sub, s_xq[sub], lane);
     __syncthreads();
@@ -3030,23 +3047,101 @@ extern "C" __global__ void __launch_bounds__(128, 4) n2_oproj_batch(
 }
 
 // ============================================================================
+// Small batches (T <= 8, e.g. checking drafted tokens): same math as the batched kernels above, cut into many
+// more, smaller blocks. The prefill shapes put a whole matrix into a handful of blocks, which leaves most SMs idle
+// when there are only a few tokens.
+// ============================================================================
+
+// All five attention projections in one launch. Row tiles: q 0..95, o_gate 96..191, rel 192..203, idle ..207,
+// k 208..239, v 240..271. Grid: (272 / 4R, ceil(T / NT), 1), Block: (128, 1, 1).
+template <int R, int NT, bool NF5>
+__device__ __forceinline__ void attn_qkv_small(
+    const uint4* __restrict__ q_pay,   const uint16_t* __restrict__ q_sc,
+    const uint4* __restrict__ og_pay,  const uint16_t* __restrict__ og_sc,
+    const uint4* __restrict__ rel_pay, const uint16_t* __restrict__ rel_sc,
+    const void* __restrict__ k_pay, const uint16_t* __restrict__ k_sc,
+    const void* __restrict__ v_pay, const uint16_t* __restrict__ v_sc,
+    const float* __restrict__ x_rot, const uint16_t* __restrict__ q_eora_A, const float* __restrict__ q_eora_u,
+    float* __restrict__ q_out, float* __restrict__ og_out, float* __restrict__ rel_out,
+    float* __restrict__ k_out, float* __restrict__ v_out, int is_sliding, int x_stride, int T
+) {
+    __shared__ float4 s_x[NT][N2_XCH / 4];
+    const int tok0 = blockIdx.y * NT;
+    const int nt = min(NT, T - tok0);
+    const int gt = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
+    if (blockIdx.x * 4 * R >= 208) {
+        const int kt = gt - 208;
+        const bool is_v = kt >= 32;
+        const float* x = x_rot + (is_sliding ? 0 : (is_v ? 4608 : 2304));
+        dense_rows<R, NT, 2304, NF5>(is_v ? v_pay : k_pay, is_v ? v_sc : k_sc, kt & 31, x, x_stride, tok0, nt, true,
+                                     s_x, is_v ? v_out : k_out, 1024);
+        return;
+    }
+    const uint4* p = q_pay; const uint16_t* s = q_sc; float* out = q_out;
+    int tile = gt, width = 3072;
+    if (gt >= 192)     { p = rel_pay; s = rel_sc; tile = gt - 192; out = rel_out; width = 384; }
+    else if (gt >= 96) { p = og_pay; s = og_sc; tile = gt - 96; out = og_out; }
+    dense_rows<R, NT, 2304, false>(p, s, tile, x_rot, x_stride, tok0, nt, gt < 204, s_x, out, width);
+    if (gt < 96 && q_eora_A && q_eora_u) eora_rows<R, NT>(out, width, q_eora_A, q_eora_u, tile, tok0, nt);
+}
+#define N2_QKV_SMALL(NAME, NF5) \
+extern "C" __global__ void __launch_bounds__(128, 4) NAME( \
+    const uint4* __restrict__ q_pay, const uint16_t* __restrict__ q_sc, \
+    const uint4* __restrict__ og_pay, const uint16_t* __restrict__ og_sc, \
+    const uint4* __restrict__ rel_pay, const uint16_t* __restrict__ rel_sc, \
+    const void* __restrict__ k_pay, const uint16_t* __restrict__ k_sc, \
+    const void* __restrict__ v_pay, const uint16_t* __restrict__ v_sc, \
+    const float* __restrict__ x_rot, const uint16_t* __restrict__ q_eora_A, const float* __restrict__ q_eora_u, \
+    float* __restrict__ q_out, float* __restrict__ og_out, float* __restrict__ rel_out, \
+    float* __restrict__ k_out, float* __restrict__ v_out, int is_sliding, int x_stride, int T \
+) { \
+    attn_qkv_small<2, 4, NF5>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, k_pay, k_sc, v_pay, v_sc, x_rot, \
+                              q_eora_A, q_eora_u, q_out, og_out, rel_out, k_out, v_out, is_sliding, x_stride, T); \
+}
+N2_QKV_SMALL(n2_attn_qkv_small_nf4, false)
+N2_QKV_SMALL(n2_attn_qkv_small_nf5, true)
+
+// Per-token O projection, cheaper for one or two tokens. Grid: (72, T, 1), Block: (256, 1, 1).
+extern "C" __global__ void n2_oproj_each(
+    const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
+    const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
+) {
+    __shared__ float s_red[256];
+    const int tile = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    s_red[tid] = nf4_g128_dot_range(o_pay, o_sc, o_rot + (size_t)tok * 3072, tile, lane, 24, wid * 3, wid * 3 + 3);
+    __syncthreads();
+    if (tid < 32) {
+        float sum = s_red[lane] + s_red[lane + 32] + s_red[lane + 64] + s_red[lane + 96]
+                  + s_red[lane + 128] + s_red[lane + 160] + s_red[lane + 192] + s_red[lane + 224];
+        if (o_eora_A && o_eora_u) sum = eora_add(sum, o_eora_A, tile, lane, o_eora_u + (size_t)tok * 32);
+        out[(size_t)tok * 2304 + (tile << 5) + lane] = sum;
+    }
+}
+
+// Grid: (36, ceil(T / 4), 1), Block: (64, 1, 1): one row tile per warp.
+extern "C" __global__ void __launch_bounds__(64, 8) n2_oproj_small(
+    const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
+    const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
+) {
+    __shared__ float4 s_x[4][N2_XCH / 4];
+    const int tok0 = blockIdx.y * 4;
+    const int nt = min(4, T - tok0);
+    const int tile = blockIdx.x * 2 + (threadIdx.x >> 5);
+    dense_rows<1, 4, 3072, false>(o_pay, o_sc, tile, o_rot, 3072, tok0, nt, true, s_x, out, 2304);
+    if (o_eora_A && o_eora_u) eora_rows<1, 4>(out, 2304, o_eora_A, o_eora_u, tile, tok0, nt);
+}
+
+// ============================================================================
 // Grouped MoE projections: each expert row decoded once for up to NT tokens that picked the expert
 //     Decoding one trellis state (hash + random shared LUT read) costs ~9 SM cycles per warp; applying it to a
 //     token costs ~1. The sign fix-up is folded into the decoded bytes, so a token needs one __dp4a, not two.
 // ============================================================================
 
-// state -> 4 signed int8 weights: dot(result, x) == trellis_dot1_dp4a(state, lut, x, 0).
+// state -> 4 signed int8 weights, signs folded in: worth it once a weight serves more than two tokens.
 __device__ __forceinline__ int32_t trellis_decode_i8x4(uint32_t state, const uint32_t* __restrict__ s_lut) {
-    uint16_t h = (uint16_t)state;
-    h = (uint16_t)(h ^ (h >> 8));
-    h = (uint16_t)(h * 34997u);
-    h = (uint16_t)(h ^ (h >> 7));
-    h = (uint16_t)(h * 56109u);
-    const uint32_t packed = s_lut[((uint32_t)h ^ ((uint32_t)h >> 9)) & 1023u];
-    const uint32_t rp = __byte_perm(packed, packed, 0x32103210u >> (((uint32_t)h >> 14) << 2));
-    const uint32_t add1 = ((((uint32_t)h >> 10) & 15u) * 0x00204081u) & 0x01010101u;
-    const uint32_t v = rp ^ (add1 * 255u);                                  // one's complement where negated
-    return (int32_t)(((v & 0x7F7F7F7Fu) + add1) ^ (v & 0x80808080u));       // bytewise +1, no carry between bytes
+    uint32_t neg;
+    const uint32_t v = trellis_decode(state, s_lut, neg);
+    return (int32_t)(((v & 0x7F7F7F7Fu) + (neg & 0x01010101u)) ^ (v & 0x80808080u));   // bytewise +1, no carry between bytes
 }
 
 // The 16 states of 16-vector chunk k of one lane's 576-weight sub-block; prev carries the last word across chunks.
@@ -3166,32 +3261,65 @@ __device__ __forceinline__ void trellis_subblock_tokens(
     int lane, int32_t* iacc
 ) {
     uint32_t prev = trellis_first_prev<RATE>(sub_ptr, lane);
+    int32_t nacc[2] = { 0, 0 };
     #pragma unroll 1
     for (int k = 0; k < 9; ++k) {
         uint32_t st[16];
         trellis_states<RATE>(sub_ptr, k, lane, prev, st);
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
+            if (NT <= 2) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    uint32_t neg;
+                    const uint32_t w = trellis_decode(st[q * 4 + j], s_lut, neg);
+                    #pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        const int32_t x = reinterpret_cast<const int32_t*>(s_xq[t])[(k * 4 + q) * 4 + j];
+                        iacc[t] = __dp4a((int32_t)w, x, iacc[t]);
+                        nacc[t] = __dp4a((int32_t)neg, x, nacc[t]);
+                    }
+                }
+                continue;
+            }
             int32_t w[4];
             #pragma unroll
             for (int j = 0; j < 4; ++j) w[j] = trellis_decode_i8x4(st[q * 4 + j], s_lut);
+            constexpr int TB = NT < 4 ? NT : 4;     // tokens per branch
             #pragma unroll
-            for (int tb = 0; tb < NT; tb += 4) {
+            for (int tb = 0; tb < NT; tb += TB) {
                 if (cnt <= tb) break;
                 #pragma unroll
-                for (int t = tb; t < tb + 4; ++t) {
+                for (int t = tb; t < tb + TB; ++t) {
                     const int4 x = s_xq[t][k * 4 + q];
                     iacc[t] = __dp4a(w[3], x.w, __dp4a(w[2], x.z, __dp4a(w[1], x.y, __dp4a(w[0], x.x, iacc[t]))));
                 }
             }
         }
     }
+    if (NT <= 2)
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) iacc[t] -= nacc[t];
 }
 
 // One segment (expert, <= NT tokens) per blockIdx.y; 8 warps = 8 row tiles sharing the LUT and the inputs.
 // NSUB sub-blocks of 576 inputs: 4 for gate-up (2304), 2 for down (1152). Grid: (9, max_segments, 1), Block: (256, 1, 1).
 // Per-token math is that of n2_moe_gu_trellis / n2_moe_dn_trellis. x_by_entry: x row = entry (tok * 8 + slot), else tok.
-template <int NT, int NSUB, bool X_BY_ENTRY>
+template <int NT>
+__device__ __forceinline__ void trellis_subblock_rate(
+    int rate, const uint8_t* __restrict__ sp, const int4 (*s_xq)[36], int cnt, const uint32_t* __restrict__ s_lut, int lane, int32_t* iacc
+) {
+    switch (rate) {
+        case 4:  trellis_subblock_tokens<4, NT>(sp, s_xq, cnt, s_lut, lane, iacc); break;
+        case 5:  trellis_subblock_tokens<5, NT>(sp, s_xq, cnt, s_lut, lane, iacc); break;
+        case 6:  trellis_subblock_tokens<6, NT>(sp, s_xq, cnt, s_lut, lane, iacc); break;
+        case 7:  trellis_subblock_tokens<7, NT>(sp, s_xq, cnt, s_lut, lane, iacc); break;
+        default: trellis_subblock_tokens<8, NT>(sp, s_xq, cnt, s_lut, lane, iacc); break;
+    }
+}
+
+// NW warps per block. NT <= 8 dispatches on the exact token count: most experts then serve only one or two tokens.
+template <int NT, int NW, int NSUB, bool X_BY_ENTRY>
 __device__ __forceinline__ void moe_grouped(
     const uint8_t* __restrict__ pay, const uint16_t* __restrict__ al, const uint4* __restrict__ moe_meta,
     const int* __restrict__ n_segs, const int4* __restrict__ seg_info, const int* __restrict__ seg_entries,
@@ -3201,14 +3329,15 @@ __device__ __forceinline__ void moe_grouped(
     const int4 si = seg_info[blockIdx.y];
     const int eid = si.x, cnt = si.y;
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    const int tile = blockIdx.x * 8 + wid;
+    const int tile = blockIdx.x * NW + wid;
 
-    __shared__ uint32_t s_lut[1024];
+    __shared__ uint32_t s_lut[N2_TRELLIS_LUT];
     __shared__ int4 s_xq[NT][36];
     __shared__ float s_xsc[NT];
     __shared__ int s_ent[NT];
     #pragma unroll
-    for (int i = tid; i < 1024; i += 256) s_lut[i] = __ldg(exp_lut_i8 + i);
+    for (int i = tid; i < 1024; i += NW * 32) s_lut[i] = __ldg(exp_lut_i8 + i);
+    if (tid < 16) s_lut[1024 + tid] = trellis_sign_mask(tid);
     if (tid < NT) s_ent[tid] = (tid < cnt) ? seg_entries[si.z + tid] : 0;
 
     const uint4 meta = __ldg(moe_meta + eid);
@@ -3221,7 +3350,7 @@ __device__ __forceinline__ void moe_grouped(
     for (int sub = 0; sub < NSUB; ++sub) {
         __syncthreads();
         #pragma unroll 1
-        for (int t = wid; t < cnt; t += 8) {
+        for (int t = wid; t < cnt; t += NW) {
             const float* xr = x + (size_t)(X_BY_ENTRY ? s_ent[t] : (s_ent[t] >> 3)) * (NSUB * 576) + sub * 576;
             const float sc = warp_quantize_576_i8(reinterpret_cast<const float4*>(xr), reinterpret_cast<int32_t*>(s_xq[t]), lane);
             if (lane == 0) s_xsc[t] = sc;
@@ -3231,13 +3360,9 @@ __device__ __forceinline__ void moe_grouped(
         #pragma unroll
         for (int t = 0; t < NT; ++t) iacc[t] = 0;
         const uint8_t* sp = tile_ptr + sub * sub_bytes;
-        switch (rate) {
-            case 4:  trellis_subblock_tokens<4, NT>(sp, s_xq, cnt, s_lut, lane, iacc); break;
-            case 5:  trellis_subblock_tokens<5, NT>(sp, s_xq, cnt, s_lut, lane, iacc); break;
-            case 6:  trellis_subblock_tokens<6, NT>(sp, s_xq, cnt, s_lut, lane, iacc); break;
-            case 7:  trellis_subblock_tokens<7, NT>(sp, s_xq, cnt, s_lut, lane, iacc); break;
-            default: trellis_subblock_tokens<8, NT>(sp, s_xq, cnt, s_lut, lane, iacc); break;
-        }
+        if (NT <= 8 && cnt == 1)      trellis_subblock_rate<1>(rate, sp, s_xq, cnt, s_lut, lane, iacc);
+        else if (NT <= 8 && cnt == 2) trellis_subblock_rate<2>(rate, sp, s_xq, cnt, s_lut, lane, iacc);
+        else                          trellis_subblock_rate<NT>(rate, sp, s_xq, cnt, s_lut, lane, iacc);
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const float part = __fmul_rn((float)iacc[t], s_xsc[t]);  // no FMA: the per-token kernels round it first
@@ -3252,16 +3377,18 @@ __device__ __forceinline__ void moe_grouped(
 }
 
 #define N2_MOE_NT 16         // tokens per expert segment (engine: MOE_NT)
-#define N2_MOE_GROUPED(NAME, NSUB, X_BY_ENTRY) \
-extern "C" __global__ void __launch_bounds__(256) NAME( \
+#define N2_MOE_GROUPED(NAME, NT, NW, NSUB, X_BY_ENTRY) \
+extern "C" __global__ void __launch_bounds__(NW * 32) NAME( \
     const uint8_t* __restrict__ pay, const uint16_t* __restrict__ al, const uint4* __restrict__ moe_meta, \
     const int* __restrict__ n_segs, const int4* __restrict__ seg_info, const int* __restrict__ seg_entries, \
     const float* __restrict__ x, const uint32_t* __restrict__ exp_lut_i8, float* __restrict__ out \
 ) { \
-    moe_grouped<N2_MOE_NT, NSUB, X_BY_ENTRY>(pay, al, moe_meta, n_segs, seg_info, seg_entries, x, exp_lut_i8, out); \
+    moe_grouped<NT, NW, NSUB, X_BY_ENTRY>(pay, al, moe_meta, n_segs, seg_info, seg_entries, x, exp_lut_i8, out); \
 }
-N2_MOE_GROUPED(n2_moe_gu_grouped, 4, false)
-N2_MOE_GROUPED(n2_moe_dn_grouped, 2, true)
+N2_MOE_GROUPED(n2_moe_gu_grouped, N2_MOE_NT, 8, 4, false)
+N2_MOE_GROUPED(n2_moe_dn_grouped, N2_MOE_NT, 8, 2, true)
+N2_MOE_GROUPED(n2_moe_gu_small, 8, 4, 4, false)     // T <= 8, Grid: (18, max_segments, 1), Block: (128, 1, 1)
+N2_MOE_GROUPED(n2_moe_dn_small, 8, 4, 2, true)
 
 // ============================================================================
 // Batched chunk attention, stage 1 (Q8 / Q4 KV): 16 consecutive positions x 3 query heads per block
@@ -3273,17 +3400,16 @@ N2_MOE_GROUPED(n2_moe_dn_grouped, 2, true)
 //     softmax sums, rescaling and value FMAs run in the per-token kernel's order.
 //     Grid: (8 KV heads, 16 splits, position groups), Block: (96, 1, 1).
 // ============================================================================
-#define N2_GQ 16                 // positions per group
-#define N2_GQH (N2_GQ * 3)       // query heads per block
-#define N2_GKEYS 80              // 64-key tile + up to 15 keys of window shift
-
 // 4 packed nibbles (low 16 bits) -> int8x4, value = nibble - 8.
 __device__ __forceinline__ int32_t q4_to_i8x4(uint32_t p) {
     const uint32_t n = (p & 0xFu) | ((p & 0xF0u) << 4) | ((p & 0xF00u) << 8) | ((p & 0xF000u) << 12);
     return (int32_t)((n | 0x80808080u) - 0x08080808u) ^ 0x80808080u;     // bytewise n - 8
 }
 
-extern "C" __global__ void __launch_bounds__(96) n2_gqa_batch_stage1(
+// N2_GQ: positions per group. The launch covers positions max(pos_base, p_first) .. q_end - 1, group z starting at p_first + z * N2_GQ.
+// A group must not cross a multiple of 16, so that all of it shares one split length (= the one token-by-token decoding uses).
+template <int N2_GQ>
+__device__ __forceinline__ void gqa_batch_stage1(
     const float* __restrict__ q_ready,      // [T, 24, 128]
     const void* __restrict__ k_cache, const void* __restrict__ v_cache,
     const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc,
@@ -3293,22 +3419,24 @@ extern "C" __global__ void __launch_bounds__(96) n2_gqa_batch_stage1(
     float* __restrict__ part_out,           // [T, 24, 16, 128]
     float* __restrict__ part_m,             // [T, 24, 16]
     float* __restrict__ part_l,             // [T, 24, 16]
-    int pos_base, int window, int kv_cap, int kv_mode, int T
+    int pos_base, int window, int kv_cap, int kv_mode, int p_first, int q_end
 ) {
+    constexpr int N2_GQH = N2_GQ * 3;                        // query heads per block
+    constexpr int N2_GKEYS = 64 + (N2_GQ < 16 ? 8 : 16);     // 64-key tile + up to N2_GQ - 1 keys of window shift
     const int kh = blockIdx.x, sp = blockIdx.y;
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     const bool q4 = kv_mode == 2;
     const float inv_sqrt_d = 0.08838834764831845f;
 
-    const int p0 = (pos_base & ~(N2_GQ - 1)) + (int)blockIdx.z * N2_GQ;      // position of query slot 0
-    const int t_end = min(pos_base + T, p0 + N2_GQ);                         // keys past the last query are never used
+    const int p0 = p_first + (int)blockIdx.z * N2_GQ;                        // position of query slot 0
+    const int t_end = min(q_end, p0 + N2_GQ);                         // keys past the last query are never used
     const int first0 = (window > 0 && p0 >= window) ? (p0 - window + 1) : 0;
     const int split = max(64, (p0 - first0 + 1 + 15) >> 4);
     const int beg0 = first0 + sp * split;
     // Query slot g: position p0 + g, own window start first0 + shift(g), tokens outside the chunk are skipped.
     #define N2_GPOS(g) (p0 + (g))
     #define N2_GSHIFT(g) (((window > 0 && N2_GPOS(g) >= window) ? (N2_GPOS(g) - window + 1) : 0) - first0)
-    #define N2_GVALID(g) (N2_GPOS(g) >= pos_base && N2_GPOS(g) < pos_base + T)
+    #define N2_GVALID(g) (N2_GPOS(g) >= pos_base && N2_GPOS(g) < q_end)
 
     __shared__ int4 s_q[N2_GQH][8];
     __shared__ float s_qsc[N2_GQH];
@@ -3490,6 +3618,21 @@ extern "C" __global__ void __launch_bounds__(96) n2_gqa_batch_stage1(
         }
     }
 }
+#define N2_GQA_BATCH(NAME, GQ) \
+extern "C" __global__ void __launch_bounds__(96) NAME( \
+    const float* __restrict__ q_ready, const void* __restrict__ k_cache, const void* __restrict__ v_cache, \
+    const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc, const void* __restrict__ k_stage, const void* __restrict__ v_stage, \
+    const float* __restrict__ k_stage_sc, const float* __restrict__ v_stage_sc, const float* __restrict__ rel_bias, \
+    float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l, \
+    int pos_base, int window, int kv_cap, int kv_mode, int p_first, int q_end \
+) { \
+    gqa_batch_stage1<GQ>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, k_stage, v_stage, k_stage_sc, v_stage_sc, rel_bias, part_out, part_m, part_l, \
+                         pos_base, window, kv_cap, kv_mode, p_first, q_end); \
+}
+N2_GQA_BATCH(n2_gqa_batch_stage1, 16)
+N2_GQA_BATCH(n2_gqa_batch_stage1_g8, 8)
+N2_GQA_BATCH(n2_gqa_batch_stage1_g4, 4)
+N2_GQA_BATCH(n2_gqa_batch_stage1_g2, 2)
 #undef N2_GPOS
 #undef N2_GSHIFT
 #undef N2_GVALID

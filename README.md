@@ -42,8 +42,8 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
   - GPU weights = `4,492.4 MiB` (`3,901 MiB` Trellis MoE + `441 MiB` NF4/NF5 attention + `150 MiB` 4-tier LM head)
   - Automatic pinned-host overflow (`cuMemHostAlloc` with `DEVICEMAP`) for cold MoE layers if free VRAM is tighter than usual
 - **Zero FP16 Arithmetic:** Pascal throttles FP16 ALU to 1/64 speed; FP16 is used strictly for storage via full-speed `cvt.f32.f16`.
-- **0 Bytes Register Spills in the 25 Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Of the 15 prefill kernels, 7 trade registers (80–150) for less memory traffic, and the 4 dense ones spill 24–144 bytes, which measured faster than any spill-free variant (`2.6 MiB` native CUBIN + `2.8 MiB` `compute_61` PTX embedded directly inside `neutrino2.exe`).
-- **Full-Speed Pascal `__dp4a` INT8 Trellis MoE & LM-Head:** Hadamard-rotated (`r51`) activations are warp-quantized to `int8x4` in shared memory with exact carry-free bytewise sign negation (`__dp4a(rp ^ flip, xq)` + `__dp4a(add1, xq)`).
+- **0 Bytes Register Spills in the 25 Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Of the 15 prefill kernels, 7 trade registers (80–150) for less memory traffic, and the 4 dense ones spill 24–144 bytes, which measured faster than any spill-free variant. The other kernels don't spill (`4.1 MiB` native CUBIN + `5.0 MiB` `compute_61` PTX embedded directly inside `neutrino2.exe`).
+- **Full-Speed Pascal `__dp4a` INT8 Trellis MoE & LM-Head:** Hadamard-rotated (`r51`) activations are warp-quantized to `int8x4` in shared memory with exact carry-free bytewise sign negation (`__dp4a(rp ^ neg, xq)` - `__dp4a(neg, xq)`). The state hash is written for the 16-bit multiply and bit-field instructions Pascal has, and the sign masks come from a shared-memory table: 12% less time per decoded token.
 - **Zero-Bank-Conflict `__shfl_sync` Register LUTs:** Eliminates constant-cache serialization for `NF3` / `NF4` / `NF5` weight dequantization (`2.9x–3.3x` faster attention & O-projections).
 - **CUDA Graphs (`cuGraphLaunch`):** Device-side `d_pos` captures all 48 looped passes + 4-tier LM head + argmax into a single GPU submission, eliminating ~960 Windows WDDM kernel launches per token.
 - **3:1 GQA-Shared Split-K FlashDecoding:** Reads each K/V head once across all 3 query heads (3× less KV bandwidth) and parallelizes sequence length 16× across SMs (**3.0× faster** at 2K+ context).
@@ -51,6 +51,7 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
   - *Dense projections:* on Pascal a 128-bit global load that every lane shares costs ~10 SM cycles per warp, an FMA ~0.3. Each thread therefore computes 4 rows x 8 tokens from inputs staged in shared memory, so one load feeds 16 FMAs.
   - *MoE:* the chunk's (token, expert) pairs are grouped by expert. Each trellis-coded row is decoded once for up to 16 tokens, and the sign is folded into the decoded bytes, which leaves one `__dp4a` per token instead of two.
   - *Attention (Q8/Q4 KV):* 16 consecutive positions x 3 query heads share each decoded key and value.
+  - *Small batches (up to 8 tokens):* separate kernels cut the work into many small blocks, because the prefill shapes would leave most SMs idle. One token uses the decode kernels. All of them give bit-identical results.
   - The chunk buffers take ~0.86 MiB per token. The chunk is halved automatically when they would push weights out of VRAM.
 - **Multi-Turn Prefix KV Cache Reuse** + native zero-dependency C++20 ByteLevel BPE tokenizer (exact token-ID parity with HuggingFace `tokenizers`).
 
@@ -70,8 +71,8 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 | Mode | Prefill, 128 tok | Prefill, 2K tok | Token-by-token prefill (`--prefill-chunk 1`) | Decode (pos 128 / 2048) |
 |---|---:|---:|---:|---:|
-| `Q8_0@16K` | 208 tok/s | 204 tok/s | ~29 tok/s | 27.5 / 26.0 tok/s |
-| `Q4_0@32K` | 208 tok/s | 199 tok/s | ~29 tok/s | 27.5 / 25.9 tok/s |
+| `Q8_0@16K` | 208 tok/s | 204 tok/s | ~33 tok/s | 31.3 / 29.3 tok/s |
+| `Q4_0@32K` | 208 tok/s | 199 tok/s | ~33 tok/s | 31.2 / 29.2 tok/s |
 
 An 18,467-token prompt at `--kv q4 --ctx 65536` (5,408 MiB) reached its first token in 116 s (160 tok/s). Peak VRAM above includes 221 MiB of prefill buffers, which `--prefill-chunk 1` gives back.
 
@@ -131,7 +132,7 @@ python3 -m venv .venv-linux
 
 ## Project Layout
 
-- `src/n2_kernels.cu` — 40 Pascal `sm_61` CUDA kernels (25 for decode, 15 for batched prefill)
+- `src/n2_kernels.cu` — 49 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches)
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture, prefix KV reuse
 - `src/fv51_weights.h` — `FV51MAC1` parser, CPU 4-tier embeddings, VRAM budget + pinned-host spillover
 - `src/cuda_drv.h` — Dynamic `nvcuda.dll` Driver API loader & VRAM cap allocator
