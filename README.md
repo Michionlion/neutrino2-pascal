@@ -144,11 +144,13 @@ python3 -m venv .venv-linux
 | Feature | Notes |
 |---|---|
 | Messages | `system`, `developer`, `user`, `assistant`, `tool`. Content may be a string or an array of text parts. Images are rejected with 400, because the engine has no vision encoder. |
-| Tool calling | `tools` (and `tool_choice: "none"`) use the model's native format. Replies carry `tool_calls` with JSON-string `arguments` and `finish_reason: "tool_calls"`, and stream as `delta.tool_calls`. `parallel_tool_calls: false` stops after the first call. |
+| Tool calling | `tools` use the model's native format. The model can only call tools that exist, and the arguments always follow the tool's JSON schema. `tool_choice` can be `auto`, `none`, `required` or a function. Replies carry `tool_calls` with JSON-string `arguments` and `finish_reason: "tool_calls"`, and stream as `delta.tool_calls`. `parallel_tool_calls: false` stops after the first call. |
 | History replay | Assistant `reasoning_content` and `tool_calls`, and `tool` results (matched by `tool_call_id` or `name`), render in the format the model generates. Replaying a conversation unchanged therefore reuses the whole cache. `usage.prompt_tokens_details.cached_tokens` reports how much was reused. |
 | Reasoning | `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in 0–0.99), `reasoning: {"enabled", "effort"}`, and `chat_template_kwargs: {"enable_thinking", "reasoning_effort"}`. Thinking streams as `reasoning_content`. |
+| Structured output | With `response_format` `json_object` or `json_schema`, the answer is always one JSON document that follows the schema (unless `max_tokens` cuts it off). Thinking stays free. Checked: types, properties, `required`, items and their number, `enum`, `const`, `anyOf`, `allOf`, `$ref`. Not checked: limits on values, such as `pattern`, `format` and `minimum`. A schema that needs other keywords (`not`, `patternProperties`, ...) returns 400; for a tool, its arguments are then any JSON object. |
 | Sampling | `temperature`, `top_p`, `top_k` (0 = no limit), `repetition_penalty` (for the last 64 tokens, default 1.05, 1 = off), `seed`, `max_tokens` / `max_completion_tokens` (default: the rest of the context), and `stop` (a string or a list). |
 | Streaming | `stream_options.include_usage` adds a final usage chunk. Chunks never split a UTF-8 character. While a long prompt is read, an SSE comment every 10 s keeps the connection alive. |
+| Not supported | `n` above 1 and `logprobs` return 400. Other parameters, such as `frequency_penalty` and `min_p`, are ignored. |
 | Errors | OpenAI-shaped. A prompt longer than `--ctx` returns 400 with `code: "context_length_exceeded"`. |
 | Disconnects | A request stops when its client leaves, also while its prompt is read or while it waits its turn. What was read stays cached, so a retry goes on from there. |
 | Prompt reuse | New chats with the same system message, retries, edits and interleaved conversations reuse what they share (see *Prompt Reuse*). |
@@ -167,6 +169,7 @@ python3 -m venv .venv-linux
 - `src/cuda_drv.h` — Dynamic `nvcuda.dll` Driver API loader & VRAM cap allocator
 - `src/bpe_tokenizer.h` — Zero-dependency C++20 ByteLevel BPE tokenizer; `src/unicode_classes.h` holds its character classes (written by `tools/unicode_classes.py`)
 - `src/chat_format.h` — Neutrino-2 chat template (messages, tools, tool calls, reasoning effort), checked byte-for-byte against the official jinja template
+- `src/json_guide.h` — follows a JSON document against a schema while it is written (tests: `src/test_json_guide.cpp`); `src/reply_rules.h` — which tokens tool calls and structured output allow next
 - `src/tool_parser.h` — Splits generated output into answer text, thinking, and tool calls
 - `src/json.h` — Strict JSON parser/serializer that keeps key order and prints like Python `json.dumps`
 - `src/hf_downloader.h` — Resumable weight downloader (WinHTTP, or curl on Linux) and SHA-256 verifier

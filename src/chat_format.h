@@ -23,6 +23,7 @@ struct Options {
     const json::Value* reasoning_effort = nullptr;  // string or number; null/absent = default 0.45
     const json::Value* enable_thinking = nullptr;   // only boolean false has an effect
     bool add_generation_prompt = true;
+    bool must_call = false;         // the reply starts with a tool call, or with thinking
 };
 
 // Text from a message or tool must not act as control tokens: a web page read through a tool could otherwise end its
@@ -283,7 +284,7 @@ static inline std::string render(const json::Value& messages, const json::Value*
     }
     if (o.add_generation_prompt && suppress_thinking(o) &&
         (messages.arr.empty() || messages.arr.back().get_string("role") != "assistant"))
-        out += "<|message_model|><|content_text|>";
+        out += o.must_call ? "<|message_model|>" : "<|message_model|><|content_text|>";
     return out;
 }
 
