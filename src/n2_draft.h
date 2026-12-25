@@ -99,7 +99,7 @@ struct DraftHead {
     }
     void gemv(Mat a, Mat b, Mat c, CUdeviceptr in, int stride, int groups, int warps, int T = 1) {
         int gpw = groups / warps; void* p[] = { &a, &b, &c, &in, &stride, &groups, &gpw };
-        run(f_gemv, (unsigned)(a.tiles + b.tiles + c.tiles), (unsigned)T, (unsigned)warps * 32, p);
+        run(f_gemv, (unsigned)(a.tiles + b.tiles + c.tiles) / 2, (unsigned)T, (unsigned)warps * 32, p);
     }
     // Add T <= batch tokens at positions pos.. that the target has accepted. taps: [4][tap_stride][2304].
     void commit(CUdeviceptr taps, int tap_stride, int T, int pos) {

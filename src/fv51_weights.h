@@ -369,12 +369,21 @@ struct Neutrino2Weights {
         load_vec("side.embed_tokens.embed_norm.weight", embed.embed_norm_w);
 
         // Helper to upload a tensor to GPU (or mapped pinned host RAM if allow_host_spill && over budget!)
-        auto upload_gpu = [&](const std::string& name, bool allow_spill = false) -> CUdeviceptr {
+        // tile_rows: rows of 8 x 16 bytes are stored the way n2_msg_gate_apply reads them, in tiles of 32 rows, column by column.
+        auto upload_gpu = [&](const std::string& name, bool allow_spill = false, bool tile_rows = false) -> CUdeviceptr {
             auto it = entries.find(name);
             if (it == entries.end()) throw std::runtime_error("Missing tensor: " + name);
             size_t nb = (size_t)it->second.nbytes;
             io_buf.resize(nb);
             read_at(it->second, io_buf.data());
+            if (tile_rows) {
+                std::vector<uint8_t> tiled(nb);
+                for (size_t i = 0; i < nb / 16; ++i) {
+                    const size_t row = i / 8, col = i % 8;
+                    memcpy(&tiled[((row / 32 * 8 + col) * 32 + row % 32) * 16], &io_buf[i * 16], 16);
+                }
+                io_buf.swap(tiled);
+            }
 
             if (allow_spill && gpu.vram_cap_bytes > 0 &&
                 (gpu.vram_allocated + nb + reserve_for_kv_and_scratch_bytes) > gpu.vram_cap_bytes) {
@@ -497,8 +506,8 @@ struct Neutrino2Weights {
                 for (int m = 0; m < 4; ++m) {
                     std::string mp = S + mg_names[m] + ".";
                     L.mg_down[m]   = upload_gpu(mp + "down_proj.weight");
-                    L.mg_forget[m] = upload_gpu(mp + "forget_gate_proj.weight");
-                    L.mg_gain[m]   = upload_gpu(mp + "message_gate_proj.weight");
+                    L.mg_forget[m] = upload_gpu(mp + "forget_gate_proj.weight", false, true);
+                    L.mg_gain[m]   = upload_gpu(mp + "message_gate_proj.weight", false, true);
                 }
             }
         }
