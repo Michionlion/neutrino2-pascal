@@ -322,13 +322,19 @@ struct Neutrino2Weights {
         if (memcmp(magic, "FV51MAC1", 8) != 0) {
             throw std::runtime_error("Weights file magic mismatch (expected FV51MAC1): " + path);
         }
-        std::string hdr(hdr_len, '\0');
-        f.read(hdr.data(), hdr_len);
+        if (hdr_len > (64u << 20)) throw std::runtime_error("Weights file has a bad header: " + path);
+        std::string hdr((size_t)hdr_len, '\0');
+        if (!f.read(hdr.data(), (std::streamsize)hdr_len)) throw std::runtime_error("Weights file is truncated: " + path);
         auto entries = parse_manifest(hdr);
         if (!quiet) {
             printf("[weights] Parsed FV51MAC1 manifest: %zu tensors\n", entries.size());
         }
 
+        auto read_at = [&](const TensorEntry& e, void* dst) {
+            f.seekg((std::streamoff)e.offset);
+            if (!f.read(reinterpret_cast<char*>(dst), (std::streamsize)e.nbytes))
+                throw std::runtime_error("Weights file is truncated at " + e.name + ": " + path);
+        };
         std::vector<uint8_t> io_buf;
         auto read_cpu = [&](const std::string& name, void* dst, size_t expected_bytes) {
             auto it = entries.find(name);
@@ -336,16 +342,14 @@ struct Neutrino2Weights {
             if (expected_bytes && it->second.nbytes != expected_bytes) {
                 throw std::runtime_error("Size mismatch on " + name);
             }
-            f.seekg((std::streamoff)it->second.offset);
-            f.read(reinterpret_cast<char*>(dst), it->second.nbytes);
+            read_at(it->second, dst);
         };
 
         auto load_vec = [&](const std::string& name, auto& vec) {
             auto it = entries.find(name);
             if (it == entries.end()) throw std::runtime_error("Missing tensor: " + name);
             vec.resize(it->second.nbytes / sizeof(vec[0]));
-            f.seekg((std::streamoff)it->second.offset);
-            f.read(reinterpret_cast<char*>(vec.data()), it->second.nbytes);
+            read_at(it->second, vec.data());
             host_weight_bytes += it->second.nbytes;
         };
 
@@ -370,8 +374,7 @@ struct Neutrino2Weights {
             if (it == entries.end()) throw std::runtime_error("Missing tensor: " + name);
             size_t nb = (size_t)it->second.nbytes;
             io_buf.resize(nb);
-            f.seekg((std::streamoff)it->second.offset);
-            f.read(reinterpret_cast<char*>(io_buf.data()), nb);
+            read_at(it->second, io_buf.data());
 
             if (allow_spill && gpu.vram_cap_bytes > 0 &&
                 (gpu.vram_allocated + nb + reserve_for_kv_and_scratch_bytes) > gpu.vram_cap_bytes) {

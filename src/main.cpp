@@ -3,6 +3,7 @@
 #include "hf_downloader.h"
 #include "http_server.h"
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -38,13 +39,26 @@ static std::string get_exe_dir() {
 
 static std::string find_file(const std::string& explicit_path, const std::vector<std::string>& candidates) {
     if (!explicit_path.empty()) {
-        if (fs::exists(explicit_path)) return explicit_path;
-        return "";
+        if (!fs::exists(explicit_path)) throw std::runtime_error("no such file: " + explicit_path);
+        return explicit_path;
     }
     for (const auto& c : candidates) {
         if (!c.empty() && fs::exists(c)) return c;
     }
     return "";
+}
+
+// The number given to an option. "64k" is an error, not 64.
+static double num_arg(const std::string& option, const char* text) {
+    char* end = nullptr;
+    const double v = strtod(text, &end);
+    if (end == text || *end || !(std::abs(v) < 2e9)) throw std::runtime_error(option + " needs a number, not '" + text + "'");
+    return v;
+}
+static int int_arg(const std::string& option, const char* text) {
+    const double v = num_arg(option, text);
+    if (v != (int)v) throw std::runtime_error(option + " needs a whole number, not '" + text + "'");
+    return (int)v;
 }
 
 static void print_banner() {
@@ -57,7 +71,7 @@ static void print_banner() {
 static void print_help() {
     print_banner();
     printf(
-        "\nUsage: neutrino2.exe [options]\n\n"
+        "\nUsage: neutrino2 [options]\n\n"
         "Modes:\n"
         "  --serve                Start Web Chat UI + OpenAI API server (default)\n"
         "  --cli                  Interactive streaming terminal chat\n"
@@ -74,7 +88,7 @@ static void print_help() {
         "  --kv-vram-ctx <N>      Keep the long-range KV cache of the first N tokens in VRAM and stream the rest from RAM\n"
         "                         (default: as many as fit; 0 = all). Shorter contexts run at full speed.\n"
         "  --draft <path>         Speculative decoding with Neutrino-2-Draft (neutrino-2-draft-mac-v4.weights).\n"
-        "                         Same output, faster; takes ~190 MiB of VRAM\n"
+        "                         Same output, faster; takes ~200 MiB of VRAM\n"
         "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-256 (default: 256, less if VRAM is tight)\n"
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
         "  --device <idx>         CUDA GPU index (default: 0)\n"
@@ -82,11 +96,11 @@ static void print_help() {
         "Generation & Server Options:\n"
         "  --port <N>             HTTP server port (default: 8080)\n"
         "  --no-browser           Do not auto-open browser on --serve\n"
-        "  --effort <level>       Thinking effort: none|low|medium|high (default: medium)\n"
+        "  --effort <level>       Thinking effort: none|minimal|low|medium|high|xhigh|max (default: medium)\n"
         "  --temp <f>             Sampling temperature (default: 0.6; 0 = greedy)\n"
         "  --top-p <f>            Top-p nucleus sampling (default: 0.95)\n"
-        "  --top-k <n>            Top-k sampling (default: 64)\n"
-        "  --max-tokens <n>       Max generated tokens (default: 2048)\n"
+        "  --top-k <n>            Top-k sampling (default: 64; 0 = no limit)\n"
+        "  --max-tokens <n>       Max generated tokens (default: 2048; with --serve, what fits into the context)\n"
         "  --weights <path>       Path to neutrino-2-mac.weights\n"
         "  --tokenizer <path>     Path to tokenizer.json\n"
         "  --verify-sha256        Verify SHA-256 checksum after download\n"
@@ -135,7 +149,7 @@ static void stream_generate(Neutrino2Engine& eng, Neutrino2Tokenizer& tok,
             fflush(stdout);
         }
 
-        if (eng.pos + 1 >= eng.max_seq && dec.pending() == 0) break;
+        if (step + 1 >= max_tokens || (eng.pos + 1 >= eng.max_seq && dec.pending() == 0)) break;
         cur_tok = dec.next(cur_tok, max_tokens - step - 1);
         out_ntoks++;
     }
@@ -228,7 +242,7 @@ int main(int argc, char** argv) {
         bool verify_sha = false;
         bool no_graph = false;
         float temp = 0.6f, top_p = 0.95f;
-        int top_k = 64, max_tokens = 2048;
+        int top_k = 64, max_tokens = 0;     // 0: 2048 in the terminal, what the context has room for in the server
 
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
@@ -244,21 +258,27 @@ int main(int argc, char** argv) {
             else if (a == "--tokenizer" && i + 1 < argc) tok_path = argv[++i];
             else if (a == "--kv" && i + 1 < argc) kv_str = argv[++i];
             else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
-            else if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
-            else if (a == "--kv-vram-ctx" && i + 1 < argc) kv_vram_rows = atoi(argv[++i]);
-            else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(1, atoi(argv[++i]));
-            else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = strtoull(argv[++i], nullptr, 10);
-            else if (a == "--device" && i + 1 < argc) dev_idx = atoi(argv[++i]);
-            else if (a == "--port" && i + 1 < argc) port = atoi(argv[++i]);
+            else if (a == "--ctx" && i + 1 < argc) ctx = int_arg(a, argv[++i]);
+            else if (a == "--kv-vram-ctx" && i + 1 < argc) kv_vram_rows = int_arg(a, argv[++i]);
+            else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(1, int_arg(a, argv[++i]));
+            else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = (uint64_t)std::max(0, int_arg(a, argv[++i]));
+            else if (a == "--device" && i + 1 < argc) dev_idx = int_arg(a, argv[++i]);
+            else if (a == "--port" && i + 1 < argc) port = int_arg(a, argv[++i]);
             else if (a == "--no-browser") open_browser = false;
             else if (a == "--no-graph") no_graph = true;
             else if (a == "--verify-sha256") verify_sha = true;
             else if (a == "--effort" && i + 1 < argc) effort = argv[++i];
-            else if (a == "--temp" && i + 1 < argc) temp = (float)atof(argv[++i]);
-            else if (a == "--top-p" && i + 1 < argc) top_p = (float)atof(argv[++i]);
-            else if (a == "--top-k" && i + 1 < argc) top_k = atoi(argv[++i]);
-            else if (a == "--max-tokens" && i + 1 < argc) max_tokens = atoi(argv[++i]);
+            else if (a == "--temp" && i + 1 < argc) temp = (float)num_arg(a, argv[++i]);
+            else if (a == "--top-p" && i + 1 < argc) top_p = (float)num_arg(a, argv[++i]);
+            else if (a == "--top-k" && i + 1 < argc) top_k = int_arg(a, argv[++i]);
+            else if (a == "--max-tokens" && i + 1 < argc) max_tokens = int_arg(a, argv[++i]);
+            else throw std::runtime_error("unknown option, or its value is missing: " + a + " (see --help)");
         }
+        if (effort == "off" || effort == "0") effort = "none";
+        if (double level; !chat::effort_from_key(effort, level)) throw std::runtime_error("unknown --effort '" + effort + "' (see --help)");
+        if (port < 1 || port > 65535) throw std::runtime_error("--port must be 1-65535");
+        if (kv_vram_rows < -1) throw std::runtime_error("--kv-vram-ctx must be 0 or more");
+        if (ctx != 0 && ctx < 256) throw std::runtime_error("--ctx must be at least 256");
 
         fs::path exe_dir(get_exe_dir());
 #ifdef _WIN32
@@ -292,7 +312,10 @@ int main(int argc, char** argv) {
 
         // Locate or auto-download neutrino-2-mac.weights
         std::string default_dl_path = (exe_dir / "models" / "neutrino-2-mac.weights").string();
-        weights_path = find_file(weights_path, {
+        if (mode == "download" && !weights_path.empty() && !fs::exists(weights_path)) {
+            default_dl_path = fs::absolute(weights_path).string();
+            weights_path.clear();
+        } else weights_path = find_file(weights_path, {
             default_dl_path,
             (exe_dir / "neutrino-2-mac.weights").string(),
             (fs::path("models") / "neutrino-2-mac.weights").string(),
@@ -304,13 +327,12 @@ int main(int argc, char** argv) {
             std::string dest = weights_path.empty() ? default_dl_path : weights_path;
             if (!weights_path.empty() && mode == "download") {
                 printf("[download] Weights already exist at: %s\n", weights_path.c_str());
-                if (verify_sha) {
-                    printf("[verify] Computing SHA-256...\n");
-                    std::string got = HfDownloader::sha256_file(weights_path);
-                    printf("[verify] SHA-256 = %s (%s)\n", got.c_str(),
-                           got == HfDownloader::MODEL_SHA256 ? "OK" : "MISMATCH!");
-                }
-                return 0;
+                if (!verify_sha) return 0;
+                printf("[verify] Computing SHA-256...\n");
+                const std::string got = HfDownloader::sha256_file(weights_path);
+                const bool ok = got == HfDownloader::MODEL_SHA256;
+                printf("[verify] SHA-256 = %s (%s)\n", got.c_str(), ok ? "OK" : "MISMATCH!");
+                return ok ? 0 : 1;
             }
             printf("\n[setup] Model weights (neutrino-2-mac.weights, 4.51 GiB) not found locally.\n");
             printf("        Source : %s\n", HfDownloader::MODEL_URL);
@@ -319,7 +341,7 @@ int main(int argc, char** argv) {
                 printf("\nPress ENTER to download now (resumable), or Ctrl+C to cancel... ");
                 fflush(stdout);
                 std::string dummy;
-                std::getline(std::cin, dummy);
+                if (!std::getline(std::cin, dummy)) throw std::runtime_error("no weights (use --weights, or --download to fetch them)");
             }
             fs::create_directories(fs::path(dest).parent_path());
             HfDownloader::download_file(HfDownloader::MODEL_URL, dest, HfDownloader::MODEL_BYTES);
@@ -327,7 +349,8 @@ int main(int argc, char** argv) {
                 printf("[verify] Checking SHA-256 integrity...\n");
                 std::string got = HfDownloader::sha256_file(dest);
                 if (got != HfDownloader::MODEL_SHA256) {
-                    throw std::runtime_error("SHA-256 mismatch! Got " + got);
+                    fs::rename(dest, dest + ".bad");        // or the next start would use it
+                    throw std::runtime_error("SHA-256 mismatch! Got " + got + ". The file is now " + dest + ".bad");
                 }
                 printf("[verify] SHA-256 verified OK!\n");
             }
@@ -346,7 +369,7 @@ int main(int argc, char** argv) {
         eng.use_cuda_graphs = !no_graph;
         eng.prefill_chunk = prefill_chunk;
         eng.kv_vram_rows = kv_vram_rows;
-        if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::DRAFT_RESERVE;
+        if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -372,13 +395,14 @@ int main(int argc, char** argv) {
         Neutrino2Tokenizer tok;
         tok.load(tok_path, false);
 
+        const int cli_max_tokens = max_tokens > 0 ? max_tokens : 2048;
         if (mode == "prompt") {
             std::vector<ChatMessage> msgs = { { "user", single_prompt, "" } };
             std::string formatted = Neutrino2Tokenizer::format_chat(msgs, effort);
             auto ids = tok.encode(formatted);
             std::string ans, reas;
             double ttft = 0, tps = 0; int ntoks = 0;
-            stream_generate(eng, tok, ids, temp, top_p, top_k, max_tokens, false, ans, reas, ttft, tps, ntoks);
+            stream_generate(eng, tok, ids, temp, top_p, top_k, cli_max_tokens, false, ans, reas, ttft, tps, ntoks);
             printf("\x1b[90m[%d tok · %.1f tok/s · TTFT %.0f ms]\x1b[0m\n", ntoks, tps, ttft);
             return 0;
         }
@@ -405,11 +429,16 @@ int main(int argc, char** argv) {
                 history.push_back({ "user", line, "" });
                 std::string formatted = Neutrino2Tokenizer::format_chat(history, effort);
                 auto ids = tok.encode(formatted);
+                if ((int)ids.size() >= eng.max_seq) {
+                    printf("[the chat no longer fits into the context (%zu of %d tokens): /clear starts a new one]\n", ids.size(), eng.max_seq);
+                    history.pop_back();
+                    continue;
+                }
                 printf("\x1b[32mNeutrino-2>\x1b[0m ");
                 fflush(stdout);
                 std::string ans, reas;
                 double ttft = 0, tps = 0; int ntoks = 0;
-                stream_generate(eng, tok, ids, temp, top_p, top_k, max_tokens, true, ans, reas, ttft, tps, ntoks);
+                stream_generate(eng, tok, ids, temp, top_p, top_k, cli_max_tokens, true, ans, reas, ttft, tps, ntoks);
                 printf("\x1b[90m[%d tok · %.1f tok/s · TTFT %.0f ms · ctx %d/%d]\x1b[0m\n\n",
                        ntoks, tps, ttft, eng.pos, eng.max_seq);
                 history.push_back({ "assistant", ans, reas });
@@ -419,6 +448,7 @@ int main(int argc, char** argv) {
 
         // Default: Web Chat UI + OpenAI API server
         HttpServer srv{ eng, tok };
+        srv.defaults = { temp, top_p, (double)top_k, max_tokens > 0 ? max_tokens : -1.0, json::Value::make_string(effort) };
         srv.run(port, open_browser);
         return 0;
     } catch (const std::exception& e) {

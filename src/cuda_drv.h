@@ -260,7 +260,8 @@ struct GpuContext {
         int count = 0;
         cu.check(cu.cuDeviceGetCount(&count), "cuDeviceGetCount");
         if (count <= 0) throw std::runtime_error("No NVIDIA CUDA GPU detected.");
-        if (dev_idx >= count) dev_idx = 0;
+        if (dev_idx < 0 || dev_idx >= count)
+            throw std::runtime_error("--device " + std::to_string(dev_idx) + ": there are " + std::to_string(count) + " CUDA GPUs, numbered from 0");
 
         info.device_index = dev_idx;
         cu.check(cu.cuDriverGetVersion(&info.driver_version), "cuDriverGetVersion");
@@ -286,7 +287,7 @@ struct GpuContext {
 
         if (cap_mib > 0) {
             vram_cap_bytes = cap_mib * 1024ULL * 1024ULL;
-        } else if (info.total_vram <= 6500ULL * 1024ULL * 1024ULL) {
+        } else {
             // Use what is free now, minus room for the kernels' code and the driver's own allocations
             vram_cap_bytes = info.free_vram > (1024ULL << 20) ? info.free_vram - (VRAM_HEADROOM_MIB << 20) : info.free_vram;
         }
@@ -312,6 +313,9 @@ struct GpuContext {
 
     // Needed once on every other thread that uses the engine: allocations act on the calling thread's context.
     void make_current() { cu.check(cu.cuCtxSetCurrent(ctx), "cuCtxSetCurrent"); }
+
+    // After some errors (an illegal access, a launch timeout) every later call in the context fails too.
+    bool lost() { return cu.cuCtxSetCurrent(ctx) != CUDA_SUCCESS || cu.cuStreamSynchronize(stream) != CUDA_SUCCESS; }
 
     CUfunction get_fn(const char* name) {
         CUfunction fn = nullptr;
@@ -364,7 +368,7 @@ struct GpuContext {
 
     void free_all() {
         if (!ctx) return;
-        cu.cuStreamSynchronize(stream);
+        if (stream) cu.cuStreamSynchronize(stream);
         for (auto& a : allocs) cu.cuMemFree_v2(a.ptr);
         allocs.clear();
         for (auto& h : host_allocs) cu.cuMemFreeHost(h.host);

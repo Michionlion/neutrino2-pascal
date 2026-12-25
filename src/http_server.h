@@ -17,6 +17,8 @@ static constexpr int SEND_FLAGS = 0;
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/select.h>
+#include <sys/time.h>
 using NetSocket = int;
 static constexpr NetSocket BAD_SOCKET = -1;
 static inline void close_net_socket(NetSocket s) { close(s); }
@@ -27,12 +29,14 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <mutex>
 #include <random>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -218,6 +222,7 @@ async function send() {
         max_tokens: 2048
       })
     });
+    if (!resp.ok) throw new Error((await resp.json()).error?.message || resp.statusText);
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
@@ -269,52 +274,59 @@ async function send() {
 struct HttpServer {
     Neutrino2Engine& eng;
     Neutrino2Tokenizer& tok;
-    std::mutex mu;
+    std::timed_mutex mu;
     int port = 8080;
-    static constexpr size_t MAX_BODY = 64u << 20;
+    // Used where a request does not say. max_tokens < 0: as many as the context has room for.
+    struct { double temp = 0.6, top_p = 0.95, top_k = 64, max_tokens = -1; json::Value effort; } defaults;
+    static constexpr size_t MAX_BODY = 8u << 20;        // far more text than any context holds
 
-    static bool send_all(NetSocket s, const char* data, size_t len) {
-        size_t sent = 0;
-        while (sent < len) {
-            int n = (int)send(s, data + sent, (int)std::min<size_t>(len - sent, 65536), SEND_FLAGS);
-            if (n <= 0) return false;
-            sent += (size_t)n;
+    static constexpr size_t MAX_HEADER = 64u << 10;
+    static constexpr int MAX_CLIENTS = 64;
+    static constexpr int TIMEOUT_S = 30;        // a client that neither sends nor reads for this long is dropped
+    std::atomic<int> clients{ 0 };
+
+    struct Client {
+        NetSocket s;
+        std::string cors;       // CORS header line, for pages served from this machine
+        explicit Client(NetSocket sock) : s(sock) {}
+        Client(const Client&) = delete;
+        ~Client() { close_net_socket(s); }
+
+        bool send_all(const std::string& data) const {
+            size_t sent = 0;
+            while (sent < data.size()) {
+                int n = (int)send(s, data.data() + sent, (int)std::min<size_t>(data.size() - sent, 65536), SEND_FLAGS);
+                if (n <= 0) return false;
+                sent += (size_t)n;
+            }
+            return true;
         }
-        return true;
-    }
-
-    static void send_http(NetSocket s, const char* status, const char* ctype, const std::string& body) {
-        std::ostringstream oss;
-        oss << "HTTP/1.1 " << status << "\r\n"
-            << "Content-Type: " << ctype << "\r\n"
-            << "Content-Length: " << body.size() << "\r\n"
-            << "Access-Control-Allow-Origin: *\r\n"
-            << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-            << "Connection: close\r\n\r\n";
-        std::string hdr = oss.str();
-        send_all(s, hdr.data(), hdr.size());
-        send_all(s, body.data(), body.size());
-    }
-
-    // OpenAI-shaped error body.
-    static void send_error(NetSocket s, const char* status, const std::string& message,
-                           const char* type = "invalid_request_error", const char* code = nullptr) {
-        std::string body = "{\"error\":{\"message\":" + json::quote(message) + ",\"type\":\"" + type +
-                           "\",\"param\":null,\"code\":" + (code ? std::string("\"") + code + "\"" : std::string("null")) + "}}";
-        send_http(s, status, "application/json", body);
-    }
-
-    // True once the client has closed its end (polled during generation). POSIX only.
-    static bool peer_closed(NetSocket s) {
-#ifdef _WIN32
-        (void)s;
-        return false;
-#else
-        char c;
-        ssize_t n = recv(s, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-        return n == 0;
+        void respond(const char* status, const char* ctype, const std::string& body) const {
+            if (send_all(std::string("HTTP/1.1 ") + status + "\r\nContent-Type: " + ctype + "\r\nContent-Length: " +
+                         std::to_string(body.size()) + "\r\n" + cors + "Connection: close\r\n\r\n"))
+                send_all(body);
+        }
+        // OpenAI-shaped error body.
+        void error(const char* status, const std::string& message, const char* type = "invalid_request_error",
+                   const char* code = nullptr) const {
+            respond(status, "application/json",
+                    "{\"error\":{\"message\":" + json::quote(message) + ",\"type\":\"" + type + "\",\"param\":null,\"code\":" +
+                    (code ? std::string("\"") + code + "\"" : std::string("null")) + "}}");
+        }
+        // True once the client has closed its end.
+        bool closed() const {
+            fd_set readable;
+            FD_ZERO(&readable);
+#ifndef _WIN32
+            if (s >= FD_SETSIZE) return false;
 #endif
-    }
+            FD_SET(s, &readable);
+            timeval now = {};
+            if (select((int)s + 1, &readable, nullptr, nullptr, &now) <= 0) return false;
+            char c;
+            return recv(s, &c, 1, MSG_PEEK) <= 0;       // 0: closed, -1: reset
+        }
+    };
 
     static std::string random_hex(std::mt19937_64& rng, int n) {
         static const char* hx = "0123456789abcdef";
@@ -323,114 +335,124 @@ struct HttpServer {
         return s;
     }
 
-    void handle_client(NetSocket cs) {
-        std::string req;
-        req.reserve(8192);
-        char buf[4096];
-        size_t hdr_end = std::string::npos;
-        size_t content_len = 0;
-        while (true) {
-            int n = (int)recv(cs, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            req.append(buf, n);
-            if (hdr_end == std::string::npos) {
-                hdr_end = req.find("\r\n\r\n");
-                if (hdr_end != std::string::npos) {
-                    std::string head = req.substr(0, hdr_end);
-                    for (char& ch : head) ch = (char)tolower((unsigned char)ch);
-                    size_t cl = head.find("\r\ncontent-length:");
-                    if (cl != std::string::npos) content_len = strtoull(req.c_str() + cl + 17, nullptr, 10);
-                    if (content_len > MAX_BODY) {
-                        send_error(cs, "413 Payload Too Large", "request body too large");
-                        close_net_socket(cs); return;
-                    }
-                }
-            }
-            if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + content_len) break;
+    // Value of a header (name in lower case), "" if absent. `head` is the request line and headers.
+    static std::string header(const std::string& head, const std::string& name) {
+        for (size_t p = head.find("\r\n"); p != std::string::npos; p = head.find("\r\n", p + 2)) {
+            const size_t from = p + 2, colon = from + name.size();
+            if (colon < head.size() && head[colon] == ':' && chat::lower(head.substr(from, name.size())) == name)
+                return chat::trim(head.substr(colon + 1, head.find("\r\n", from) - colon - 1));
         }
-        if (hdr_end == std::string::npos) { close_net_socket(cs); return; }
+        return "";
+    }
 
-        std::string first_line = req.substr(0, req.find("\r\n"));
-        std::string method, path;
-        {
-            std::istringstream iss(first_line);
-            iss >> method >> path;
+    static bool is_local_origin(const std::string& origin) {
+        for (const char* host : { "http://localhost", "http://127.0.0.1", "http://[::1]" }) {
+            const size_t n = strlen(host);
+            if (origin.compare(0, n, host) == 0 && (origin.size() == n || origin[n] == ':')) return true;
         }
-        std::string body = req.substr(hdr_end + 4);
+        return false;
+    }
+
+    void handle_client(Client& cs) {
+        std::string head, body;
+        char buf[16384];
+        size_t head_end;
+        while ((head_end = head.find("\r\n\r\n")) == std::string::npos) {
+            if (head.size() > MAX_HEADER) { cs.error("431 Request Header Fields Too Large", "request headers too large"); return; }
+            const int n = (int)recv(cs.s, buf, sizeof(buf), 0);
+            if (n <= 0) return;
+            head.append(buf, (size_t)n);
+        }
+        body = head.substr(head_end + 4);
+        head.resize(head_end);
+
+        std::string method, path;
+        std::istringstream(head) >> method >> path;
+        path = path.substr(0, path.find('?'));
+
+        // Pages from elsewhere must not use the server behind the user's back: they get no CORS headers, and the one kind of
+        // POST browsers send without asking first (not JSON) is refused.
+        if (const std::string origin = header(head, "origin"); is_local_origin(origin)) {
+            cs.cors = "Access-Control-Allow-Origin: " + origin + "\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nVary: Origin\r\n";
+        } else if (!origin.empty() && method == "POST" &&
+                   chat::lower(header(head, "content-type")).rfind("application/json", 0) != 0) {
+            cs.error("403 Forbidden", "cross-origin requests must send JSON");
+            return;
+        }
+
+        if (!header(head, "transfer-encoding").empty()) { cs.error("411 Length Required", "send a Content-Length"); return; }
+        const size_t content_len = strtoull(header(head, "content-length").c_str(), nullptr, 10);
+        if (content_len > MAX_BODY) { cs.error("413 Payload Too Large", "request body too large"); return; }
+        if (body.size() < content_len && !header(head, "expect").empty()) cs.send_all("HTTP/1.1 100 Continue\r\n\r\n");
+        while (body.size() < content_len) {
+            const int n = (int)recv(cs.s, buf, sizeof(buf), 0);
+            if (n <= 0) return;
+            body.append(buf, (size_t)n);
+        }
+        body.resize(content_len);
 
         if (method == "OPTIONS") {
-            send_http(cs, "204 No Content", "text/plain", "");
-            close_net_socket(cs); return;
-        }
-        if (method == "GET" && (path == "/" || path == "/index.html")) {
-            send_http(cs, "200 OK", "text/html; charset=utf-8", EMBEDDED_WEB_UI);
-            close_net_socket(cs); return;
-        }
-        if (method == "GET" && path == "/health") {
-            const char* kvl = kv_mode_name(eng.kv_mode);
-            char j[512];
-            snprintf(j, sizeof(j),
-                "{\"status\":\"ok\",\"model\":\"neutrino-2\",\"gpu\":\"%s\",\"sm\":\"sm_%d%d\","
-                "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f,\"kv_mode\":\"%s\",\"max_seq\":%d}",
-                json::escape(eng.gpu.info.name).c_str(),
-                eng.gpu.info.cc_major, eng.gpu.info.cc_minor,
-                eng.gpu.vram_allocated / 1048576.0,
-                eng.gpu.info.total_vram / 1048576.0,
-                kvl, eng.max_seq);
-            send_http(cs, "200 OK", "application/json", j);
-            close_net_socket(cs); return;
-        }
-        if (method == "GET" && path == "/v1/models") {
-            std::string ctx = std::to_string(eng.max_seq);
-            send_http(cs, "200 OK", "application/json",
+            cs.respond("200 OK", "text/plain", "");
+        } else if (method == "GET" && (path == "/" || path == "/index.html")) {
+            cs.respond("200 OK", "text/html; charset=utf-8", EMBEDDED_WEB_UI);
+        } else if (method == "GET" && path == "/health") {
+            const auto& info = eng.gpu.info;
+            char mem[128];
+            snprintf(mem, sizeof(mem), "\"sm\":\"sm_%d%d\",\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f", info.cc_major, info.cc_minor,
+                     eng.gpu.vram_allocated / 1048576.0, info.total_vram / 1048576.0);
+            cs.respond("200 OK", "application/json",
+                       "{\"status\":\"ok\",\"model\":\"neutrino-2\",\"gpu\":" + json::quote(info.name) + "," + mem + ",\"kv_mode\":\"" +
+                       kv_mode_name(eng.kv_mode) + "\",\"max_seq\":" + std::to_string(eng.max_seq) + "}");
+        } else if (method == "GET" && path == "/v1/models") {
+            const std::string ctx = std::to_string(eng.max_seq);
+            cs.respond("200 OK", "application/json",
                 "{\"object\":\"list\",\"data\":[{\"id\":\"neutrino-2\",\"object\":\"model\",\"owned_by\":\"fermion-research\","
                 "\"context_length\":" + ctx + ",\"max_model_len\":" + ctx + "}]}");
-            close_net_socket(cs); return;
-        }
-        if (method == "POST" && path == "/v1/chat/completions") {
+        } else if (method == "POST" && path == "/v1/chat/completions") {
             bool response_started = false;      // the SSE headers are out: an error can only be reported as an event
             try {
                 handle_chat_completion(cs, body, response_started);
             } catch (const std::exception& e) {
                 fprintf(stderr, "[server] request failed: %s\n", e.what());
-                if (response_started) {
-                    const std::string ev = "data: {\"error\":{\"message\":" + json::quote(e.what()) + ",\"type\":\"server_error\"}}\n\n";
-                    send_all(cs, ev.data(), ev.size());
-                } else {
-                    send_error(cs, "500 Internal Server Error", e.what(), "server_error");
+                if (response_started) cs.send_all("data: {\"error\":{\"message\":" + json::quote(e.what()) + ",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
+                else cs.error("500 Internal Server Error", e.what(), "server_error");
+                if (eng.gpu.lost()) {
+                    fprintf(stderr, "[server] the GPU context is gone and nothing will work until a restart: exiting\n");
+                    std::_Exit(1);
                 }
             }
-            close_net_socket(cs); return;
+        } else {
+            cs.respond("404 Not Found", "application/json", "{\"error\":\"not found\"}");
         }
-
-        send_http(cs, "404 Not Found", "application/json", "{\"error\":\"not found\"}");
-        close_net_socket(cs);
     }
 
-    void handle_chat_completion(NetSocket cs, const std::string& body, bool& response_started) {
+    void handle_chat_completion(Client& cs, const std::string& body, bool& response_started) {
         // ---- Parse and validate the request (before taking the engine lock) ----
         json::Value req;
         try {
             req = json::parse(body);
         } catch (const json::ParseError& e) {
-            send_error(cs, "400 Bad Request", e.what());
+            cs.error("400 Bad Request", e.what());
             return;
         }
-        if (!req.is_object()) { send_error(cs, "400 Bad Request", "request body must be a JSON object"); return; }
+        if (!req.is_object()) { cs.error("400 Bad Request", "request body must be a JSON object"); return; }
         const json::Value* messages = req.get("messages");
-        if (!messages || !messages->is_array()) { send_error(cs, "400 Bad Request", "'messages' must be an array"); return; }
+        if (!messages || !messages->is_array()) { cs.error("400 Bad Request", "'messages' must be an array"); return; }
 
         bool stream = req.get_bool("stream", false);
         bool include_usage = false;
         if (const json::Value* so = req.find("stream_options")) include_usage = so->get_bool("include_usage", false);
-        float temp = (float)req.get_number("temperature", 0.6);
-        float top_p = (float)req.get_number("top_p", 0.95);
-        int top_k = (int)req.get_number("top_k", 64);
-        double max_tok_d = req.get_number("max_completion_tokens", req.get_number("max_tokens", -1));
+        float temp = (float)req.get_number("temperature", defaults.temp);
+        float top_p = (float)req.get_number("top_p", defaults.top_p);
+        const int top_k = (int)std::clamp(req.get_number("top_k", defaults.top_k), 0.0, (double)Neutrino2Engine::VOCAB);
+        const double rep_penalty = req.get_number("repetition_penalty", 1.05);
+        if (!(rep_penalty >= 1 && rep_penalty <= 2)) { cs.error("400 Bad Request", "'repetition_penalty' must be between 1 and 2"); return; }
+        const double max_tok_d = req.get_number("max_completion_tokens", req.get_number("max_tokens", defaults.max_tokens));    // < 0: no limit
+        if (max_tok_d >= 0 && max_tok_d < 1) { cs.error("400 Bad Request", "'max_tokens' must be at least 1"); return; }
         bool parallel_tool_calls = req.get_bool("parallel_tool_calls", true);
 
         // Reasoning effort: chat_template_kwargs > reasoning_effort > reasoning {enabled, effort}.
-        json::Value effort_v, thinking_v;
+        json::Value effort_v = defaults.effort, thinking_v;
         chat::Options opts;
         if (const json::Value* r = req.find("reasoning"); r && r->is_object()) {
             if (r->get_bool("enabled", true) == false) effort_v = json::Value::make_string("none");
@@ -445,7 +467,7 @@ struct HttpServer {
         opts.enable_thinking = &thinking_v;
 
         const json::Value* tools = req.find("tools");
-        if (tools && !tools->is_array()) { send_error(cs, "400 Bad Request", "'tools' must be an array"); return; }
+        if (tools && !tools->is_array()) { cs.error("400 Bad Request", "'tools' must be an array"); return; }
         if (const json::Value* tc = req.find("tool_choice"); tc && tc->is_string() && tc->str == "none") tools = nullptr;
 
         std::vector<std::string> stops;
@@ -459,13 +481,13 @@ struct HttpServer {
         try {
             prompt_str = chat::render(*messages, tools, opts);
         } catch (const chat::TemplateError& e) {
-            send_error(cs, "400 Bad Request", e.what());
+            cs.error("400 Bad Request", e.what());
             return;
         }
         auto prompt_ids = tok.encode(prompt_str);
-        if (prompt_ids.empty()) { send_error(cs, "400 Bad Request", "empty prompt"); return; }
+        if (prompt_ids.empty()) { cs.error("400 Bad Request", "empty prompt"); return; }
         if ((int)prompt_ids.size() >= eng.max_seq) {
-            send_error(cs, "400 Bad Request",
+            cs.error("400 Bad Request",
                        "This model's maximum context length is " + std::to_string(eng.max_seq) +
                        " tokens. However, your messages resulted in " + std::to_string(prompt_ids.size()) + " tokens.",
                        "invalid_request_error", "context_length_exceeded");
@@ -474,7 +496,9 @@ struct HttpServer {
         int room = eng.max_seq - (int)prompt_ids.size();
         int max_tokens = (max_tok_d > 0) ? (int)std::min<double>(max_tok_d, room) : room;
 
-        std::lock_guard<std::mutex> lock(mu);
+        // Requests wait here for their turn, and give up if the client does.
+        std::unique_lock<std::timed_mutex> lock(mu, std::defer_lock);
+        do { if (cs.closed()) return; } while (!lock.try_lock_for(std::chrono::milliseconds(500)));
         eng.gpu.make_current();
         // If the engine throws below, the next request must start from an empty cache.
         struct DropCacheOnError {
@@ -489,16 +513,12 @@ struct HttpServer {
                                        created + ",\"model\":\"neutrino-2\",\"choices\":[{\"index\":0,\"delta\":";
         bool client_gone = false;
         auto send_event = [&](const std::string& ev) {
-            if (!client_gone && !send_all(cs, ev.data(), ev.size())) client_gone = true;
+            if (!client_gone && !cs.send_all(ev)) client_gone = true;
         };
 
         if (stream) {
-            std::string hdr =
-                "HTTP/1.1 200 OK\r\n"
-                "Content-Type: text/event-stream\r\n"
-                "Cache-Control: no-cache\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Connection: close\r\n\r\n";
+            const std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
+                + cs.cors + "Connection: close\r\n\r\n";
             response_started = true;
             send_event(hdr);
             send_event(chunk_head + "{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
@@ -521,6 +541,7 @@ struct HttpServer {
         parser.on_content = [&](const std::string& s) { emit_text("content", u8_content.push(stopper.push(s))); };
         parser.on_reasoning = [&](const std::string& s) { emit_text("reasoning_content", u8_reasoning.push(s)); };
         parser.on_tool_call = [&](const ToolCallParser::Call& c) {
+            emit_text("content", u8_content.push(stopper.flush()));     // text before the call goes out before it
             size_t idx = calls.size();
             calls.push_back(c);
             call_ids.push_back("call_" + random_hex(idrng, 24));
@@ -544,13 +565,32 @@ struct HttpServer {
 
         // ---- Generate ----
         uint64_t seed = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
-        if (const json::Value* sd = req.find("seed"); sd && sd->is_number()) seed = (uint64_t)sd->num();
+        if (const json::Value* sd = req.find("seed"); sd && sd->is_number()) seed = (uint64_t)(int64_t)std::clamp(sd->num(), -9e18, 9e18);
         std::mt19937 rng((uint32_t)seed);
 
         auto t0 = std::chrono::steady_clock::now();
         size_t reused_toks = 0;
         TokenDecoder dec(eng, temp, top_p, top_k, rng, Neutrino2Tokenizer::EOS_ID);
-        uint32_t cur_tok = dec.start(prompt_ids, true, &reused_toks);
+        dec.rep_penalty = (float)rep_penalty;
+        if (const auto& kv = eng.kv_tokens; !kv.empty()) {
+            const size_t n = std::min(kv.size(), prompt_ids.size());
+            const size_t same = (size_t)(std::mismatch(kv.begin(), kv.begin() + (ptrdiff_t)n, prompt_ids.begin()).first - kv.begin());
+            if (same < kv.size()) fprintf(stderr, "[server] the prompt leaves the cached conversation at token %zu of %zu: reading all %zu tokens\n",
+                                          same, kv.size(), prompt_ids.size());
+        }
+        auto last_sign = t0;
+        uint32_t cur_tok = dec.start(prompt_ids, true, &reused_toks, [&] {
+            const auto now = std::chrono::steady_clock::now();
+            if (stream && now - last_sign > std::chrono::seconds(10)) {     // an SSE comment, so that nobody takes a long read for a hang
+                send_event(": reading the prompt\n\n");
+                last_sign = now;
+            }
+            return !client_gone && !cs.closed();
+        });
+        if (cur_tok == Neutrino2Engine::CANCELLED) {
+            fprintf(stderr, "[server] client disconnected after %d of %zu prompt tokens\n", eng.pos, prompt_ids.size());
+            return;
+        }
         auto t_first = std::chrono::steady_clock::now();
         double ttft_ms = std::chrono::duration<double, std::milli>(t_first - t0).count();
 
@@ -564,7 +604,7 @@ struct HttpServer {
             else parser.special(special_of(cur_tok));
             if (stopper.hit) { finish = "stop"; break; }
             if (!parallel_tool_calls && !calls.empty()) { finish = "stop"; break; }
-            if ((generated & 15) == 0 && peer_closed(cs)) client_gone = true;
+            if ((generated & 15) == 0 && cs.closed()) client_gone = true;
             if (client_gone) break;
             if (generated >= max_tokens || (eng.pos + 1 >= eng.max_seq && dec.pending() == 0)) break;
 
@@ -600,6 +640,7 @@ struct HttpServer {
                        ",\"model\":\"neutrino-2\",\"choices\":[],\"usage\":" + usage + "}\n\n";
             }
             fin += "data: [DONE]\n\n";
+            lock.unlock();
             send_event(fin);
         } else {
             std::string msg = "{\"role\":\"assistant\",\"content\":";
@@ -618,7 +659,8 @@ struct HttpServer {
             std::string out = "{\"id\":\"" + resp_id + "\",\"object\":\"chat.completion\",\"created\":" + created +
                               ",\"model\":\"neutrino-2\",\"choices\":[{\"index\":0,\"message\":" + msg +
                               ",\"finish_reason\":\"" + finish + "\"}],\"usage\":" + usage + ",\"timings\":" + timings + "}";
-            send_http(cs, "200 OK", "application/json", out);
+            lock.unlock();      // a slow client must not hold up the next request
+            cs.respond("200 OK", "application/json", out);
         }
     }
 
@@ -634,7 +676,12 @@ struct HttpServer {
         NetSocket srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (srv == BAD_SOCKET) throw std::runtime_error("socket() failed");
         int opt = 1;
+#ifdef _WIN32
+        // SO_REUSEADDR would let two servers share the port here.
+        setsockopt(srv, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&opt, sizeof(opt));
+#else
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+#endif
 
         sockaddr_in addr = {};
         addr.sin_family = AF_INET;
@@ -660,8 +707,11 @@ struct HttpServer {
             ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 #else
             if (getenv("DISPLAY") || getenv("WAYLAND_DISPLAY")) {
+                signal(SIGCHLD, SIG_IGN);       // no zombie
                 pid_t pid = fork();
                 if (pid == 0) {
+                    signal(SIGCHLD, SIG_DFL);
+                    close(srv);
                     execlp("xdg-open", "xdg-open", url.c_str(), (char*)nullptr);
                     _exit(127);
                 }
@@ -671,8 +721,36 @@ struct HttpServer {
 
         while (true) {
             NetSocket cs = accept(srv, nullptr, nullptr);
-            if (cs == BAD_SOCKET) continue;
-            std::thread([this, cs]() { handle_client(cs); }).detach();
+            if (cs == BAD_SOCKET) {     // out of descriptors, for example
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+#ifdef _WIN32
+            const DWORD timeout = TIMEOUT_S * 1000;
+#else
+            const timeval timeout = { TIMEOUT_S, 0 };
+#endif
+            setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout));
+            setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof(timeout));
+            if (clients >= MAX_CLIENTS) {
+                Client(cs).error("503 Service Unavailable", "too many connections", "server_error");
+                continue;
+            }
+            ++clients;
+            try {
+                std::thread([this, cs] {
+                    try {
+                        Client client(cs);
+                        handle_client(client);
+                    } catch (const std::exception& e) {
+                        fprintf(stderr, "[server] connection dropped: %s\n", e.what());
+                    }
+                    --clients;
+                }).detach();
+            } catch (const std::system_error&) {        // no more threads
+                close_net_socket(cs);
+                --clients;
+            }
         }
     }
 };

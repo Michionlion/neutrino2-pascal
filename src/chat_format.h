@@ -6,6 +6,7 @@
 // Deliberate differences from the jinja template:
 //  - Tool-call "arguments" given as a JSON string (the OpenAI wire format) are parsed into an object
 //    instead of raising ("canonicalize upstream"). Arguments that do not parse to an object render as {}.
+//  - Special tokens spelled out in messages, names or tools stay plain text (see literal()).
 //  - Image parts raise: this engine has no vision encoder, so the template's image placeholder token
 //    would reach the model with no image behind it.
 #include "json.h"
@@ -23,6 +24,15 @@ struct Options {
     const json::Value* enable_thinking = nullptr;   // only boolean false has an effect
     bool add_generation_prompt = true;
 };
+
+// Text from a message or tool must not act as control tokens: a web page read through a tool could otherwise end its
+// message and start a system one. literal() puts a byte that never occurs in UTF-8 inside every "<|", which keeps the
+// tokenizer from seeing a special token there; the tokenizer then drops the byte.
+constexpr char LITERAL_MARK = '\xFF';
+static inline std::string literal(std::string s) {
+    for (size_t p = 0; (p = s.find("<|", p)) != std::string::npos; p += 3) s.insert(p + 1, 1, LITERAL_MARK);
+    return s;
+}
 
 static const char* DEFAULT_IDENTITY = "You are Neutrino-2, a model by Fermion Research.";
 
@@ -124,14 +134,13 @@ static inline std::string render_tool_call(const std::string& name, const json::
     std::vector<const std::pair<std::string, json::Value>*> keys;
     for (const auto& kv : args.obj) keys.push_back(&kv);
     std::stable_sort(keys.begin(), keys.end(), [](const auto* a, const auto* b) { return a->first < b->first; });
-    std::string out = "<|message_model|>" + name + "<|content_invoke_tool_json|>";
-    out += "{\"name\":" + json::quote(name) + ",\"args\":{";
+    std::string out = "<|message_model|>" + literal(name) + "<|content_invoke_tool_json|>";
+    std::string call = "{\"name\":" + json::quote(name) + ",\"args\":{";
     for (size_t i = 0; i < keys.size(); ++i) {
-        if (i) out += ",";
-        out += json::quote(keys[i]->first) + ":" + json::dump(keys[i]->second, false);
+        if (i) call += ",";
+        call += json::quote(keys[i]->first) + ":" + json::dump(keys[i]->second, false);
     }
-    out += "}}<|end_message|>";
-    return out;
+    return out + literal(call + "}}") + "<|end_message|>";
 }
 
 static inline std::string render_tools(const json::Value& tools) {
@@ -150,7 +159,7 @@ static inline std::string render_tools(const json::Value& tools) {
         spec.set("type", (type && type->truthy()) ? *type : json::Value::make_string("function"));
         specs.arr.push_back(std::move(spec));
     }
-    return "<|message_system|>tool_declare<|content_xml|>" + json::dump(specs, true) + "<|end_message|>";
+    return "<|message_system|>tool_declare<|content_xml|>" + literal(json::dump(specs, true)) + "<|end_message|>";
 }
 
 static inline std::string render(const json::Value& messages, const json::Value* tools, const Options& o) {
@@ -178,7 +187,7 @@ static inline std::string render(const json::Value& messages, const json::Value*
         bool has_name = name_v && name_v->is_string() && !name_v->str.empty();
         if (role == "tool") {
             if (has_name) {
-                rtok += name_v->str;
+                rtok += literal(name_v->str);
             } else if (const json::Value* id = m.find("tool_call_id"); id && id->truthy()) {
                 for (const auto& prev : messages.arr) {
                     const json::Value* tcs = prev.get("tool_calls");
@@ -188,12 +197,12 @@ static inline std::string render(const json::Value& messages, const json::Value*
                         const json::Value* fn = tc.get("function");
                         const json::Value* fname = fn ? fn->get("name") : nullptr;
                         if (tid && tid->is_string() && id->is_string() && tid->str == id->str && fname && fname->is_string())
-                            rtok += fname->str;
+                            rtok += literal(fname->str);
                     }
                 }
             }
         } else if (role == "assistant" && has_name) {
-            rtok += name_v->str;
+            rtok += literal(name_v->str);
         }
 
         const json::Value* reasoning = m.get("reasoning_content");
@@ -202,7 +211,7 @@ static inline std::string render(const json::Value& messages, const json::Value*
         bool has_tool_calls = tool_calls && tool_calls->truthy();
 
         if (role == "assistant" && has_reasoning)
-            out += rtok + "<|content_thinking|>" + reasoning->str + "<|end_message|>";
+            out += rtok + "<|content_thinking|>" + literal(reasoning->str) + "<|end_message|>";
 
         const json::Value* content = m.get("content");
         if (content && content->is_string() &&
@@ -213,11 +222,11 @@ static inline std::string render(const json::Value& messages, const json::Value*
                 if (c_trim.empty())
                     out += rtok + "<|content_text|>" + DEFAULT_IDENTITY + "<|end_message|>";
                 else if (lower(c_trim).find("neutrino") == std::string::npos)
-                    out += rtok + "<|content_text|>" + DEFAULT_IDENTITY + "\n\n" + content->str + "<|end_message|>";
+                    out += rtok + "<|content_text|>" + DEFAULT_IDENTITY + "\n\n" + literal(content->str) + "<|end_message|>";
                 else
-                    out += rtok + "<|content_text|>" + content->str + "<|end_message|>";
+                    out += rtok + "<|content_text|>" + literal(content->str) + "<|end_message|>";
             } else {
-                out += rtok + "<|content_text|>" + content->str + "<|end_message|>";
+                out += rtok + "<|content_text|>" + literal(content->str) + "<|end_message|>";
             }
         } else if (content && content->is_array() && !content->arr.empty()) {
             if (is_system(role) && !sys_id_done) {
@@ -232,14 +241,14 @@ static inline std::string render(const json::Value& messages, const json::Value*
             }
             for (const auto& part : content->arr) {
                 if (part.is_string()) {
-                    out += rtok + "<|content_text|>" + part.str + "<|end_message|>";
+                    out += rtok + "<|content_text|>" + literal(part.str) + "<|end_message|>";
                     continue;
                 }
                 const json::Value* type = part.get("type");
                 std::string ptype = (type && type->is_string()) ? type->str : "";
                 if (!type || ptype == "text" || ptype == "input_text") {
                     const json::Value* t = part.get("text");
-                    out += rtok + "<|content_text|>" + ((t && t->is_string()) ? t->str : std::string()) + "<|end_message|>";
+                    out += rtok + "<|content_text|>" + ((t && t->is_string()) ? literal(t->str) : std::string()) + "<|end_message|>";
                 } else if (ptype == "image" || ptype == "input_image" || ptype == "image_url") {
                     throw TemplateError("image input is not supported by this server (no vision encoder)");
                 } else if (ptype == "audio" || ptype == "input_audio" || ptype == "audio_url") {

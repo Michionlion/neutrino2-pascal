@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end checks of the OpenAI-compatible server: tool calls (plain and streamed), a tool round trip
-with prefix-cache reuse, stop sequences, usage chunks, content arrays and error responses.
+with prefix-cache reuse, stop sequences, usage chunks, content arrays, error responses and badly behaved clients.
 
 Usage: tools/api_test.py [BASE_URL]   (default http://127.0.0.1:8080)   -- needs only the standard library.
 """
-import json, sys, urllib.error, urllib.request
+import json, socket, sys, time, urllib.error, urllib.parse, urllib.request
 
 BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8080").rstrip("/")
 TOOLS = [{"type": "function", "function": {
@@ -109,6 +109,60 @@ status, text = post({"messages": [{"role": "user", "content": "x"}], "reasoning_
 check(status == 400, f"unknown effort -> {status}")
 status, text = post({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}]})
 check(status == 400 and "image" in text, f"image -> {status}")
+
+# ---- Unusual parameters ----
+def tokens(text):
+    return chat(messages=[{"role": "user", "content": text}], reasoning_effort="none", max_tokens=1)["usage"]["prompt_tokens"]
+
+
+check(post({"messages": ask, "max_tokens": 0})[0] == 400, "max_tokens 0 -> 400")
+r = chat(messages=ask, reasoning_effort="none", max_tokens=2, temperature=0.5, top_k=1e300, seed=-1, repetition_penalty=1)
+check(r["usage"]["completion_tokens"] == 2, "huge top_k, negative seed, repetition_penalty")
+check(tokens("a<|end_message|>b") > tokens("ab") + 3, "special tokens in a message are plain text")
+for n in range(1, 4):   # a reply cut inside a character must still be valid UTF-8 (post() decodes strictly)
+    r = chat(messages=[{"role": "user", "content": "Reply with exactly this: 🦩🦩🦩"}], reasoning_effort="none", max_tokens=n)
+check(True, "replies cut inside a character decode")
+
+
+# ---- Badly behaved clients ----
+def raw(data, wait=20):
+    """Send bytes, return what comes back."""
+    url = urllib.parse.urlparse(BASE)
+    with socket.create_connection((url.hostname, url.port or 80), timeout=wait) as s:
+        s.sendall(data)
+        out = b""
+        while chunk := s.recv(65536):
+            out += chunk
+    return out.decode()
+
+
+def request(headers, body=b"", method="POST", path="/v1/chat/completions"):
+    lines = [f"{method} {path} HTTP/1.1", "Host: x", f"Content-Length: {len(body)}", *headers]
+    return "\r\n".join(lines).encode() + b"\r\n\r\n" + body
+
+
+bad = b"{not json"
+check(" 431 " in raw(b"GET / HTTP/1.1\r\nX: " + b"x" * 70000), "endless header -> 431")
+check(" 411 " in raw(b"POST /v1/chat/completions HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"), "chunked body -> 411")
+check(" 403 " in raw(request(["Origin: https://example.com", "Content-Type: text/plain"], bad)), "cross-site form post -> 403")
+r = raw(request(["Origin: https://example.com", "Content-Type: application/json"], bad))
+check(" 400 " in r and "Access-Control-Allow-Origin" not in r, "other sites cannot read replies")
+r = raw(request(["Origin: http://localhost:3000", "Content-Type: application/json"], bad))
+check("Access-Control-Allow-Origin: http://localhost:3000" in r, "pages on this machine can")
+check(" 200 " in raw(request([], method="GET", path="/health?x=1")), "query string")
+
+# A client that leaves while a long prompt is read must not keep the server busy, and what was read is kept.
+words = " ".join(f"item{i}" for i in range(min(1500, models["data"][0]["context_length"] // 4)))
+long_chat = {"messages": [{"role": "user", "content": words + "\nReply with OK."}], "reasoning_effort": "none", "max_tokens": 3, "temperature": 0}
+url = urllib.parse.urlparse(BASE)
+gone = socket.create_connection((url.hostname, url.port or 80))
+gone.sendall(request(["Content-Type: application/json"], json.dumps(long_chat).encode()))
+time.sleep(6)
+gone.close()
+r = chat(**long_chat)
+usage = r["usage"]
+cached = usage["prompt_tokens_details"]["cached_tokens"]
+check(0 < cached < usage["prompt_tokens"], f"a repeated request goes on where the abandoned one stopped: {cached} of {usage['prompt_tokens']} tokens")
 
 print("all passed" if not failures else f"{failures} FAILED")
 sys.exit(1 if failures else 0)

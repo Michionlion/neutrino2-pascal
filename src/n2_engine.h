@@ -61,8 +61,9 @@ struct Neutrino2Engine {
     int max_seq = 16384;
     int kv_vram_rows = 0;    // global-attention positions kept in VRAM, the rest is streamed from RAM (0 = all in VRAM, -1 = as many as fit)
     KvTail tail;
-    size_t extra_reserve = 0;               // VRAM init() leaves for what is loaded later (the drafter: DRAFT_RESERVE)
-    static constexpr size_t DRAFT_RESERVE = 200ULL << 20;
+    size_t extra_reserve = 0;               // VRAM init() leaves for what is loaded later (the drafter: draft_reserve())
+    static constexpr size_t draft_reserve(int chunk) { return (182ULL << 20) + (size_t)chunk * (8 * HIDDEN + 2048) * sizeof(float); }
+    static constexpr uint32_t CANCELLED = ~0u;      // prefill() was told to stop
     int pos = 0;
 
     // Compiled CUDA functions
@@ -495,11 +496,8 @@ struct Neutrino2Engine {
     ~Neutrino2Engine() { destroy_graphs(); }
 
     void reset_cache() {
-        pos = 0;
-        tail.fetched = -1;
-        spec_pick = nullptr;
-        kv_tokens.clear();
-        gpu.cu.check(gpu.cu.cuMemsetD32Async(d_pos, 0, 1, gpu.stream), "zero d_pos");
+        tail.sync();            // a request that failed may have left copies running
+        seek(0);
         for (int p = 0; p < NUM_PASSES; ++p) {
             gpu.cu.check(gpu.cu.cuMemsetD8Async(passes[p].k_sconv, 0, 1024 * 3 * sizeof(float), gpu.stream), "zero k_sconv");
             gpu.cu.check(gpu.cu.cuMemsetD8Async(passes[p].v_sconv, 0, 1024 * 3 * sizeof(float), gpu.stream), "zero v_sconv");
@@ -507,6 +505,14 @@ struct Neutrino2Engine {
             gpu.cu.check(gpu.cu.cuMemsetD8Async(passes[p].mlp_sconv, 0, 2304 * 3 * sizeof(float), gpu.stream), "zero mlp_sconv");
         }
         gpu.cu.check(gpu.cu.cuStreamSynchronize(gpu.stream), "reset sync");
+    }
+
+    // Make `p` the next position. The K/V before it is taken as it is.
+    void seek(int p) {
+        pos = p;
+        tail.fetched = -1;
+        kv_tokens.assign((size_t)p, 1000);
+        gpu.cu.check(gpu.cu.cuMemsetD32Async(d_pos, (unsigned)p, 1, gpu.stream), "set d_pos");
     }
 
     // Load the drafting head. Call after init().
@@ -523,14 +529,6 @@ struct Neutrino2Engine {
         draft_on = true;
         reset_cache();
         printf("[engine] Drafter ready: %.1f MiB, VRAM allocated=%.1f MiB\n", (gpu.vram_allocated - before) / 1048576.0, gpu.vram_allocated / 1048576.0);
-    }
-
-    // Make `p` the next position. The K/V before it is taken as it is.
-    void seek(int p) {
-        pos = p;
-        tail.fetched = -1;
-        kv_tokens.assign((size_t)p, 1000);
-        gpu.cu.check(gpu.cu.cuMemsetD32Async(d_pos, (unsigned)p, 1, gpu.stream), "set d_pos");
     }
 
     // Run every kind of forward pass once, so that whatever the driver sets up on first use exists before the first request, then
@@ -590,9 +588,11 @@ struct Neutrino2Engine {
             toks[T++] = (uint32_t)o.id;
         }
         const double t1 = now();
-        spec_pick = pick;
-        forward_chunk(toks, T, false);
-        spec_pick = nullptr;
+        {
+            struct Pick { std::function<uint32_t(int)>& p; ~Pick() { p = nullptr; } } clear_pick{ spec_pick };
+            spec_pick = pick;
+            forward_chunk(toks, T, false);
+        }
         for (int t = 1; t < spec_accepted; ++t) out.push_back(toks[t]);
         out.push_back(spec_next);
         spec_stats.rounds++; spec_stats.tokens += spec_accepted; spec_stats.draft_ms += t1 - t0; spec_stats.verify_ms += now() - t1;
@@ -930,8 +930,14 @@ struct Neutrino2Engine {
         cu.check(cu.cuStreamSynchronize(st), "pre-capture sync");
         CUresult rc = cu.cuStreamBeginCapture_v2(st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
         if (rc != CUDA_SUCCESS) return nullptr;
-        emit_1tok_kernels(compute_head);
         CUgraph g = nullptr;
+        try {
+            emit_1tok_kernels(compute_head);
+        } catch (...) {
+            cu.cuStreamEndCapture(st, &g);
+            if (g) cu.cuGraphDestroy(g);
+            throw;
+        }
         rc = cu.cuStreamEndCapture(st, &g);
         if (rc != CUDA_SUCCESS || !g) return nullptr;
         CUgraphExec exec = nullptr;
@@ -998,7 +1004,10 @@ struct Neutrino2Engine {
         }
     }
 
-    uint32_t prefill(const std::vector<uint32_t>& tokens, float* out_logits_cpu = nullptr, bool reuse_prefix = false, size_t* out_reused = nullptr) {
+    // keep_going is asked before every chunk. When it returns false, prefill() returns CANCELLED; what has been read stays in the
+    // cache, so a repeated request goes on from there.
+    uint32_t prefill(const std::vector<uint32_t>& tokens, float* out_logits_cpu = nullptr, bool reuse_prefix = false, size_t* out_reused = nullptr,
+                     const std::function<bool()>& keep_going = {}) {
         if (tokens.empty()) return 0;
         size_t start_idx = 0;
         if (reuse_prefix && !kv_tokens.empty() && tokens.size() > kv_tokens.size() &&
@@ -1012,6 +1021,7 @@ struct Neutrino2Engine {
             size_t i = start_idx, n = tokens.size();
             const size_t step = (size_t)std::min(prefill_chunk, chunk_cap);
             while (i < n) {
+                if (keep_going && !keep_going()) return CANCELLED;
                 int T = (int)std::min(step, n - i);
                 bool last = (i + T == n);
                 uint32_t r = forward_chunk(tokens.data() + i, T, last, last ? out_logits_cpu : nullptr);
@@ -1020,6 +1030,7 @@ struct Neutrino2Engine {
             }
         }
         for (size_t i = start_idx; i + 1 < tokens.size(); ++i) {
+            if (keep_going && !keep_going()) return CANCELLED;
             forward_1tok(tokens[i], false, nullptr);
         }
         return forward_1tok(tokens.back(), true, out_logits_cpu);
@@ -1484,10 +1495,12 @@ struct Neutrino2Engine {
         return *h_argmax_id;
     }
 
-    // Standard top-p / top-k / temperature sampler on CPU (runs only when temp > 0)
+    // Standard top-p / top-k / temperature sampler on CPU (runs only when temp > 0). top_k <= 0 means no top-k limit.
     static uint32_t sample_logits(std::vector<float>& logits, float temp, float top_p, int top_k,
-                                  const std::vector<uint32_t>& recent, float rep_penalty, std::mt19937& rng) {
+                                  std::vector<uint32_t> recent, float rep_penalty, std::mt19937& rng) {
         if (rep_penalty > 1.0f && !recent.empty()) {
+            std::sort(recent.begin(), recent.end());        // once per distinct token, however often it occurs
+            recent.erase(std::unique(recent.begin(), recent.end()), recent.end());
             for (uint32_t t : recent) {
                 if (t < logits.size()) {
                     logits[t] = (logits[t] > 0.0f) ? (logits[t] / rep_penalty) : (logits[t] * rep_penalty);
@@ -1498,7 +1511,7 @@ struct Neutrino2Engine {
             return (uint32_t)(std::max_element(logits.begin(), logits.end()) - logits.begin());
         }
         // Partial sort top-k candidates
-        int k = (top_k > 0 && top_k < (int)logits.size()) ? top_k : 64;
+        const int k = (top_k > 0 && top_k < (int)logits.size()) ? top_k : (int)logits.size();
         std::vector<std::pair<float, uint32_t>> cand(logits.size());
         for (size_t i = 0; i < logits.size(); ++i) cand[i] = { logits[i], (uint32_t)i };
         std::nth_element(cand.begin(), cand.begin() + k, cand.end(),
@@ -1544,6 +1557,7 @@ struct TokenDecoder {
     std::vector<float> logits;
     std::vector<uint32_t> recent, ahead;    // last 64 tokens (repetition penalty); accepted tokens not handed out yet
     size_t ahead_i = 0;
+    float rep_penalty = 1.05f;              // for tokens in `recent`; used when sampling, 1 = none
     int max_draft = 7;
     float min_conf = 0.6f;
 
@@ -1551,8 +1565,10 @@ struct TokenDecoder {
         : eng(e), temp(t), top_p(p), top_k(k), rng(r), stop_tok(stop), logits(Neutrino2Engine::VOCAB) {}
 
     bool sampling() const { return temp > 1e-4f; }
-    uint32_t start(const std::vector<uint32_t>& prompt, bool reuse_prefix, size_t* reused) {
-        const uint32_t t = eng.prefill(prompt, sampling() ? logits.data() : nullptr, reuse_prefix, reused);
+    // Reads the prompt and returns the first token (or CANCELLED, see prefill()).
+    uint32_t start(const std::vector<uint32_t>& prompt, bool reuse_prefix, size_t* reused, const std::function<bool()>& keep_going = {}) {
+        const uint32_t t = eng.prefill(prompt, sampling() ? logits.data() : nullptr, reuse_prefix, reused, keep_going);
+        if (t == Neutrino2Engine::CANCELLED) return t;
         return sampling() ? Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, {}, 1.0f, rng) : t;
     }
     // Tokens already in the KV cache but not handed out yet.
@@ -1577,5 +1593,5 @@ struct TokenDecoder {
 
 private:
     void remember(uint32_t t) { recent.push_back(t); if (recent.size() > 64) recent.erase(recent.begin()); }
-    uint32_t sample() { return Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, recent, 1.05f, rng); }
+    uint32_t sample() { return Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, recent, rep_penalty, rng); }
 };

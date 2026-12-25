@@ -32,6 +32,13 @@ struct KvTail {
         for (CUevent* e : { &ready[0], &ready[1], &used[0], &used[1], &stored }) g.cu.check(g.cu.cuEventCreate(e, 2 /* no timing */), "tail event");
     }
     bool on() const { return gpu != nullptr; }
+    void sync() { if (on()) gpu->cu.check(gpu->cu.cuStreamSynchronize(copy), "tail sync"); }
+    ~KvTail() {
+        if (!copy) return;
+        gpu->cu.cuStreamSynchronize(copy);      // the buffers are freed next
+        for (CUevent e : { ready[0], ready[1], used[0], used[1], stored }) if (e) gpu->cu.cuEventDestroy_v2(e);
+        gpu->cu.cuStreamDestroy_v2(copy);
+    }
     size_t host_bytes() const { return (size_t)PASSES * tail_cap * 2 * (row + sc); }
     size_t part(size_t n, int i) const { return i < 2 ? n * row * i : n * (2 * row + sc * (i - 2)); }    // offset of K, V, K scales, V scales
     // Staged array i of pass g, indexed by absolute position.
