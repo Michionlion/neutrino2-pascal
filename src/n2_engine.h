@@ -109,7 +109,7 @@ struct Neutrino2Engine {
     CUfunction fn_inc_pos = nullptr;
 
     // Chunked prefill (see forward_chunk)
-    CUfunction fn_kv_prep_chunk = nullptr;
+    CUfunction fn_kv_prep_chunk = nullptr, fn_kv_prep_prompt = nullptr;
     CUfunction fn_kv_commit_chunk = nullptr;
     CUfunction fn_sconv_state_commit = nullptr;
     CUfunction fn_sconv_resid_chunk = nullptr;
@@ -119,7 +119,7 @@ struct Neutrino2Engine {
     CUfunction fn_attn_kv_batch_nf4 = nullptr;
     CUfunction fn_attn_kv_batch_nf5 = nullptr;
     CUfunction fn_oproj_batch = nullptr;
-    CUfunction fn_gqa_batch1 = nullptr;
+    CUfunction fn_gqa_batch1 = nullptr, fn_gqa_batch1_q4 = nullptr, fn_gqa_batch1_window = nullptr;
     CUfunction fn_moe_group = nullptr;
     CUfunction fn_moe_gu_large = nullptr, fn_moe_dn_large = nullptr;
     CUfunction fn_moe_gu_grouped = nullptr;
@@ -351,6 +351,7 @@ struct Neutrino2Engine {
         fn_argmax2            = gpu.get_fn("n2_argmax_stage2");
         fn_inc_pos            = gpu.get_fn("n2_inc_pos");
         fn_kv_prep_chunk      = gpu.get_fn("n2_kv_qkv_prep_chunk");
+        fn_kv_prep_prompt     = gpu.get_fn("n2_kv_qkv_prep_prompt");
         fn_kv_commit_chunk    = gpu.get_fn("n2_kv_commit_chunk");
         fn_sconv_state_commit = gpu.get_fn("n2_sconv_state_commit");
         fn_sconv_resid_chunk  = gpu.get_fn("n2_sconv_resid_chunk");
@@ -361,6 +362,8 @@ struct Neutrino2Engine {
         fn_attn_kv_batch_nf5  = gpu.get_fn("n2_attn_kv_batch_nf5");
         fn_oproj_batch        = gpu.get_fn("n2_oproj_batch");
         fn_gqa_batch1         = gpu.get_fn("n2_gqa_batch_stage1");
+        fn_gqa_batch1_q4      = gpu.get_fn("n2_gqa_batch_stage1_q4");
+        fn_gqa_batch1_window  = gpu.get_fn("n2_gqa_batch_stage1_window");
         fn_moe_group          = gpu.get_fn("n2_moe_group");
         fn_moe_gu_large       = gpu.get_fn("n2_moe_gu_large");
         fn_moe_dn_large       = gpu.get_fn("n2_moe_dn_large");
@@ -1218,7 +1221,9 @@ struct Neutrino2Engine {
                                  &C.q_ready, &C.rel_bias, &C.sink,
                                  &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc,
                                  &is_sl, &kvm, &pb, &xs, &fqc, &frc, &feps };
-                launch_b(5, fn_kv_prep_chunk, 40, uT, 1, 128, 1, 1, args);
+                // The 16-position batch kernels take packed queries. Three blocks handle eight heads each.
+                const bool packed = !small && kv.mode != KV_FP16;
+                launch_b(5, packed ? fn_kv_prep_prompt : fn_kv_prep_chunk, packed ? 19 : 40, uT, 1, 128, 1, 1, args);
                 int c1024 = 1024, iT = T, stride = 1024;
                 void* a_k[] = { &C.k_raw, &stride, &kv.k_sconv, &c1024, &iT };
                 if (!spec) launch_b(5, fn_sconv_state_commit, 4, 1, 1, 256, 1, 1, a_k);
@@ -1259,7 +1264,9 @@ struct Neutrino2Engine {
                         launch_b(6, streamed ? fn_gqa_splitk1_tail : fn_gqa_splitk1, 8, 16, 1, 128, 1, 1, a_1);
                     } else if (!small) {
                         p_first = pos_base & ~15; q_end = pos_base + T;
-                        launch_b(6, fn_gqa_batch1, 8, 16, (uint32_t)((q_end - p_first + 15) / 16), 96, 1, 1, ab);
+                        const uint32_t groups = (uint32_t)((q_end - p_first + 15) / 16);
+                        CUfunction fn = win ? fn_gqa_batch1_window : kv.mode == KV_Q4 ? fn_gqa_batch1_q4 : fn_gqa_batch1;
+                        launch_b(6, fn, 8, 16, groups, 128, 1, 1, ab);
                     } else {
                         p_first = pos_base; q_end = pos_base + T;
                         launch_b(6, T > 4 ? fn_gqa_batch1_g8 : T > 2 ? fn_gqa_batch1_g4 : fn_gqa_batch1_g2, 8, 16, 1, 96, 1, 1, ab);
