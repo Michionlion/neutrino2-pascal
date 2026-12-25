@@ -1,0 +1,297 @@
+// Unit tests for StateStore (src/state_store.h).
+// Build: g++ -std=c++20 -O2 -Wall -Wextra -Isrc src/test_state_store.cpp -o /tmp/test_state_store
+#include "state_store.h"
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+static int failures = 0;
+static void check(bool ok, const std::string& what) {
+    printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (!ok) ++failures;
+}
+
+static std::vector<uint8_t> make_data(size_t n, uint32_t seed) {
+    std::vector<uint8_t> v(n);
+    uint64_t s = seed ? seed : 1;
+    for (size_t i = 0; i < n; ++i) { s = s * 6364136223846793005ULL + 1442695040888963407ULL; v[i] = (uint8_t)(s >> 56); }
+    return v;
+}
+
+static void flip_byte(const std::string& path, uint64_t off) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekg((std::streamoff)off);
+    char c = 0; f.read(&c, 1); c ^= 0x55;
+    f.seekp((std::streamoff)off); f.write(&c, 1);
+}
+
+static std::string make_tmp_dir() {
+    char tmpl[] = "/tmp/n2_state_test_XXXXXX";
+    char* p = mkdtemp(tmpl);
+    if (!p) { perror("mkdtemp"); exit(2); }
+    return p;
+}
+
+static void set_mtime_offset(const std::string& path, std::chrono::seconds delta) {
+    std::error_code ec;
+    fs::last_write_time(path, fs::file_time_type::clock::now() + delta, ec);
+}
+
+int main() {
+    const std::string root = make_tmp_dir();
+    const auto cleanup = [&]() { std::error_code ec; fs::remove_all(root, ec); };
+    const uint64_t FP = 0x123456789ABCDEF0ULL;
+
+    // 1. Round trip with odd section sizes and varied put() splits, plus reopen.
+    {
+        const std::string d = root + "/rt";
+        StateStore store(d, FP, 64ULL << 20);
+        const std::vector<size_t> sizes = { 0, 1, 31, 33, 5000001 };
+        std::vector<std::vector<uint8_t>> payloads;
+        std::vector<StateStore::Section> secs;
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            payloads.push_back(make_data(sizes[i], (uint32_t)(i + 10)));
+            secs.push_back({ (uint32_t)(i & 1), (uint32_t)i, sizes[i] });
+        }
+        const std::vector<uint32_t> tokens = { 1, 2, 3, 42, 199999 };
+        auto e = store.save(tokens, secs, [&](size_t i, const StateStore::Put& put) {
+            const auto& v = payloads[i];
+            const size_t step = (i == 0) ? 1 : (i == 2 ? 7 : (i == 3 ? 13 : 65537));
+            for (size_t pos = 0; pos < v.size(); pos += step) put(v.data() + pos, std::min(step, v.size() - pos));
+        });
+        check(e != nullptr, "round trip save succeeded");
+        check(store.entries.size() == 1 && store.entries[0] == e, "saved entry placed first");
+
+        // File mode 0600 and directory mode 0700.
+        struct stat st{};
+        check(::stat(d.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700, "directory mode is 0700");
+        check(::stat(e->path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "state file mode is 0600");
+
+        // Section offsets aligned to 4096.
+        bool aligned = true;
+        for (const auto& s : e->sections) if (s.offset & 4095ULL) aligned = false;
+        check(aligned, "all section offsets are 4096-byte aligned");
+
+        // Hash independence from split size.
+        StateStore::Hash h1, h2;
+        h1.update(payloads[4].data(), payloads[4].size());
+        for (size_t pos = 0; pos < payloads[4].size(); pos += 17)
+            h2.update(payloads[4].data() + pos, std::min<size_t>(17, payloads[4].size() - pos));
+        check(h1.finish() == h2.finish() && h1.finish() == e->sections[4].hash, "hash independent of put() splits");
+
+        // Reopen and verify tokens, sections, and data.
+        StateStore reopened(d, FP, 64ULL << 20);
+        check(reopened.entries.size() == 1, "reopen finds saved entry");
+        const auto& re = reopened.entries[0];
+        check(re->tokens == tokens, "reopen preserves tokens");
+        check(re->sections.size() == sizes.size(), "reopen preserves section count");
+        check(re->find(1, 3) != nullptr && re->find(9, 9) == nullptr, "Entry::find works");
+
+        std::vector<uint8_t> buf(4096);
+        bool all_match = true;
+        for (size_t i = 0; i < sizes.size(); ++i) {
+            std::vector<uint8_t> out;
+            bool ok = reopened.load(*re, re->sections[i], buf.data(), buf.size(), [&](size_t n) { out.insert(out.end(), buf.data(), buf.data() + n); });
+            if (!ok || out != payloads[i]) all_match = false;
+        }
+        check(all_match, "reopen load() matches all section payloads");
+
+        // Flip a byte in section 4 -> load() returns false.
+        flip_byte(re->path, re->sections[4].offset + 1234);
+        std::vector<uint8_t> buf2(65536);
+        check(!reopened.load(*re, re->sections[4], buf2.data(), buf2.size(), [](size_t) {}), "flipped section byte fails load()");
+    }
+
+    // 2. Corrupt header, truncated file, and absurd counts are dropped without huge allocation.
+    {
+        const std::string d = root + "/corrupt";
+        fs::create_directories(d);
+        StateStore s0(d, FP, 16ULL << 20);
+        auto e = s0.save({ 10, 20 }, { { 0, 0, 100 } }, [&](size_t, const StateStore::Put& put) {
+            auto v = make_data(100, 1); put(v.data(), v.size());
+        });
+        const std::string p_hdr = e->path;
+        flip_byte(p_hdr, 8);   // flip byte in header fingerprint
+
+        // Truncated file.
+        const std::string p_trunc = d + "/0000000000000001.n2state";
+        {
+            std::ofstream f(p_trunc, std::ios::binary);
+            f.write("N2STATE1\0\0\0\0", 12);
+        }
+
+        // Absurd counts in header.
+        const std::string p_absurd = d + "/0000000000000002.n2state";
+        {
+            uint8_t h[40] = {};
+            memcpy(h, "N2STATE1", 8);
+            uint64_t fsz = 40;
+            uint32_t huge = 0xFFFFFFFFu;
+            memcpy(h + 16, &fsz, 8);
+            memcpy(h + 24, &huge, 4);
+            memcpy(h + 28, &huge, 4);
+            std::ofstream f(p_absurd, std::ios::binary);
+            f.write((const char*)h, sizeof(h));
+        }
+
+        StateStore s1(d, FP, 16ULL << 20);
+        check(s1.entries.empty(), "corrupt/truncated/absurd files rejected");
+        check(!fs::exists(p_hdr) && !fs::exists(p_trunc) && !fs::exists(p_absurd), "invalid files deleted on open");
+    }
+
+    // 3. Stale .tmp deleted, fresh .tmp kept.
+    {
+        const std::string d = root + "/tmp";
+        fs::create_directories(d);
+        const std::string old_tmp = d + "/aaaaaaaaaaaaaaaa.n2state.tmp";
+        const std::string new_tmp = d + "/bbbbbbbbbbbbbbbb.n2state.tmp";
+        { std::ofstream(old_tmp) << "old"; std::ofstream(new_tmp) << "new"; }
+        set_mtime_offset(old_tmp, std::chrono::hours(-2));
+        StateStore s(d, FP, 1ULL << 20);
+        check(!fs::exists(old_tmp), "stale .tmp deleted");
+        check(fs::exists(new_tmp), "fresh .tmp kept");
+    }
+
+    // 4. LRU eviction order including touch(), oversize refusal without evicting, other fingerprint hidden but counted.
+    {
+        const std::string d = root + "/lru";
+        const uint64_t sec_sz = 4096;
+        // Each saved file with 1 section of 4096 bytes takes 4096 (aligned header) + 4096 = 8192 bytes.
+        const uint64_t one = 8192;
+        StateStore other_fp(d, FP + 1, 100 * one);
+        auto e_other = other_fp.save({ 1 }, { { 0, 0, sec_sz } }, [&](size_t, const StateStore::Put& put) {
+            auto v = make_data(sec_sz, 99); put(v.data(), v.size());
+        });
+        set_mtime_offset(e_other->path, std::chrono::seconds(-30));
+
+        StateStore s(d, FP, 3 * one);
+        check(s.entries.empty(), "other fingerprint hidden from entries");
+        check(s.total_bytes() == one, "other fingerprint counted in total_bytes()");
+
+        auto save_one = [&](uint32_t seed) {
+            return s.save({ seed }, { { 0, 0, sec_sz } }, [&](size_t, const StateStore::Put& put) {
+                auto v = make_data(sec_sz, seed); put(v.data(), v.size());
+            });
+        };
+        auto e1 = save_one(1); set_mtime_offset(e1->path, std::chrono::seconds(-20)); e1->used = fs::last_write_time(e1->path);
+        auto e2 = save_one(2); set_mtime_offset(e2->path, std::chrono::seconds(-10)); e2->used = fs::last_write_time(e2->path);
+        check(s.total_bytes() == 3 * one, "total_bytes() equals 3 entries");
+
+        // Oversize save refused without evicting anything.
+        auto too_big = s.save({ 9 }, { { 0, 0, 4 * one } }, [&](size_t, const StateStore::Put& put) {
+            auto v = make_data(4 * one, 9); put(v.data(), v.size());
+        });
+        check(too_big == nullptr && s.total_bytes() == 3 * one, "oversize state refused without evicting");
+
+        // Save e3: evicts oldest, which is e_other (-30s).
+        auto e3 = save_one(3);
+        check(e3 != nullptr && !fs::exists(e_other->path), "oldest (other fingerprint) evicted first");
+        check(fs::exists(e1->path) && fs::exists(e2->path), "newer entries kept");
+
+        // Touch e1 so e2 becomes oldest; saving e4 must evict e2.
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        s.touch(e1);
+        check(s.entries[0] == e1, "touch() moves entry to front");
+        auto e4 = save_one(4);
+        check(e4 != nullptr && !fs::exists(e2->path) && fs::exists(e1->path), "touch() updates LRU eviction order");
+
+        // A favoured entry stays although it is the oldest, until it is too old.
+        s.favoured = [](const StateStore::Entry& e) { return e.tokens[0] == 3; };
+        e1->used -= std::chrono::hours(1);
+        e3->used -= std::chrono::hours(71);
+        auto e5 = save_one(5);
+        check(e5 != nullptr && fs::exists(e3->path) && !fs::exists(e1->path), "a favoured entry outlives newer ones");
+        e3->used -= std::chrono::hours(3);
+        auto e6 = save_one(6);
+        check(e6 != nullptr && !fs::exists(e3->path) && fs::exists(e4->path), "but not for ever");
+
+        // The entry in use stays although all others are favoured, and a state that does not fit next to it is refused.
+        s.favoured = [&](const StateStore::Entry& e) { return e.tokens[0] != 4; };
+        s.in_use = e4;
+        auto e7 = save_one(7);
+        check(e7 != nullptr && fs::exists(e4->path) && s.total_bytes() == 3 * one, "the entry in use is not evicted");
+        auto big = s.save({ 8 }, { { 0, 0, 2 * one } }, [&](size_t, const StateStore::Put& put) {
+            auto v = make_data(2 * one, 8); put(v.data(), v.size());
+        });
+        check(big == nullptr && s.total_bytes() == 3 * one, "a state that needs its room is refused without evicting");
+        s.in_use = nullptr;
+        auto e8 = save_one(8);
+        check(e8 != nullptr && !fs::exists(e4->path), "afterwards it can go");
+    }
+
+    // 5. File removed behind our back.
+    {
+        const std::string d = root + "/vanish";
+        StateStore s(d, FP, 1ULL << 20);
+        auto e = s.save({ 5 }, { { 0, 0, 64 } }, [&](size_t, const StateStore::Put& put) {
+            auto v = make_data(64, 5); put(v.data(), v.size());
+        });
+        fs::remove(e->path);
+        uint8_t buf[64];
+        check(!s.load(*e, e->sections[0], buf, sizeof(buf), [](size_t) {}), "load() returns false on vanished file");
+        s.touch(e);
+        s.remove(e);
+        check(s.entries.empty(), "touch()/remove() survive vanished file");
+    }
+
+    // 6. fill() throws -> leaves no .tmp.
+    {
+        const std::string d = root + "/throw";
+        StateStore s(d, FP, 1ULL << 20);
+        bool caught = false;
+        try {
+            s.save({ 1 }, { { 0, 0, 128 } }, [&](size_t, const StateStore::Put&) { throw std::runtime_error("boom"); });
+        } catch (const std::runtime_error&) { caught = true; }
+        bool clean = true;
+        for (const auto& de : fs::directory_iterator(d)) { (void)de; clean = false; }
+        check(caught && clean, "throwing fill() rethrows and leaves no .tmp");
+    }
+
+    // 7. Write error mid-save (RLIMIT_FSIZE) returns nullptr and leaves no files behind.
+    {
+        const std::string d = root + "/fsize";
+        StateStore s(d, FP, 16ULL << 20);
+        auto old_sig = signal(SIGXFSZ, SIG_IGN);
+        struct rlimit old_lim{}, new_lim{ 4096, 4096 };
+        getrlimit(RLIMIT_FSIZE, &old_lim);
+        setrlimit(RLIMIT_FSIZE, &new_lim);
+        auto e = s.save({ 1 }, { { 0, 0, 65536 } }, [&](size_t, const StateStore::Put& put) {
+            auto v = make_data(65536, 7); put(v.data(), v.size());
+        });
+        setrlimit(RLIMIT_FSIZE, &old_lim);
+        signal(SIGXFSZ, old_sig);
+        bool clean = true;
+        for (const auto& de : fs::directory_iterator(d)) { (void)de; clean = false; }
+        check(e == nullptr && clean, "RLIMIT_FSIZE write failure returns nullptr and cleans up");
+    }
+
+    // 8. Hash speed benchmark (informational only).
+    {
+        const size_t sz = 32ULL << 20;
+        std::vector<uint8_t> data = make_data(sz, 42);
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t acc = 0;
+        for (int r = 0; r < 8; ++r) {
+            StateStore::Hash h;
+            h.update(data.data(), data.size());
+            acc ^= h.finish();
+        }
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double gbps = (8.0 * (double)sz) / (sec * 1e9);
+        printf("hash speed: %.2f GB/s (sink=%016llx)\n", gbps, (unsigned long long)acc);
+    }
+
+    cleanup();
+    printf(failures ? "%d FAILURES\n" : "all passed\n", failures);
+    return failures ? 1 : 0;
+}

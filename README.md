@@ -57,7 +57,10 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
   - *Small batches (up to 8 tokens):* separate kernels cut the work into many small blocks, because the prefill shapes would leave most SMs idle. One token uses the decode kernels. All of them give bit-identical results.
   - The chunk buffers take ~0.86 MiB per token. The chunk is halved automatically when they would push weights out of VRAM.
 - **Speculative Decoding (`--draft <file>`):** [Neutrino-2-Draft](https://huggingface.co/FermionResearch/Neutrino-2-Draft) proposes up to 7 tokens, the model checks them in one pass, and only tokens it would have produced itself are kept. Greedy output is identical to plain decoding. It takes about 200 MiB of VRAM.
-- **Multi-Turn Prefix KV Cache Reuse** + native zero-dependency C++20 ByteLevel BPE tokenizer (same token IDs as HuggingFace `tokenizers`).
+- **Prompt Reuse (`src/n2_prefix_cache.h`):** a prompt that was read before is not read again. The logits are bit-identical to reading all of it.
+  - *Rewinding:* besides the K/V, the model has short-conv states and 1,024-token attention rings that exist only for the last token. The server copies them to RAM (`--checkpoints`, 94 MiB each at `Q8_0` with the drafter) at the end of the system messages and of the last two prompts. A new chat, a retry, an edited message, or a reply that comes back changed goes on from the nearest one.
+  - *On disk (`--cache-dir <dir>`, off by default):* system messages, and every conversation that is about to be overwritten or shut down, are saved with their K/V. Switching between chats and restarting the server then cost about a second. Files are checksummed, limited by `--cache-size` (old conversations go before system messages), and readable only by the user, but **not encrypted**: they contain the conversation's tokens.
+- **Native zero-dependency C++20 ByteLevel BPE tokenizer** (same token IDs as HuggingFace `tokenizers`).
 
 ---
 
@@ -87,6 +90,14 @@ An 18,467-token prompt at `--kv q4 --ctx 65536` (5,408 MiB) reached its first to
 | 54 tok/s | 47–50 tok/s | 42–46 tok/s | 31–34 tok/s |
 
 - **64K context at `Q8_0` on the same card** (`--kv q8 --ctx 65536`, with the drafter): 5,681 MiB of VRAM holds the first 34,048 tokens, and 507 MiB of RAM the rest. A 42,928-token prompt took 384 s to read, and its reply decoded at 22.9 tok/s.
+
+- **Prompt reuse on the same card** (`--cache-dir` on a SATA SSD, 12.2K tokens of system message and tools, 24 tokens of reply):
+
+| Request | Without reuse | With reuse |
+|---|---:|---:|
+| New chat | 71 s | 1.3 s |
+| Back to a 13.4K-token chat after another request | ~77 s (estimated) | 1.4 s |
+| The same chat after a server restart | ~77 s (estimated) | 1.8 s |
 
 ### End-to-End Verification Checklist
 
@@ -134,12 +145,13 @@ python3 -m venv .venv-linux
 |---|---|
 | Messages | `system`, `developer`, `user`, `assistant`, `tool`. Content may be a string or an array of text parts. Images are rejected with 400, because the engine has no vision encoder. |
 | Tool calling | `tools` (and `tool_choice: "none"`) use the model's native format. Replies carry `tool_calls` with JSON-string `arguments` and `finish_reason: "tool_calls"`, and stream as `delta.tool_calls`. `parallel_tool_calls: false` stops after the first call. |
-| History replay | Assistant `reasoning_content` and `tool_calls`, and `tool` results (matched by `tool_call_id` or `name`), render in the format the model generates. Replaying a conversation unchanged therefore reuses the prefix KV cache; where the text differs, the prompt is read again and the server logs the position. `usage.prompt_tokens_details.cached_tokens` reports how much was reused. |
+| History replay | Assistant `reasoning_content` and `tool_calls`, and `tool` results (matched by `tool_call_id` or `name`), render in the format the model generates. Replaying a conversation unchanged therefore reuses the whole cache. `usage.prompt_tokens_details.cached_tokens` reports how much was reused. |
 | Reasoning | `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in 0–0.99), `reasoning: {"enabled", "effort"}`, and `chat_template_kwargs: {"enable_thinking", "reasoning_effort"}`. Thinking streams as `reasoning_content`. |
 | Sampling | `temperature`, `top_p`, `top_k` (0 = no limit), `repetition_penalty` (for the last 64 tokens, default 1.05, 1 = off), `seed`, `max_tokens` / `max_completion_tokens` (default: the rest of the context), and `stop` (a string or a list). |
 | Streaming | `stream_options.include_usage` adds a final usage chunk. Chunks never split a UTF-8 character. While a long prompt is read, an SSE comment every 10 s keeps the connection alive. |
 | Errors | OpenAI-shaped. A prompt longer than `--ctx` returns 400 with `code: "context_length_exceeded"`. |
 | Disconnects | A request stops when its client leaves, also while its prompt is read or while it waits its turn. What was read stays cached, so a retry goes on from there. |
+| Prompt reuse | New chats with the same system message, retries, edits and interleaved conversations reuse what they share (see *Prompt Reuse*). |
 | Safety | Special tokens spelled out in messages or tool results are treated as text. Only pages served from this machine can read replies from a browser. |
 
 `GET /v1/models` reports `context_length`. Run `tools/api_test.py http://127.0.0.1:8080` against a running server to check all of the above.
@@ -147,7 +159,8 @@ python3 -m venv .venv-linux
 ## Project Layout
 
 - `src/n2_kernels.cu` — 62 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
-- `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture, prefix KV reuse
+- `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture
+- `src/n2_prefix_cache.h` — checkpoints in RAM and saved conversations; `src/state_store.h` — their files; tests: `src/test_prefix_cache.cpp` (needs the GPU), `src/test_state_store.cpp`
 - `src/n2_draft.h` — Neutrino-2-Draft loader and draft steps
 - `src/n2_kv_tail.h` — K/V rows beyond VRAM: pinned-RAM storage and streaming
 - `src/fv51_weights.h` — `FV51MAC1` parser, CPU 4-tier embeddings, VRAM budget + pinned-host spillover

@@ -49,6 +49,13 @@ struct PassKvState {
     CUdeviceptr mlp_sconv = 0; // [2304, 3] fp32
 };
 
+// What prefill() does between two chunks.
+struct ReadHooks {
+    std::function<bool()> keep_going;           // asked before every chunk; false makes prefill() return CANCELLED
+    std::vector<size_t> marks;                  // positions to stop at on the way (0 = none), and what to do there
+    std::function<void(size_t)> at_mark;
+};
+
 struct Neutrino2Engine {
     static constexpr int HIDDEN = 2304;
     static constexpr int VOCAB = 200058;
@@ -514,6 +521,9 @@ struct Neutrino2Engine {
         kv_tokens.assign((size_t)p, 1000);
         gpu.cu.check(gpu.cu.cuMemsetD32Async(d_pos, (unsigned)p, 1, gpu.stream), "set d_pos");
     }
+
+    // Go on after `tokens`, whose K/V and short-conv states are in place.
+    void resume(std::vector<uint32_t> tokens) { seek((int)tokens.size()); kv_tokens = std::move(tokens); }
 
     // Load the drafting head. Call after init().
     void load_drafter(const std::string& path) {
@@ -1004,10 +1014,9 @@ struct Neutrino2Engine {
         }
     }
 
-    // keep_going is asked before every chunk. When it returns false, prefill() returns CANCELLED; what has been read stays in the
-    // cache, so a repeated request goes on from there.
+    // After a CANCELLED read (see ReadHooks), what has been read stays in the cache, so a repeated request goes on from there.
     uint32_t prefill(const std::vector<uint32_t>& tokens, float* out_logits_cpu = nullptr, bool reuse_prefix = false, size_t* out_reused = nullptr,
-                     const std::function<bool()>& keep_going = {}) {
+                     const ReadHooks& hooks = {}) {
         if (tokens.empty()) return 0;
         size_t start_idx = 0;
         if (reuse_prefix && !kv_tokens.empty() && tokens.size() > kv_tokens.size() &&
@@ -1017,23 +1026,18 @@ struct Neutrino2Engine {
             reset_cache();
         }
         if (out_reused) *out_reused = start_idx;
-        if (prefill_chunk > 1 && chunk_cap > 1) {
-            size_t i = start_idx, n = tokens.size();
-            const size_t step = (size_t)std::min(prefill_chunk, chunk_cap);
-            while (i < n) {
-                if (keep_going && !keep_going()) return CANCELLED;
-                int T = (int)std::min(step, n - i);
-                bool last = (i + T == n);
-                uint32_t r = forward_chunk(tokens.data() + i, T, last, last ? out_logits_cpu : nullptr);
-                if (last) return r;
-                i += T;
-            }
+        const size_t n = tokens.size(), step = chunk_cap > 1 ? (size_t)std::clamp(prefill_chunk, 1, chunk_cap) : 1;
+        for (size_t i = start_idx;;) {
+            if (hooks.keep_going && !hooks.keep_going()) return CANCELLED;
+            size_t T = std::min(step, n - i);
+            if (std::find(hooks.marks.begin(), hooks.marks.end(), i) != hooks.marks.end() && i > 0) hooks.at_mark(i);
+            for (size_t m : hooks.marks) if (m > i) T = std::min(T, m - i);
+            const bool last = i + T == n;
+            float* out = last ? out_logits_cpu : nullptr;
+            const uint32_t r = step > 1 ? forward_chunk(tokens.data() + i, (int)T, last, out) : forward_1tok(tokens[i], last, out);
+            if (last) return r;
+            i += T;
         }
-        for (size_t i = start_idx; i + 1 < tokens.size(); ++i) {
-            if (keep_going && !keep_going()) return CANCELLED;
-            forward_1tok(tokens[i], false, nullptr);
-        }
-        return forward_1tok(tokens.back(), true, out_logits_cpu);
     }
 
     // Run T prompt tokens (positions pos .. pos+T-1) through all 48 passes together.
@@ -1566,8 +1570,8 @@ struct TokenDecoder {
 
     bool sampling() const { return temp > 1e-4f; }
     // Reads the prompt and returns the first token (or CANCELLED, see prefill()).
-    uint32_t start(const std::vector<uint32_t>& prompt, bool reuse_prefix, size_t* reused, const std::function<bool()>& keep_going = {}) {
-        const uint32_t t = eng.prefill(prompt, sampling() ? logits.data() : nullptr, reuse_prefix, reused, keep_going);
+    uint32_t start(const std::vector<uint32_t>& prompt, bool reuse_prefix, size_t* reused, const ReadHooks& hooks = {}) {
+        const uint32_t t = eng.prefill(prompt, sampling() ? logits.data() : nullptr, reuse_prefix, reused, hooks);
         if (t == Neutrino2Engine::CANCELLED) return t;
         return sampling() ? Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, {}, 1.0f, rng) : t;
     }

@@ -25,6 +25,7 @@ static inline void close_net_socket(NetSocket s) { close(s); }
 static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 #endif
 #include "n2_engine.h"
+#include "n2_prefix_cache.h"
 #include "bpe_tokenizer.h"
 #include <atomic>
 #include <chrono>
@@ -274,7 +275,8 @@ async function send() {
 struct HttpServer {
     Neutrino2Engine& eng;
     Neutrino2Tokenizer& tok;
-    std::timed_mutex mu;
+    PrefixCache& cache;
+    std::timed_mutex mu;             // held by the request that uses the engine
     int port = 8080;
     // Used where a request does not say. max_tokens < 0: as many as the context has room for.
     struct { double temp = 0.6, top_p = 0.95, top_k = 64, max_tokens = -1; json::Value effort; } defaults;
@@ -284,6 +286,7 @@ struct HttpServer {
     static constexpr int MAX_CLIENTS = 64;
     static constexpr int TIMEOUT_S = 30;        // a client that neither sends nor reads for this long is dropped
     std::atomic<int> clients{ 0 };
+    std::atomic<bool> stopping{ false };
 
     struct Client {
         NetSocket s;
@@ -478,13 +481,16 @@ struct HttpServer {
         }
 
         std::string prompt_str;
+        size_t system_end = 0;
         try {
-            prompt_str = chat::render(*messages, tools, opts);
+            prompt_str = chat::render(*messages, tools, opts, &system_end);
         } catch (const chat::TemplateError& e) {
             cs.error("400 Bad Request", e.what());
             return;
         }
-        auto prompt_ids = tok.encode(prompt_str);
+        auto prompt_ids = tok.encode(prompt_str.substr(0, system_end));     // ends with a special token, so the halves do not interact
+        const size_t system_ids = prompt_ids.size();
+        for (uint32_t id : tok.encode(prompt_str.substr(system_end))) prompt_ids.push_back(id);
         if (prompt_ids.empty()) { cs.error("400 Bad Request", "empty prompt"); return; }
         if ((int)prompt_ids.size() >= eng.max_seq) {
             cs.error("400 Bad Request",
@@ -498,7 +504,8 @@ struct HttpServer {
 
         // Requests wait here for their turn, and give up if the client does.
         std::unique_lock<std::timed_mutex> lock(mu, std::defer_lock);
-        do { if (cs.closed()) return; } while (!lock.try_lock_for(std::chrono::milliseconds(500)));
+        do { if (cs.closed() || stopping) return; } while (!lock.try_lock_for(std::chrono::milliseconds(500)));
+        if (stopping) return;
         eng.gpu.make_current();
         // If the engine throws below, the next request must start from an empty cache.
         struct DropCacheOnError {
@@ -572,20 +579,14 @@ struct HttpServer {
         size_t reused_toks = 0;
         TokenDecoder dec(eng, temp, top_p, top_k, rng, Neutrino2Tokenizer::EOS_ID);
         dec.rep_penalty = (float)rep_penalty;
-        if (const auto& kv = eng.kv_tokens; !kv.empty()) {
-            const size_t n = std::min(kv.size(), prompt_ids.size());
-            const size_t same = (size_t)(std::mismatch(kv.begin(), kv.begin() + (ptrdiff_t)n, prompt_ids.begin()).first - kv.begin());
-            if (same < kv.size()) fprintf(stderr, "[server] the prompt leaves the cached conversation at token %zu of %zu: reading all %zu tokens\n",
-                                          same, kv.size(), prompt_ids.size());
-        }
         auto last_sign = t0;
-        uint32_t cur_tok = dec.start(prompt_ids, true, &reused_toks, [&] {
+        uint32_t cur_tok = cache.start(dec, prompt_ids, system_ids, &reused_toks, [&] {
             const auto now = std::chrono::steady_clock::now();
             if (stream && now - last_sign > std::chrono::seconds(10)) {     // an SSE comment, so that nobody takes a long read for a hang
                 send_event(": reading the prompt\n\n");
                 last_sign = now;
             }
-            return !client_gone && !cs.closed();
+            return !client_gone && !cs.closed() && !stopping;
         });
         if (cur_tok == Neutrino2Engine::CANCELLED) {
             fprintf(stderr, "[server] client disconnected after %d of %zu prompt tokens\n", eng.pos, prompt_ids.size());
@@ -605,7 +606,7 @@ struct HttpServer {
             if (stopper.hit) { finish = "stop"; break; }
             if (!parallel_tool_calls && !calls.empty()) { finish = "stop"; break; }
             if ((generated & 15) == 0 && cs.closed()) client_gone = true;
-            if (client_gone) break;
+            if (client_gone || stopping) { client_gone = true; break; }
             if (generated >= max_tokens || (eng.pos + 1 >= eng.max_seq && dec.pending() == 0)) break;
 
             cur_tok = dec.next(cur_tok, max_tokens - generated);
@@ -662,6 +663,19 @@ struct HttpServer {
             lock.unlock();      // a slow client must not hold up the next request
             cs.respond("200 OK", "application/json", out);
         }
+    }
+
+    // Save the live conversation for the next start and end the process. A reply that is being generated is cut off.
+    void stop() {
+        stopping = true;
+        std::unique_lock<std::timed_mutex> lock(mu, std::defer_lock);
+        try {
+            if (lock.try_lock_for(std::chrono::seconds(8))) { eng.gpu.make_current(); cache.save_live(); }
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[server] could not save the conversation: %s\n", e.what());
+        }
+        fflush(nullptr);
+        std::_Exit(0);
     }
 
     void run(int bind_port, bool open_browser) {

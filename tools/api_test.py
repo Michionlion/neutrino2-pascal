@@ -164,5 +164,14 @@ usage = r["usage"]
 cached = usage["prompt_tokens_details"]["cached_tokens"]
 check(0 < cached < usage["prompt_tokens"], f"a repeated request goes on where the abandoned one stopped: {cached} of {usage['prompt_tokens']} tokens")
 
+system = {"role": "system", "content": "You are Neutrino-2. Words to remember: " + words[:len(words) // 3]}
+for text in ("Reply with OK.", "Reply with YES."):
+    r = chat(messages=[system, {"role": "user", "content": text}], reasoning_effort="none", max_tokens=3)
+usage = r["usage"]
+cached = usage["prompt_tokens_details"]["cached_tokens"]
+check(usage["prompt_tokens"] - cached < 30, f"a new chat reuses the system message: {cached} of {usage['prompt_tokens']} tokens")
+r = chat(messages=[system, {"role": "user", "content": text}], reasoning_effort="none", max_tokens=3)
+check(r["usage"]["prompt_tokens_details"]["cached_tokens"] == usage["prompt_tokens"] - 1, "a retry reads one token")
+
 print("all passed" if not failures else f"{failures} FAILED")
 sys.exit(1 if failures else 0)
