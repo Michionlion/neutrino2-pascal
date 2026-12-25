@@ -92,7 +92,7 @@ private:
 
     bool parse_call(const std::string& raw, Call& call) const {
         json::Value v;
-        try { v = json::parse(raw); } catch (const json::ParseError&) { return false; }
+        try { v = json::parse(raw, true); } catch (const json::ParseError&) { return false; }
         if (!v.is_object()) return false;
         const json::Value* n = v.get("name");
         call.name = (n && n->is_string() && !n->str.empty()) ? n->str : trim_copy(call_name);

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -114,6 +115,7 @@ static inline void append_utf8(std::string& out, uint32_t cp) {
 struct Parser {
     const char* p;
     const char* end;
+    bool lenient = false;   // accept what a model gets wrong inside strings: raw line breaks and tabs, needless backslashes
     int depth = 0;
     static constexpr int MAX_DEPTH = 256;
 
@@ -147,7 +149,7 @@ struct Parser {
             if (p >= end) fail("unterminated string");
             unsigned char c = (unsigned char)*p++;
             if (c == '"') break;
-            if (c < 0x20) fail("control character in string");
+            if (c < 0x20 && !lenient) fail("control character in string");
             if (c != '\\') { out.push_back((char)c); continue; }
             if (p >= end) fail("unterminated escape");
             char e = *p++;
@@ -173,7 +175,10 @@ struct Parser {
                     append_utf8(out, cp);
                     break;
                 }
-                default: fail("bad escape");
+                default:
+                    if (!lenient) fail("bad escape");
+                    if (e != '\'') out.push_back('\\');
+                    out.push_back(e);
             }
         }
         return out;
@@ -200,6 +205,7 @@ struct Parser {
         Value v;
         v.type = Type::Number;
         v.str.assign(s, p);
+        if (std::isinf(v.num())) fail("number out of range");
         return v;
     }
 
@@ -211,6 +217,7 @@ struct Parser {
             if (++depth > MAX_DEPTH) fail("nested too deeply");
             ++p;
             Value v = Value::make_object();
+            std::unordered_map<std::string, size_t> index;      // where each key is
             ws();
             if (p < end && *p == '}') { ++p; --depth; return v; }
             while (true) {
@@ -219,7 +226,9 @@ struct Parser {
                 ws();
                 if (p >= end || *p != ':') fail("expected ':'");
                 ++p;
-                v.set(k, value());  // duplicate keys: first position, last value (like Python)
+                Value x = value();      // duplicate keys: first position, last value (like Python)
+                if (auto [it, is_new] = index.emplace(k, v.obj.size()); is_new) v.obj.emplace_back(std::move(k), std::move(x));
+                else v.obj[it->second].second = std::move(x);
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
                 if (p < end && *p == '}') { ++p; break; }
@@ -295,19 +304,38 @@ static inline std::string python_float_repr(double x) {
 
 }  // namespace detail
 
-static inline Value parse(const std::string& text) {
-    detail::Parser ps{ text.data(), text.data() + text.size() };
+static inline Value parse(const std::string& text, bool lenient = false) {
+    detail::Parser ps{ text.data(), text.data() + text.size(), lenient };
     Value v = ps.value();
     ps.ws();
     if (ps.p != ps.end) ps.fail("trailing characters");
     return v;
 }
 
-// Escape a UTF-8 string like Python json.dumps(..., ensure_ascii=False).
+// Length of the valid UTF-8 sequence at s[i], 0 if there is none.
+static inline size_t utf8_len(const std::string& s, size_t i) {
+    const auto at = [&](size_t k) { return k < s.size() ? (unsigned char)s[k] : 0u; };
+    const unsigned c = at(i), d = at(i + 1);
+    if (c < 0x80) return 1;
+    const size_t n = c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+    for (size_t k = 1; k < n; ++k) if ((at(i + k) & 0xC0) != 0x80) return 0;
+    if ((c == 0xE0 && d < 0xA0) || (c == 0xED && d >= 0xA0) || (c == 0xF0 && d < 0x90) || (c == 0xF4 && d >= 0x90)) return 0;
+    return n;
+}
+
+// Escape a UTF-8 string like Python json.dumps(..., ensure_ascii=False). Bytes that are not UTF-8 (the model can emit any
+// byte, and a token limit can cut a character in half) become U+FFFD: the result is always valid JSON.
 static inline std::string escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
-    for (unsigned char c : s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c >= 0x80) {
+            const size_t n = utf8_len(s, i);
+            if (n) out.append(s, i, n); else out += "\xEF\xBF\xBD";
+            i += n ? n - 1 : 0;
+            continue;
+        }
         switch (c) {
             case '"': out += "\\\""; break;
             case '\\': out += "\\\\"; break;

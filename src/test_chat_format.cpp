@@ -3,6 +3,7 @@
 // Build: g++ -std=c++20 -O2 -Isrc src/test_chat_format.cpp -o build/test_chat_format
 #include "chat_format.h"
 #include "tool_parser.h"
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -101,6 +102,18 @@ static void json_roundtrip() {
         try { json::parse(bad); } catch (const json::ParseError&) { threw = true; }
         expect(threw, std::string("rejects ") + json::escape(bad));
     }
+
+    // Bytes that are not UTF-8 become U+FFFD: a cut-off character, a stray continuation byte, a surrogate, an overlong form.
+    expect(json::quote("a\xF0\x9F\x98") == "\"a\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD\"", "quote: cut-off character");
+    expect(json::quote("\x80\xC3\xBC") == "\"\xEF\xBF\xBD\xC3\xBC\"", "quote: stray byte");
+    expect(json::quote("\xED\xA0\x80\xC0\xAF").find_first_of("\xED\xC0") == std::string::npos, "quote: surrogate, overlong");
+    // Objects with many keys parse in linear time; the last value of a repeated key counts, at the key's first position.
+    std::string big = "{\"k0\":-1";
+    for (int i = 0; i < 100000; ++i) big += ",\"k" + std::to_string(i) + "\":" + std::to_string(i);
+    const auto t0 = std::chrono::steady_clock::now();
+    const json::Value v = json::parse(big + "}");
+    expect(v.obj.size() == 100000 && v.obj[0].second.num() == 0 && v.obj[99999].second.num() == 99999, "large object");
+    expect(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2), "large object: time");
 }
 
 // Feed text through the output parser one byte at a time (worst case for streaming boundaries).
@@ -151,6 +164,11 @@ static void parser() {
     // Truncated call (generation stopped mid-JSON).
     c = run_parser({ { (int)S::MessageModel, "" }, { 0, "f" }, { (int)S::ContentInvokeToolJson, "" }, { 0, "{\"name\":\"f\"" } });
     expect(c.calls.empty() && c.content == "{\"name\":\"f\"", "parser truncated -> content: " + c.content);
+    // Mistakes models make inside strings: raw line breaks, needless backslashes.
+    c = run_parser({ { (int)S::MessageModel, "" }, { 0, "w" }, { (int)S::ContentInvokeToolJson, "" },
+                     { 0, "{\"name\":\"w\",\"args\":{\"text\":\"it\\'s\n\\d+\"}}" }, { (int)S::EndMessage, "" } });
+    expect(c.calls.size() == 1 && c.calls[0].arguments == "{\"text\":\"it's\\n\\\\d+\"}",
+           "parser lenient strings: " + (c.calls.empty() ? c.content : c.calls[0].arguments));
     // The header name wins when the JSON lacks one; args may be missing.
     c = run_parser({ { (int)S::MessageModel, "" }, { 0, "noop" }, { (int)S::ContentInvokeToolJson, "" }, { 0, "{}" }, { (int)S::EndMessage, "" } });
     expect(c.calls.size() == 1 && c.calls[0].name == "noop" && c.calls[0].arguments == "{}", "parser header name");

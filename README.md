@@ -57,7 +57,7 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
   - *Small batches (up to 8 tokens):* separate kernels cut the work into many small blocks, because the prefill shapes would leave most SMs idle. One token uses the decode kernels. All of them give bit-identical results.
   - The chunk buffers take ~0.86 MiB per token. The chunk is halved automatically when they would push weights out of VRAM.
 - **Speculative Decoding (`--draft <file>`):** [Neutrino-2-Draft](https://huggingface.co/FermionResearch/Neutrino-2-Draft) proposes up to 7 tokens, the model checks them in one pass, and only tokens it would have produced itself are kept. Greedy output is identical to plain decoding. It takes about 200 MiB of VRAM.
-- **Multi-Turn Prefix KV Cache Reuse** + native zero-dependency C++20 ByteLevel BPE tokenizer (exact token-ID parity with HuggingFace `tokenizers`).
+- **Multi-Turn Prefix KV Cache Reuse** + native zero-dependency C++20 ByteLevel BPE tokenizer (same token IDs as HuggingFace `tokenizers`).
 
 ---
 
@@ -86,7 +86,7 @@ An 18,467-token prompt at `--kv q4 --ctx 65536` (5,408 MiB) reached its first to
 |---:|---:|---:|---:|
 | 54 tok/s | 47–50 tok/s | 42–46 tok/s | 31–34 tok/s |
 
-- **64K context at `Q8_0` on the same card** (`--kv q8 --ctx 65536`, with the drafter): 5,681 MiB of VRAM holds the first 34,304 tokens, and 503 MiB of RAM the rest. A 42,928-token prompt took 384 s to read, and its reply decoded at 22.9 tok/s.
+- **64K context at `Q8_0` on the same card** (`--kv q8 --ctx 65536`, with the drafter): 5,681 MiB of VRAM holds the first 34,048 tokens, and 507 MiB of RAM the rest. A 42,928-token prompt took 384 s to read, and its reply decoded at 22.9 tok/s.
 
 ### End-to-End Verification Checklist
 
@@ -94,7 +94,7 @@ An 18,467-token prompt at `--kv q4 --ctx 65536` (5,408 MiB) reached its first to
 |---|---|
 | **`T=0` Parity vs Official Fermion CUDA Oracle** | **90 / 90 exact tokens** on **both Windows & Linux/WSL2** (`hello`, `capital`, `code` across `FP16@4K` 30/30, `Q8@16K` 30/30, `Q4@32K` 30/30) |
 | **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** in the 25 decode kernels (`<= 64` regs/thread); 4 of the 15 prefill kernels spill 24–144 bytes |
-| **C++ BPE Tokenizer vs HuggingFace `tokenizers`** | **5 / 5 exact token-ID match** (prose, CamelCase code, contractions, special tokens, chat template) |
+| **C++ BPE Tokenizer vs HuggingFace `tokenizers`** | **437 / 437 texts with the same token IDs** (code, 15 languages, random mixes of vocabulary and scripts; `src/test_tokenizer.cpp`) |
 | **Windows DLL Audit (`dumpbin /dependents`)** | **5 Windows OS DLLs only** (`WS2_32.dll`, `WINHTTP.dll`, `bcrypt.dll`, `SHELL32.dll`, `KERNEL32.dll`; loads `nvcuda.dll` dynamically) |
 | **Linux Shared Lib Audit (`ldd`)** | **2 glibc libs only** (`libc.so.6`, `libm.so.6`; statically links `libstdc++`/`libgcc`; loads `libcuda.so.1` dynamically) |
 | **Live `--prompt` & HTTP/SSE OpenAI Server E2E** | Passed on **Windows & Linux/WSL2** (`GET /`, `/health`, `/v1/models`, non-streaming JSON `17*23 -> 391`, multi-turn SSE `+9 -> 400` in `202–240 ms` TTFT via prefix KV reuse, built-in SHA-256 verified) |
@@ -134,11 +134,13 @@ python3 -m venv .venv-linux
 |---|---|
 | Messages | `system`, `developer`, `user`, `assistant`, `tool`. Content may be a string or an array of text parts. Images are rejected with 400, because the engine has no vision encoder. |
 | Tool calling | `tools` (and `tool_choice: "none"`) use the model's native format. Replies carry `tool_calls` with JSON-string `arguments` and `finish_reason: "tool_calls"`, and stream as `delta.tool_calls`. `parallel_tool_calls: false` stops after the first call. |
-| History replay | Assistant `reasoning_content` and `tool_calls`, and `tool` results (matched by `tool_call_id` or `name`), render exactly as the model generated them. Replaying a conversation therefore reuses the prefix KV cache. `usage.prompt_tokens_details.cached_tokens` reports how much was reused. |
+| History replay | Assistant `reasoning_content` and `tool_calls`, and `tool` results (matched by `tool_call_id` or `name`), render in the format the model generates. Replaying a conversation unchanged therefore reuses the prefix KV cache; where the text differs, the prompt is read again and the server logs the position. `usage.prompt_tokens_details.cached_tokens` reports how much was reused. |
 | Reasoning | `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in 0–0.99), `reasoning: {"enabled", "effort"}`, and `chat_template_kwargs: {"enable_thinking", "reasoning_effort"}`. Thinking streams as `reasoning_content`. |
-| Sampling | `temperature`, `top_p`, `top_k`, `seed`, `max_tokens` / `max_completion_tokens` (default: the rest of the context), and `stop` (a string or a list). |
-| Streaming | `stream_options.include_usage` adds a final usage chunk. Chunks never split a UTF-8 character. |
+| Sampling | `temperature`, `top_p`, `top_k` (0 = no limit), `repetition_penalty` (for the last 64 tokens, default 1.05, 1 = off), `seed`, `max_tokens` / `max_completion_tokens` (default: the rest of the context), and `stop` (a string or a list). |
+| Streaming | `stream_options.include_usage` adds a final usage chunk. Chunks never split a UTF-8 character. While a long prompt is read, an SSE comment every 10 s keeps the connection alive. |
 | Errors | OpenAI-shaped. A prompt longer than `--ctx` returns 400 with `code: "context_length_exceeded"`. |
+| Disconnects | A request stops when its client leaves, also while its prompt is read or while it waits its turn. What was read stays cached, so a retry goes on from there. |
+| Safety | Special tokens spelled out in messages or tool results are treated as text. Only pages served from this machine can read replies from a browser. |
 
 `GET /v1/models` reports `context_length`. Run `tools/api_test.py http://127.0.0.1:8080` against a running server to check all of the above.
 
@@ -150,14 +152,14 @@ python3 -m venv .venv-linux
 - `src/n2_kv_tail.h` — K/V rows beyond VRAM: pinned-RAM storage and streaming
 - `src/fv51_weights.h` — `FV51MAC1` parser, CPU 4-tier embeddings, VRAM budget + pinned-host spillover
 - `src/cuda_drv.h` — Dynamic `nvcuda.dll` Driver API loader & VRAM cap allocator
-- `src/bpe_tokenizer.h` — Zero-dependency C++20 ByteLevel BPE tokenizer
+- `src/bpe_tokenizer.h` — Zero-dependency C++20 ByteLevel BPE tokenizer; `src/unicode_classes.h` holds its character classes (written by `tools/unicode_classes.py`)
 - `src/chat_format.h` — Neutrino-2 chat template (messages, tools, tool calls, reasoning effort), checked byte-for-byte against the official jinja template
 - `src/tool_parser.h` — Splits generated output into answer text, thinking, and tool calls
 - `src/json.h` — Strict JSON parser/serializer that keeps key order and prints like Python `json.dumps`
-- `src/hf_downloader.h` — Native WinHTTP resumable weight downloader + BCrypt SHA-256 verifier
-- `src/http_server.h` — Native WinSock2 HTTP/SSE OpenAI API server + embedded Web Chat UI
+- `src/hf_downloader.h` — Resumable weight downloader (WinHTTP, or curl on Linux) and SHA-256 verifier
+- `src/http_server.h` — Native socket HTTP/SSE OpenAI API server + embedded Web Chat UI
 - `src/main.cpp` — CLI, interactive chat, benchmark, and server entrypoint
-- `tools/chat_golden.py`, `src/test_chat_format.cpp` — template golden tests; `tools/api_test.py` — end-to-end server checks
+- `tools/chat_golden.py`, `src/test_chat_format.cpp` — template golden tests; `tools/tokenizer_golden.py`, `src/test_tokenizer.cpp` — tokenizer golden tests; `tools/api_test.py` — end-to-end server checks
 - `src/test_parity.cpp` — oracle parity and stage profile; `--compare --chunk 256,64` checks that chunked prefill is bit-identical to token-by-token
 - `tools/build.py` — NVRTC + `ptxas -arch=sm_61` register/spill audit + static `/MT` MSVC build script
 - `launchers/` — Double-click Windows `.bat` launchers
