@@ -100,15 +100,35 @@ python3 -m venv .venv-linux
 ./.venv-linux/bin/python tools/build.py --src src/main.cpp --out build/neutrino2
 ```
 
+## OpenAI-Compatible API
+
+`POST /v1/chat/completions` follows the OpenAI Chat Completions format, streaming or not.
+
+| Feature | Notes |
+|---|---|
+| Messages | `system`, `developer`, `user`, `assistant`, `tool`. Content may be a string or an array of text parts. Images are rejected with 400, because the engine has no vision encoder. |
+| Tool calling | `tools` (and `tool_choice: "none"`) use the model's native format. Replies carry `tool_calls` with JSON-string `arguments` and `finish_reason: "tool_calls"`, and stream as `delta.tool_calls`. `parallel_tool_calls: false` stops after the first call. |
+| History replay | Assistant `reasoning_content` and `tool_calls`, and `tool` results (matched by `tool_call_id` or `name`), render exactly as the model generated them. Replaying a conversation therefore reuses the prefix KV cache. `usage.prompt_tokens_details.cached_tokens` reports how much was reused. |
+| Reasoning | `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in 0–0.99), `reasoning: {"enabled", "effort"}`, and `chat_template_kwargs: {"enable_thinking", "reasoning_effort"}`. Thinking streams as `reasoning_content`. |
+| Sampling | `temperature`, `top_p`, `top_k`, `seed`, `max_tokens` / `max_completion_tokens` (default: the rest of the context), and `stop` (a string or a list). |
+| Streaming | `stream_options.include_usage` adds a final usage chunk. Chunks never split a UTF-8 character. |
+| Errors | OpenAI-shaped. A prompt longer than `--ctx` returns 400 with `code: "context_length_exceeded"`. |
+
+`GET /v1/models` reports `context_length`. Run `tools/api_test.py http://127.0.0.1:8080` against a running server to check all of the above.
+
 ## Project Layout
 
 - `src/n2_kernels.cu` — 25 Pascal `sm_61` CUDA kernels
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture, prefix KV reuse
 - `src/fv51_weights.h` — `FV51MAC1` parser, CPU 4-tier embeddings, VRAM budget + pinned-host spillover
 - `src/cuda_drv.h` — Dynamic `nvcuda.dll` Driver API loader & VRAM cap allocator
-- `src/bpe_tokenizer.h` — Zero-dependency C++20 ByteLevel BPE tokenizer + Neutrino-2 chat template
+- `src/bpe_tokenizer.h` — Zero-dependency C++20 ByteLevel BPE tokenizer
+- `src/chat_format.h` — Neutrino-2 chat template (messages, tools, tool calls, reasoning effort), checked byte-for-byte against the official jinja template
+- `src/tool_parser.h` — Splits generated output into answer text, thinking, and tool calls
+- `src/json.h` — Strict JSON parser/serializer that keeps key order and prints like Python `json.dumps`
 - `src/hf_downloader.h` — Native WinHTTP resumable weight downloader + BCrypt SHA-256 verifier
 - `src/http_server.h` — Native WinSock2 HTTP/SSE OpenAI API server + embedded Web Chat UI
 - `src/main.cpp` — CLI, interactive chat, benchmark, and server entrypoint
+- `tools/chat_golden.py`, `src/test_chat_format.cpp` — template golden tests; `tools/api_test.py` — end-to-end server checks
 - `tools/build.py` — NVRTC + `ptxas -arch=sm_61` register/spill audit + static `/MT` MSVC build script
 - `launchers/` — Double-click Windows `.bat` launchers
