@@ -8,6 +8,7 @@
 
 struct DraftHead {
     static constexpr int H = 2304, MAX_STEPS = 7, WIN[3] = { 1024, 8192, 1024 };
+    static constexpr int DRAFT_VOCAB = 32768 + 58;
     struct Mat { CUdeviceptr pay = 0, sc = 0, out = 0; int tiles = 0, pad = 0; };
     struct Layer {
         CUdeviceptr in_norm, post_norm, q_norm, k_norm, k_norm_ctx, k_ring, v_ring, own_k, own_v;
@@ -20,7 +21,7 @@ struct DraftHead {
     CUdeviceptr tap_norm = 0, fuse_w = 0, fuse_out_norm = 0, step_bias = 0, gate_tgt = 0, gate_rec = 0, rec_norm = 0, norm_w = 0;
     CUdeviceptr fused = 0, k_raw = 0, v_raw = 0, x = 0, h = 0, emb = 0, fin = 0, q_raw = 0, q = 0, part = 0, part_ml = 0;
     CUdeviceptr o_in = 0, o_out = 0, g = 0, u = 0, dn = 0, x_norm = 0, x_rot = 0, logits = 0, top_part = 0, top = 0;
-    CUfunction f_fuse, f_gemv, f_ctx, f_compose, f_norm, f_prep, f_attn, f_merge, f_swiglu, f_top1, f_top2;
+    CUfunction f_fuse, f_gemv, f_ctx, f_compose, f_norm, f_add_rmsnorm_r51, f_prep, f_attn, f_merge, f_swiglu, f_top1, f_top2;
     float* h_emb = nullptr;
     Out* h_out = nullptr;
     int batch = 0;
@@ -66,9 +67,7 @@ struct DraftHead {
         x = F(H, "d_x"); h = F(H, "d_h"); fin = F(H, "d_fin"); q_raw = F(3072, "d_qraw"); q = F(3072, "d_q");
         part = F(24 * 8 * 128, "d_part"); part_ml = F(24 * 8 * 2, "d_ml"); o_in = F(3072, "d_oin"); o_out = F(H, "d_o");
         g = F(9216, "d_g"); u = F(9216, "d_u"); dn = F(H, "d_dn"); x_norm = F(H, "d_xn"); x_rot = F(H, "d_xr");
-        logits = F(vocab, "d_logits"); top_part = F(768, "d_tp"); top = F(2, "d_top");
-        const float lo = -1e30f; unsigned lo_bits; memcpy(&lo_bits, &lo, 4);
-        cu.check(cu.cuMemsetD32Async(logits, lo_bits, vocab, gpu->stream), "draft logits fill");
+        logits = F(DRAFT_VOCAB, "d_logits"); top_part = F(192, "d_tp"); top = F(2, "d_top");
         tap_norm = up_rows({ "tap_norm.0", "tap_norm.1", "tap_norm.2", "tap_norm.3" });
         fuse_w = up("fuse_ch_weight", 16 * H * 4);
         fuse_out_norm = up_rows({ "E0.dflare_norm", "E1.dflare_norm", "E2.dflare_norm", "input_dflare_norm" });
@@ -87,7 +86,8 @@ struct DraftHead {
             l.own_k = F((MAX_STEPS + 1) * 1024, "d_ok"); l.own_v = F((MAX_STEPS + 1) * 1024, "d_ov");
         }
         f_fuse = gpu->get_fn("n2d_fuse"); f_gemv = gpu->get_fn("n2d_gemv"); f_ctx = gpu->get_fn("n2d_ctx_store"); f_compose = gpu->get_fn("n2d_compose");
-        f_norm = gpu->get_fn("n2d_add_norm"); f_prep = gpu->get_fn("n2d_qkv_prep"); f_attn = gpu->get_fn("n2d_attn"); f_merge = gpu->get_fn("n2d_attn_merge");
+        f_norm = gpu->get_fn("n2d_add_norm"); f_add_rmsnorm_r51 = gpu->get_fn("n2d_add_rmsnorm_r51"); f_prep = gpu->get_fn("n2d_qkv_prep");
+        f_attn = gpu->get_fn("n2d_attn"); f_merge = gpu->get_fn("n2d_attn_merge");
         f_swiglu = gpu->get_fn("n2d_swiglu"); f_top1 = gpu->get_fn("n2d_top1"); f_top2 = gpu->get_fn("n2d_top1_merge");
         void* hp = nullptr; emb = gpu->alloc_mapped_host(H * 4 + 64, &hp, "draft_io");   // the kernel reads the embedding from host memory
         h_emb = (float*)hp; h_out = (Out*)(h_emb + H);
@@ -102,19 +102,21 @@ struct DraftHead {
         run(f_gemv, (unsigned)(a.tiles + b.tiles + c.tiles) / 2, (unsigned)T, (unsigned)warps * 32, p);
     }
     // Add T <= batch tokens at positions pos.. that the target has accepted. taps: [4][tap_stride][2304].
-    void commit(CUdeviceptr taps, int tap_stride, int T, int pos) {
+    // need_1k: false when this chunk is >1024 tokens before the end of a long prompt (layers 0 & 2 have WIN=1024 and would be overwritten!).
+    void commit(CUdeviceptr taps, int tap_stride, int T, int pos, bool need_1k = true) {
         void* a[] = { &taps, &tap_stride, &tap_norm, &fuse_w, &fuse_out_norm, &fused, &batch };
         run(f_fuse, 4, (unsigned)T, 256, a);
         for (int i = 0; i < 3; ++i) {
+            if (!need_1k && WIN[i] <= 1024) continue;
             gemv(L[i].kc, L[i].vc, Mat{}, fused + (uint64_t)i * batch * H * 4, H, 18, 6, T);
             void* s[] = { &k_raw, &v_raw, &L[i].k_norm_ctx, &L[i].k_ring, &L[i].v_ring, &L[i].cap, &pos };
             run(f_ctx, 8, (unsigned)T, 128, s);
         }
         gpu->cu.check(gpu->cu.cuMemcpyDtoDAsync_v2(fin, fused + ((uint64_t)3 * batch + T - 1) * H * 4, H * 4, gpu->stream), "draft fin");
     }
-    // Draft step k (0-based) after the token embedded in h_emb; anchor = last committed position. head(x, norm_w, x_norm, x_rot, logits)
-    // runs the target's output head for the draft vocabulary (tiers 0 and 1).
-    template <class Head> Out step(int k, int anchor, Head&& head) {
+    // Draft step k (0-based) after the token embedded in h_emb; anchor = last committed position.
+    // head(x_norm, x_rot, logits) runs the target's output head for the compact draft vocabulary (32,826 contiguous rows).
+    template <class Head> Out step(int k, int anchor, CUdeviceptr head_sg, CUdeviceptr head_Q, CUdeviceptr inv_perm, Head&& head) {
         auto& cu = gpu->cu; CUdeviceptr null = 0;
         { void* a[] = { &emb, &step_bias, k ? &gate_rec : &gate_tgt, k ? &x : &fin, k ? &rec_norm : &null, &x }; run(f_compose, 1, 1, 256, a); }
         int pos = anchor + 1 + k; CUdeviceptr add = 0;
@@ -124,7 +126,7 @@ struct DraftHead {
             gemv(l.q, l.k, l.v, h, H, 18, 6);
             { void* a[] = { &q_raw, &k_raw, &v_raw, &l.q_norm, &l.k_norm, &q, &ok, &ov, &pos }; run(f_prep, 40, 1, 128, a); }
             int win = WIN[i], keys = anchor + 1 - std::max(0, pos - win + 1), splits = std::max(1, (keys + 1023) / 1024);
-            { void* a[] = { &q, &l.k_ring, &l.v_ring, &l.own_k, &l.own_v, &part, &part_ml, &l.cap, &win, &anchor, &k }; run(f_attn, 24, (unsigned)splits, 128, a); }
+            { void* a[] = { &q, &l.k_ring, &l.v_ring, &l.own_k, &l.own_v, &part, &part_ml, &l.cap, &win, &anchor, &k }; run(f_attn, 8, (unsigned)splits, 128, a); }
             { void* a[] = { &part, &part_ml, &o_in, &splits }; run(f_merge, 24, 1, 128, a); }
             gemv(l.o, Mat{}, Mat{}, o_in, 3072, 24, 8);
             { void* a[] = { &x, &o_out, &l.post_norm, &h }; run(f_norm, 1, 1, 256, a); }
@@ -133,11 +135,11 @@ struct DraftHead {
             gemv(l.down, Mat{}, Mat{}, g, 9216, 72, 8);
             add = dn;
         }
-        { void* a[] = { &x, &add, &norm_w, &x_norm }; run(f_norm, 1, 1, 256, a); }     // folds the last MLP into x (= next step's hidden)
-        head(x, norm_w, x_norm, x_rot, logits);
-        int vocab = 200058;
-        { void* a[] = { &logits, &top_part, &vocab }; run(f_top1, 256, 1, 256, a); }
-        { void* a[] = { &top_part, &top }; run(f_top2, 1, 1, 32, a); }
+        { void* a[] = { &x, &add, &norm_w, &head_sg, &head_Q, &x_norm, &x_rot }; run(f_add_rmsnorm_r51, 1, 1, 256, a); }
+        head(x_norm, x_rot, logits);
+        int vocab = DRAFT_VOCAB, n_blks = 64;
+        { void* a[] = { &logits, &top_part, &vocab }; run(f_top1, (unsigned)n_blks, 1, 256, a); }
+        { void* a[] = { &top_part, &inv_perm, &n_blks, &top }; run(f_top2, 1, 1, 32, a); }
         cu.check(cu.cuMemcpyDtoHAsync_v2(h_out, top, 8, gpu->stream), "draft top");
         gpu->wait(gpu->stream, "draft step");
         return *h_out;
