@@ -3144,48 +3144,77 @@ extern "C" __global__ void n2_oproj_sconv_resid_1tok(
 
 // ============================================================================
 // Grouped MoE projections: each expert row decoded once for up to NT tokens that picked the expert
-//     Decoding one trellis state (hash + random shared LUT read) costs ~9 SM cycles per warp; applying it to a
-//     token costs ~1 (see trellis_decode).
+//     For long prompts, shuffle the decoded weights so that one shared input load serves two or four rows.
 // ============================================================================
 
-// Group a chunk's (token, slot) expert assignments by expert into segments of <= nt_max entries.
-// One block of 256 threads. Entries are tok * 8 + slot. seg_info[s] = { expert, count, entry offset, 0 }.
+#define N2_MOE_NT 32       // longest segment (engine: MOE_NT)
+#define N2_MOE_MID 20      // upper limit for the variable-size kernel (engine: MOE_MID)
+
+// Group the T * 8 assignments by expert and split long runs into segments. Keep the short tails in separate lists
+// so they can use the same kernels as decode. seg_info[128 * list + i] = { expert, count, entry offset, 0 }.
+// The first two lists hold at most one segment per expert. Only the last can have more than 128 segments.
 extern "C" __global__ void n2_moe_group(
     const uint32_t* __restrict__ top8_ids, int T, int nt_max,
     int* __restrict__ n_segs, int4* __restrict__ seg_info, int* __restrict__ seg_entries
 ) {
-    __shared__ int s_cnt[128], s_off[128], s_fill[128], s_wcnt[4], s_wseg[4];
+    __shared__ int s_cnt[128], s_off[128], s_fill[128], s_wcnt[4], s_n[3];
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     if (tid < 128) { s_cnt[tid] = 0; s_fill[tid] = 0; }
+    if (tid < 3) s_n[tid] = 0;
     __syncthreads();
     const int n = T * 8;
     for (int i = tid; i < n; i += blockDim.x) atomicAdd(&s_cnt[top8_ids[i] & 127u], 1);
     __syncthreads();
-    // Thread = expert: running sums of its entries and segments, first inside the warp, then across the 4 warps.
-    int c = 0, sg = 0, c_end = 0, sg_end = 0;
+    // Thread = expert. Sum entry counts first inside the warp, then across the four warps.
+    int c = 0, c_end = 0;
     if (tid < 128) {
         c_end = c = s_cnt[tid];
-        sg_end = sg = (c + nt_max - 1) / nt_max;
         #pragma unroll
         for (int k = 1; k < 32; k <<= 1) {
-            const int vc = __shfl_up_sync(0xFFFFFFFFu, c_end, k), vs = __shfl_up_sync(0xFFFFFFFFu, sg_end, k);
-            if (lane >= k) { c_end += vc; sg_end += vs; }
+            const int v = __shfl_up_sync(0xFFFFFFFFu, c_end, k);
+            if (lane >= k) c_end += v;
         }
-        if (lane == 31) { s_wcnt[wid] = c_end; s_wseg[wid] = sg_end; }
+        if (lane == 31) s_wcnt[wid] = c_end;
     }
     __syncthreads();
     if (tid < 128) {
-        for (int w = 0; w < wid; ++w) { c_end += s_wcnt[w]; sg_end += s_wseg[w]; }
-        const int c0 = c_end - c, sg0 = sg_end - sg;
+        for (int w = 0; w < wid; ++w) c_end += s_wcnt[w];
+        const int c0 = c_end - c;
         s_off[tid] = c0;
-        for (int k = 0; k < sg; ++k) seg_info[sg0 + k] = make_int4(tid, min(nt_max, c - k * nt_max), c0 + k * nt_max, 0);
-        if (tid == 127) *n_segs = sg_end;
+        for (int j = 0; j < c; j += nt_max) {
+            const int cnt = min(nt_max, c - j);
+            const int list = cnt <= 8 ? 0 : cnt <= N2_MOE_MID ? 1 : 2;
+            const int i = atomicAdd(&s_n[list], 1);
+            seg_info[128 * list + i] = make_int4(tid, cnt, c0 + j, 0);
+        }
     }
     __syncthreads();
+    if (tid < 3) n_segs[tid] = s_n[tid];
     for (int i = tid; i < n; i += blockDim.x) {
         int e = (int)(top8_ids[i] & 127u);
         int j = atomicAdd(&s_fill[e], 1);
         seg_entries[s_off[e] + j] = i;
+    }
+}
+
+// Within each set of R tokens, lane group g holds token g for row group g ^ r in slot r. Exchange dots with group g ^ r,
+// then undo the XOR on the token index one bit at a time.
+template <int R, int NT>
+__device__ __forceinline__ void moe_restore_rows(int32_t* v, int lane) {
+    constexpr int STRIDE = 32 / R;
+    #pragma unroll
+    for (int t = 0; t < NT; t += R) {
+        #pragma unroll
+        for (int r = 1; r < R; ++r) v[t + r] = __shfl_xor_sync(0xFFFFFFFFu, v[t + r], r * STRIDE);
+        #pragma unroll
+        for (int bit = 1; bit < R; bit *= 2) {
+            #pragma unroll
+            for (int r = 0; r < R; ++r) if (!(r & bit) && (lane & (STRIDE * bit))) {
+                const int32_t tmp = v[t + r];
+                v[t + r] = v[t + r + bit];
+                v[t + r + bit] = tmp;
+            }
+        }
     }
 }
 
@@ -3195,6 +3224,11 @@ __device__ __forceinline__ void trellis_subblock_tokens(
     const uint8_t* __restrict__ sub_ptr, const int4 (*s_xq)[36], const int32_t* __restrict__ s_x128, int cnt,
     const uint32_t* __restrict__ s_lut, int lane, int32_t* iacc
 ) {
+    // Each of the R lane groups handles every R-th token, reusing its input for R rows. A lane still decodes just one row.
+    constexpr int R = NT <= 8 ? 1 : NT == N2_MOE_NT ? 4 : 2;
+    constexpr int STRIDE = 32 / R;
+    constexpr int TB = NT <= 8 ? NT : 4;      // tokens per branch
+    static_assert(NT % TB == 0 && TB % R == 0);
     TrellisReader<RATE> reader(sub_ptr, lane);
     #pragma unroll
     for (int t = 0; t < NT; ++t) iacc[t] = 0;
@@ -3204,21 +3238,30 @@ __device__ __forceinline__ void trellis_subblock_tokens(
         reader.next(k, h);
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
-            uint32_t w[4];
+            uint32_t w[R][4];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) w[j] = trellis_decode(h[q * 4 + j], s_lut);
-            constexpr int TB = NT <= 8 ? NT : 4;     // tokens per branch
+            for (int j = 0; j < 4; ++j) w[0][j] = trellis_decode(h[q * 4 + j], s_lut);
+            #pragma unroll
+            for (int r = 1; r < R; ++r) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) w[r][j] = __shfl_xor_sync(0xFFFFFFFFu, w[0][j], r * STRIDE);
+            }
             #pragma unroll
             for (int tb = 0; tb < NT; tb += TB) {
-                if (cnt <= tb) break;
+                if (NT != N2_MOE_NT && cnt <= tb) break;   // most long segments are full
                 #pragma unroll
-                for (int t = tb; t < tb + TB; ++t) {
-                    const int4 x = s_xq[t][k * 4 + q];
-                    iacc[t] = dp4a_u8s8(w[3], x.w, dp4a_u8s8(w[2], x.z, dp4a_u8s8(w[1], x.y, dp4a_u8s8(w[0], x.x, iacc[t]))));
+                for (int t = tb; t < tb + TB; t += R) {
+                    const int4 x = s_xq[t + lane / STRIDE][k * 4 + q];
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        const int a = dp4a_u8s8(w[r][1], x.y, dp4a_u8s8(w[r][0], x.x, iacc[t + r]));
+                        iacc[t + r] = dp4a_u8s8(w[r][3], x.w, dp4a_u8s8(w[r][2], x.z, a));
+                    }
                 }
             }
         }
     }
+    if constexpr (R > 1) moe_restore_rows<R, NT>(iacc, lane);
     #pragma unroll
     for (int t = 0; t < NT; ++t) iacc[t] -= s_x128[t];
 }
@@ -3259,7 +3302,13 @@ __device__ __forceinline__ void moe_grouped(
     __shared__ int32_t s_x128[NT];
     __shared__ int s_ent[NT];
     stage_trellis_lut<NW * 32>(s_lut, exp_lut_i8);
-    if (tid < NT) s_ent[tid] = (tid < cnt) ? seg_entries[si.z + tid] : 0;
+    // A fixed-size loop avoids a branch per four tokens on the longest segments. Fill its unused slots from
+    // entry 0, and round the variable-size loop to the four tokens it processes together.
+    const int nload = NT == N2_MOE_NT ? NT : NT > 8 ? (cnt + 3) & ~3 : cnt;
+    if (tid < NT) {
+        s_ent[tid] = (tid < cnt) ? seg_entries[si.z + tid] : 0;
+        if (NT == N2_MOE_MID) { s_xsc[tid] = 0.0f; s_x128[tid] = 0; }
+    }
 
     const uint4 meta = __ldg(moe_meta + eid);
     const int rate = (int)(NSUB == 4 ? meta.x : meta.y);
@@ -3271,7 +3320,7 @@ __device__ __forceinline__ void moe_grouped(
     for (int sub = 0; sub < NSUB; ++sub) {
         __syncthreads();
         #pragma unroll 1
-        for (int t = wid; t < cnt; t += NW) {
+        for (int t = wid; t < nload; t += NW) {
             const int4 e = load_xq(x + ((size_t)(X_BY_ENTRY ? s_ent[t] : (s_ent[t] >> 3)) * NSUB + sub) * N2_XQ, s_xq[t], lane);
             if (lane == 0) { s_xsc[t] = __int_as_float(e.x); s_x128[t] = e.y; }
         }
@@ -3298,7 +3347,6 @@ __device__ __forceinline__ void moe_grouped(
         if (t < cnt) out[(size_t)s_ent[t] * 2304 + row] = sum[t] * a;
 }
 
-#define N2_MOE_NT 16         // tokens per expert segment (engine: MOE_NT)
 #define N2_MOE_GROUPED(NAME, NT, NW, NSUB, X_BY_ENTRY) \
 extern "C" __global__ void __launch_bounds__(NW * 32) NAME( \
     const uint8_t* __restrict__ pay, const uint16_t* __restrict__ al, const uint4* __restrict__ moe_meta, \
@@ -3307,9 +3355,11 @@ extern "C" __global__ void __launch_bounds__(NW * 32) NAME( \
 ) { \
     moe_grouped<NT, NW, NSUB, X_BY_ENTRY>(pay, al, moe_meta, n_segs, seg_info, seg_entries, x, exp_lut_i8, out); \
 }
-N2_MOE_GROUPED(n2_moe_gu_grouped, N2_MOE_NT, 8, 4, false)
-N2_MOE_GROUPED(n2_moe_dn_grouped, N2_MOE_NT, 8, 2, true)
-N2_MOE_GROUPED(n2_moe_gu_small, 8, 8, 4, false)     // T <= 8
+N2_MOE_GROUPED(n2_moe_gu_large, N2_MOE_NT, 8, 4, false)
+N2_MOE_GROUPED(n2_moe_dn_large, N2_MOE_NT, 8, 2, true)
+N2_MOE_GROUPED(n2_moe_gu_grouped, N2_MOE_MID, 8, 4, false)
+N2_MOE_GROUPED(n2_moe_dn_grouped, N2_MOE_MID, 8, 2, true)
+N2_MOE_GROUPED(n2_moe_gu_small, 8, 8, 4, false)
 N2_MOE_GROUPED(n2_moe_dn_small, 8, 8, 2, true)
 
 // ============================================================================

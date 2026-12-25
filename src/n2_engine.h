@@ -69,7 +69,8 @@ struct Neutrino2Engine {
     static constexpr int SMALL_T = 8;   // chunks up to this size use the small-batch kernels
     static constexpr int STACK_SLOTS = 4;   // earlier states kept for the residual mix
     static constexpr int DN_ROT = 8 * 2 * 4 * 37;   // words per token in moe_dn_rot: 8 experts x 2 sub-blocks x N2_XQ int4
-    static constexpr int MOE_NT = 16;   // tokens per expert segment in the grouped MoE kernels (N2_MOE_NT)
+    static constexpr int MOE_NT = 32;    // tokens per expert segment in the large kernels (N2_MOE_NT)
+    static constexpr int MOE_MID = 20;   // largest segment for the variable-size kernels (N2_MOE_MID)
 
     GpuContext gpu;
     Neutrino2Weights W;
@@ -120,6 +121,7 @@ struct Neutrino2Engine {
     CUfunction fn_oproj_batch = nullptr;
     CUfunction fn_gqa_batch1 = nullptr;
     CUfunction fn_moe_group = nullptr;
+    CUfunction fn_moe_gu_large = nullptr, fn_moe_dn_large = nullptr;
     CUfunction fn_moe_gu_grouped = nullptr;
     CUfunction fn_moe_dn_grouped = nullptr;
     CUfunction fn_moe_gu_small = nullptr, fn_moe_dn_small = nullptr, fn_gqa_batch1_g8 = nullptr, fn_gqa_batch1_g4 = nullptr, fn_gqa_batch1_g2 = nullptr, fn_gqa_splitk1_tail = nullptr, fn_copy_f32 = nullptr;
@@ -150,9 +152,11 @@ struct Neutrino2Engine {
             put(end, og_raw, 3072); put(end, q_ready, 3072); put(end, sink, 24); put(end, part_m, 24 * 16); put(end, part_l, 24 * 16);
             put(end, router_scores, 128); put(end, router_biased, 128); put(end, top8_ids, 8); put(end, top8_wts, 8);
             put(end, k_stage, 8 * 128 / 2); put(end, v_stage, 8 * 128 / 2); put(end, k_stage_sc, 8); put(end, v_stage_sc, 8);
-            put(end, seg_entries, 8);
-            n_segs = base + end; end += 256;
-            seg_info = base + end; end += ((size_t)moe_max_segments(tm) * 16 + 255) & ~(size_t)255;
+            // Reuse both score buffers after routing. The first fits 32 descriptors per token. We need at most
+            // 8 per token for tm <= 8, then two lists of 128 plus at most floor(8 * tm / (MOE_MID + 1)) more.
+            seg_info = router_scores;
+            n_segs = router_biased;
+            seg_entries = n_segs + 256;
 
             size_t in = end; put(end, part_out, 24 * 16 * 128);
             const size_t in_end = end;
@@ -167,7 +171,6 @@ struct Neutrino2Engine {
             return end;
         }
     } C;
-    static int moe_max_segments(int tm) { return 128 + (tm * 8 + MOE_NT - 1) / MOE_NT; }
     uint64_t chunk_bytes_total = 0;
 
     // What the head writes for T tokens: logits [T, VOCAB], argmax ids and values [T], scratch [T, 256].
@@ -359,6 +362,8 @@ struct Neutrino2Engine {
         fn_oproj_batch        = gpu.get_fn("n2_oproj_batch");
         fn_gqa_batch1         = gpu.get_fn("n2_gqa_batch_stage1");
         fn_moe_group          = gpu.get_fn("n2_moe_group");
+        fn_moe_gu_large       = gpu.get_fn("n2_moe_gu_large");
+        fn_moe_dn_large       = gpu.get_fn("n2_moe_dn_large");
         fn_moe_gu_grouped     = gpu.get_fn("n2_moe_gu_grouped");
         fn_moe_dn_grouped     = gpu.get_fn("n2_moe_dn_grouped");
         fn_moe_gu_small       = gpu.get_fn("n2_moe_gu_small");
@@ -665,6 +670,29 @@ struct Neutrino2Engine {
         else             launch_b(8, fn_router_logits[T > 1], 32, T > 1 ? (T + 3) / 4 : 1, 1, 128, 1, 1, a_l);
         void* a_s[] = { &scores, &biased, &ids, &wts };
         launch_b(8, fn_router_select, 1, T, 1, 32, 1, 1, a_s);
+    }
+
+    // No readback of the list lengths. Short and medium segments are tails, at most one per expert.
+    // A token picks eight different experts, so no segment can be longer than T.
+    void experts(const LayerWeights& L, int T, bool down) {
+        CUdeviceptr pay = down ? L.moe_dn_pay : L.moe_gu_pay, al = down ? L.moe_dn_al : L.moe_gu_al, meta = L.moe_meta;
+        CUdeviceptr x = down ? C.moe_dn_rot : C.x_rot, out = down ? C.moe_dn : C.moe_gu;
+        const int stage = down ? 11 : 9;
+        if (T == 1 && small_t) {
+            void* args[] = { &pay, &al, &meta, &C.top8_ids, &x, &W.exp_lut_i8, &out };
+            launch_b(stage, down ? fn_moe_dn : fn_moe_gu, 36, 8, 1, 128, 1, 1, args);
+            return;
+        }
+        auto project = [&](int list, int max_segments, CUfunction fn) {
+            CUdeviceptr n = C.n_segs + list * sizeof(int), info = C.seg_info + list * 128 * 16;
+            void* args[] = { &pay, &al, &meta, &n, &info, &C.seg_entries, &x, &W.exp_lut_i8, &out };
+            launch_b(stage, fn, 9, (uint32_t)max_segments, 1, 256, 1, 1, args);
+        };
+        CUfunction mid = down ? fn_moe_dn_grouped : fn_moe_gu_grouped;
+        CUfunction tail = down ? fn_moe_dn_small : fn_moe_gu_small;
+        project(0, std::min(128, T * 8), small_t ? tail : mid);
+        if (T > SMALL_T) project(1, std::min(128, T * 8 / (SMALL_T + 1)), mid);
+        if (T > MOE_MID) project(2, T * 8 / (MOE_MID + 1), down ? fn_moe_dn_large : fn_moe_gu_large);
     }
 
     // Mix n_stack earlier states and `cur` for each of n_q queries: out [T, n_q, HIDDEN].
@@ -1294,33 +1322,17 @@ struct Neutrino2Engine {
             }
             router(L, C.x_norm, C.router_scores, C.router_biased, C.top8_ids, C.top8_wts, uT);
             {
-                CUdeviceptr gup = L.moe_gu_pay, gua = L.moe_gu_al, meta = L.moe_meta;
-                int iT = T, ntm = small ? SMALL_T : MOE_NT;
-                void* a_g[] = { &C.top8_ids, &iT, &ntm, &C.n_segs, &C.seg_info, &C.seg_entries };
+                int ntm = small ? SMALL_T : MOE_NT;
+                void* a_g[] = { &C.top8_ids, &T, &ntm, &C.n_segs, &C.seg_info, &C.seg_entries };
                 launch_b(8, fn_moe_group, 1, 1, 1, 256, 1, 1, a_g);
-                void* args[] = { &gup, &gua, &meta, &C.n_segs, &C.seg_info, &C.seg_entries,
-                                 &C.x_rot, &W.exp_lut_i8, &C.moe_gu };
-                if (small && T == 1) {
-                    void* a_1[] = { &gup, &gua, &meta, &C.top8_ids, &C.x_rot, &W.exp_lut_i8, &C.moe_gu };
-                    launch_b(9, fn_moe_gu, 36, 8, 1, 128, 1, 1, a_1);
-                } else if (small) launch_b(9, fn_moe_gu_small, 9, uT * 8, 1, 256, 1, 1, args);   // T <= 8: one segment per expert
-                else launch_b(9, fn_moe_gu_grouped, 9, (uint32_t)moe_max_segments(T), 1, 256, 1, 1, args);
+                experts(L, T, false);
             }
             {
                 CUdeviceptr dsg = L.sg_dn, dq9 = L.Q_dn;
                 void* args[] = { &C.moe_gu, &dsg, &dq9, &C.moe_dn_rot };
                 launch_b(10, fn_swiglu_r51_dn, 8, uT, 1, 128, 1, 1, args);
             }
-            {
-                CUdeviceptr dnp = L.moe_dn_pay, dna = L.moe_dn_al, meta = L.moe_meta;
-                void* args[] = { &dnp, &dna, &meta, &C.n_segs, &C.seg_info, &C.seg_entries,
-                                 &C.moe_dn_rot, &W.exp_lut_i8, &C.moe_dn };
-                if (small && T == 1) {
-                    void* a_1[] = { &dnp, &dna, &meta, &C.top8_ids, &C.moe_dn_rot, &W.exp_lut_i8, &C.moe_dn };
-                    launch_b(11, fn_moe_dn, 36, 8, 1, 128, 1, 1, a_1);
-                } else if (small) launch_b(11, fn_moe_dn_small, 9, uT * 8, 1, 256, 1, 1, args);
-                else launch_b(11, fn_moe_dn_grouped, 9, (uint32_t)moe_max_segments(T), 1, 256, 1, 1, args);
-            }
+            experts(L, T, true);
             {
                 void* a_w[] = { &C.moe_dn, &C.top8_wts, &C.moe_sum };
                 launch_b(11, fn_moe_wsum_chunk, 9, uT, 1, 256, 1, 1, a_w);
