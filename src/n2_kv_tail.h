@@ -44,14 +44,10 @@ struct KvTail {
     // Staged array i of pass g, indexed by absolute position.
     CUdeviceptr staged(int g, int i) const { return buf[g & 1] + part(tail_cap, i) - (uint64_t)vram_rows * (i < 2 ? row : sc); }
 
+    // Array i's row at position r of pass g, in host memory.
+    uint8_t* at(int g, int i, int r) const { return host + (size_t)g * tail_cap * 2 * (row + sc) + part(tail_cap, i) + (size_t)(r - vram_rows) * (i < 2 ? row : sc); }
     // Call fn(i, host pointer, bytes) for the four arrays' rows [a, b) of pass g.
-    template <class F> void arrays(int g, int a, int b, F&& fn) {
-        uint8_t* base = host + (size_t)g * tail_cap * 2 * (row + sc);
-        for (int i = 0; i < 4; ++i) {
-            const size_t w = i < 2 ? row : sc;
-            fn(i, base + part(tail_cap, i) + (size_t)(a - vram_rows) * w, (size_t)(b - a) * w);
-        }
-    }
+    template <class F> void arrays(int g, int a, int b, F&& fn) { for (int i = 0; i < 4; ++i) fn(i, at(g, i, a), (size_t)(b - a) * (i < 2 ? row : sc)); }
     // Save rows [pos, pos + n) of pass g from the chunk's staged K/V (row 0 = position pos). Runs on the compute stream.
     void store(int g, int pos, int n, const CUdeviceptr (&src)[4]) {
         if (!on()) return;

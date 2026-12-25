@@ -96,6 +96,10 @@ static void print_help() {
         "Generation & Server Options:\n"
         "  --port <N>             HTTP server port (default: 8080)\n"
         "  --no-browser           Do not auto-open browser on --serve\n"
+        "  --cache-dir <dir>      Keep system messages and conversations on disk, so that switching between them and\n"
+        "                         restarting do not read them again (100-900 MB per conversation, not encrypted)\n"
+        "  --cache-size <MiB>     Limit for --cache-dir; the least recently used files go first (default: 4096)\n"
+        "  --checkpoints <n>      Points in RAM that the server can go back to in the live conversation (default: 3)\n"
         "  --effort <level>       Thinking effort: none|minimal|low|medium|high|xhigh|max (default: medium)\n"
         "  --temp <f>             Sampling temperature (default: 0.6; 0 = greedy)\n"
         "  --top-p <f>            Top-p nucleus sampling (default: 0.95)\n"
@@ -240,6 +244,8 @@ int main(int argc, char** argv) {
         bool open_browser = true;
         bool auto_download = false;
         bool verify_sha = false;
+        std::string cache_dir;
+        int checkpoints = 3, cache_mib = 4096;
         bool no_graph = false;
         float temp = 0.6f, top_p = 0.95f;
         int top_k = 64, max_tokens = 0;     // 0: 2048 in the terminal, what the context has room for in the server
@@ -264,6 +270,9 @@ int main(int argc, char** argv) {
             else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = (uint64_t)std::max(0, int_arg(a, argv[++i]));
             else if (a == "--device" && i + 1 < argc) dev_idx = int_arg(a, argv[++i]);
             else if (a == "--port" && i + 1 < argc) port = int_arg(a, argv[++i]);
+            else if (a == "--cache-dir" && i + 1 < argc) cache_dir = argv[++i];
+            else if (a == "--cache-size" && i + 1 < argc) cache_mib = int_arg(a, argv[++i]);
+            else if (a == "--checkpoints" && i + 1 < argc) checkpoints = int_arg(a, argv[++i]);
             else if (a == "--no-browser") open_browser = false;
             else if (a == "--no-graph") no_graph = true;
             else if (a == "--verify-sha256") verify_sha = true;
@@ -277,6 +286,8 @@ int main(int argc, char** argv) {
         if (effort == "off" || effort == "0") effort = "none";
         if (double level; !chat::effort_from_key(effort, level)) throw std::runtime_error("unknown --effort '" + effort + "' (see --help)");
         if (port < 1 || port > 65535) throw std::runtime_error("--port must be 1-65535");
+        if (checkpoints < 0 || checkpoints > 64) throw std::runtime_error("--checkpoints must be 0-64");
+        if (cache_mib < 0) throw std::runtime_error("--cache-size must be 0 or more");
         if (kv_vram_rows < -1) throw std::runtime_error("--kv-vram-ctx must be 0 or more");
         if (ctx != 0 && ctx < 256) throw std::runtime_error("--ctx must be at least 256");
 
@@ -447,7 +458,24 @@ int main(int argc, char** argv) {
         }
 
         // Default: Web Chat UI + OpenAI API server
-        HttpServer srv{ eng, tok };
+        PrefixCache cache(eng, checkpoints);
+        printf("[cache] %d checkpoints of %.0f MiB in RAM\n", checkpoints, checkpoints ? cache.points[0].data.size() / 1048576.0 : 0.0);
+        if (!cache_dir.empty()) {
+            cache.open(cache_dir, (uint64_t)cache_mib << 20, weights_path);
+            printf("[cache] %zu saved states in %s (%.1f of %.1f GB)\n", cache.store->entries.size(), cache_dir.c_str(),
+                   cache.store->total_bytes() / 1e9, ((uint64_t)cache_mib << 20) / 1e9);
+        }
+        HttpServer srv{ eng, tok, cache };
+#ifndef _WIN32
+        static int wake[2];
+        if (!cache_dir.empty() && pipe(wake) == 0) {        // Ctrl+C and a supervisor's SIGTERM save the conversation first; a second one kills
+            struct sigaction sa = {};
+            sa.sa_handler = [](int) { [[maybe_unused]] const auto n = write(wake[1], "", 1); };
+            sa.sa_flags = SA_RESETHAND | SA_RESTART;
+            for (int sig : { SIGINT, SIGTERM }) sigaction(sig, &sa, nullptr);
+            std::thread([&srv] { char c; while (read(wake[0], &c, 1) != 1) {} srv.stop(); }).detach();
+        }
+#endif
         srv.defaults = { temp, top_p, (double)top_k, max_tokens > 0 ? max_tokens : -1.0, json::Value::make_string(effort) };
         srv.run(port, open_browser);
         return 0;

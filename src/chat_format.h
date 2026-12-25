@@ -162,7 +162,8 @@ static inline std::string render_tools(const json::Value& tools) {
     return "<|message_system|>tool_declare<|content_xml|>" + literal(json::dump(specs, true)) + "<|end_message|>";
 }
 
-static inline std::string render(const json::Value& messages, const json::Value* tools, const Options& o) {
+// system_end: set to the length of what comes before the first message that is not a system message.
+static inline std::string render(const json::Value& messages, const json::Value* tools, const Options& o, size_t* system_end = nullptr) {
     if (!messages.is_array()) throw TemplateError("messages must be an array");
     for (const auto& m : messages.arr) if (!m.is_object()) throw TemplateError("each message must be an object");
 
@@ -181,6 +182,7 @@ static inline std::string render(const json::Value& messages, const json::Value*
         if (!effort_emitted && !is_system(role)) {
             out += effort_message(effort_level(o));
             effort_emitted = true;
+            if (system_end) *system_end = out.size();
         }
 
         const json::Value* name_v = m.get("name");
@@ -275,7 +277,10 @@ static inline std::string render(const json::Value& messages, const json::Value*
         if (role == "assistant") out += "<|content_model_end_sampling|>";
     }
 
-    if (!effort_emitted) out += effort_message(effort_level(o));
+    if (!effort_emitted) {
+        out += effort_message(effort_level(o));
+        if (system_end) *system_end = out.size();
+    }
     if (o.add_generation_prompt && suppress_thinking(o) &&
         (messages.arr.empty() || messages.arr.back().get_string("role") != "assistant"))
         out += "<|message_model|><|content_text|>";
