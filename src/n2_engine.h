@@ -1225,12 +1225,8 @@ struct Neutrino2Engine {
                         p_first = pos_base & ~15; q_end = pos_base + T;
                         launch_b(6, fn_gqa_batch1, 8, 16, (uint32_t)((q_end - p_first + 15) / 16), 96, 1, 1, ab);
                     } else {
-                        // One group per run of positions between multiples of 16: the whole cache is read once per group.
-                        for (p_first = pos_base; p_first < pos_base + T; p_first = q_end) {
-                            q_end = std::min(pos_base + T, (p_first | 15) + 1);
-                            const int n = q_end - p_first;
-                            launch_b(6, n > 4 ? fn_gqa_batch1_g8 : n > 2 ? fn_gqa_batch1_g4 : fn_gqa_batch1_g2, 8, 16, 1, 96, 1, 1, ab);
-                        }
+                        p_first = pos_base; q_end = pos_base + T;
+                        launch_b(6, T > 4 ? fn_gqa_batch1_g8 : T > 2 ? fn_gqa_batch1_g4 : fn_gqa_batch1_g2, 8, 16, 1, 96, 1, 1, ab);
                     }
                     if (streamed) tail.after_attention(p / 6, pos_base);
                 } else {

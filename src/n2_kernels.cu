@@ -774,6 +774,55 @@ extern "C" __global__ void n2_kv_qkv_prep_1tok(
 //    Stage 2: Grid (24 Q heads, 1, 1), Block (128, 1, 1)
 //      - Exact log-sum-exp combine of 16 splits + sink logit + sigmoid(ogate) + o_signs + FWHT128.
 // ============================================================================
+// A float has unit spacing from 2^23 to 2^24. Build the biased value in that range to avoid Pascal's I2F.
+// The dot products fit comfortably on either side of 1.5 * 2^23 (128 * 127 * 127 < 2^22).
+__device__ __forceinline__ float i2f_magic(int32_t dot) {
+    return __fsub_rn(__int_as_float(0x4B400000 + dot), 12582912.0f);
+}
+
+// Put signed byte i, biased by 128, in the low byte of 2^23.
+__device__ __forceinline__ float i8_byte_to_f32(uint32_t w, int i) {
+    const uint32_t bits = __byte_perm(w ^ 0x80808080u, 0x4B000000u, 0x7650u | i);
+    return __fsub_rn(__uint_as_float(bits), 8388736.0f);
+}
+
+// One warp packs a query head, four adjacent dimensions per lane.
+__device__ __forceinline__ void gqa_quantize_q(float4 v, int lane, int4* q, float* scale) {
+    float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    #pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, m));
+    const float inv = (am > 1e-12f) ? (127.0f / am) : 0.0f;
+    const int a = max(-127, min(127, __float2int_rn(v.x * inv))), b = max(-127, min(127, __float2int_rn(v.y * inv)));
+    const int c = max(-127, min(127, __float2int_rn(v.z * inv))), d = max(-127, min(127, __float2int_rn(v.w * inv)));
+    reinterpret_cast<uint32_t*>(q)[lane] = (a & 255u) | ((b & 255u) << 8) | ((c & 255u) << 16) | ((uint32_t)d << 24);
+    if (lane == 0) *scale = (am > 1e-12f) ? (am * (1.0f / 127.0f)) : 1.0f;
+}
+
+// A warp handles one head. Sum each half of the 64-key tile separately, just as in decode.
+__device__ __forceinline__ float gqa_softmax(float* p, int lane, int n, float& m, float& l,
+                                             const float* rel_bias, int head, int dist) {
+    float a = lane < n ? p[lane] : -1e30f;
+    float b = lane + 32 < n ? p[lane + 32] : -1e30f;
+    // Bias covers only the nearest 1024 keys. Load it in the warp that already owns the mask.
+    if (n > 0 && dist < 1024 + 63) {
+        const float* bias = rel_bias + head * 1024;
+        if (lane < n && (uint32_t)(dist - lane) < 1024) a += __ldg(bias + (dist - lane));
+        if (lane + 32 < n && (uint32_t)(dist - lane - 32) < 1024) b += __ldg(bias + (dist - lane - 32));
+    }
+    float wm = fmaxf(a, b);
+    #pragma unroll
+    for (int k = 16; k >= 1; k >>= 1) wm = fmaxf(wm, __shfl_xor_sync(0xFFFFFFFFu, wm, k));
+    const float tile_max = fmaxf(m, wm);
+    const float rescale = l > 0.0f ? expf(m - tile_max) : 0.0f;
+    const float e0 = lane < n ? expf(a - tile_max) : 0.0f;
+    const float e1 = lane + 32 < n ? expf(b - tile_max) : 0.0f;
+    p[lane] = e0;
+    p[lane + 32] = e1;
+    l = __fmaf_rn(l, rescale, warp_sum_all(e0) + warp_sum_all(e1));
+    m = tile_max;
+    return rescale;
+}
+
 // TAIL: positions from vram_rows on are read from the k_tail/v_tail arrays (also indexed by position).
 template <bool TAIL>
 __device__ __forceinline__ void gqa_splitk_stage1(
@@ -815,156 +864,127 @@ __device__ __forceinline__ void gqa_splitk_stage1(
         return;
     }
 
-    __shared__ float s_q[3][128];
-    __shared__ int8_t s_q_i8[3][128];
-    __shared__ float s_qsc[3];
-    __shared__ float s_red[4];
-    __shared__ float s_scores[3][64];
-    __shared__ float s_probs[3][64];
+    __shared__ float4 s_q[3][32];
+    __shared__ int4 s_q_i8[3][8];
+    __shared__ const int8_t* s_vrow[64];
+    __shared__ float s_vsc[64];
+    __shared__ float s_qsc[3], s_rs[3];
+    __shared__ float s_p[3][64];        // scores, then probabilities
 
-    // Load & optionally int8-quantize all 3 Q heads for this KV head
-    #pragma unroll
-    for (int qg = 0; qg < 3; ++qg) {
-        int h = kh * 3 + qg;
-        float qv = q_ready[(h << 7) + tid];
-        s_q[qg][tid] = qv;
-        if (kv_mode != 0) {
-            float am = fabsf(qv);
-            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 16));
-            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 8));
-            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 4));
-            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
-            am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
-            if (lane == 0) s_red[wid] = am;
-            __syncthreads();
-            float gmax = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
-            float qsc = (gmax > 1e-12f) ? (gmax * (1.0f / 127.0f)) : 1.0f;
-            float inv_q = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
-            s_q_i8[qg][tid] = (int8_t)max(-127, min(127, __float2int_rn(qv * inv_q)));
-            if (tid == 0) s_qsc[qg] = qsc;
-            __syncthreads();
-        }
+    if (wid < 3) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(q_ready) + (kh * 3 + wid) * 32 + lane);
+        if (kv_mode == 0) s_q[wid][lane] = v;
+        else gqa_quantize_q(v, lane, s_q_i8[wid], &s_qsc[wid]);
     }
-    if (kv_mode == 0) __syncthreads();
+    __syncthreads();
 
     const float inv_sqrt_d = 0.08838834764831845f;
-    const float* rb0 = rel_bias + (size_t)(kh * 3 + 0) * 1024;
-    const float* rb1 = rel_bias + (size_t)(kh * 3 + 1) * 1024;
-    const float* rb2 = rel_bias + (size_t)(kh * 3 + 2) * 1024;
-
     const int32_t* sq0_i32 = reinterpret_cast<const int32_t*>(s_q_i8[0]);
     const int32_t* sq1_i32 = reinterpret_cast<const int32_t*>(s_q_i8[1]);
     const int32_t* sq2_i32 = reinterpret_cast<const int32_t*>(s_q_i8[2]);
-    const float4*  sq0_f4  = reinterpret_cast<const float4*>(s_q[0]);
-    const float4*  sq1_f4  = reinterpret_cast<const float4*>(s_q[1]);
-    const float4*  sq2_f4  = reinterpret_cast<const float4*>(s_q[2]);
-
-    float r_max[3] = { -1e30f, -1e30f, -1e30f };
-    float r_den[3] = { 0.0f, 0.0f, 0.0f };
+    float r_max = -1e30f, r_den = 0.0f;
     float r_out[3] = { 0.0f, 0.0f, 0.0f };
 
     for (int t0 = s_beg; t0 < s_end; t0 += 64) {
         int tile_n = min(64, s_end - t0);
 
-        // ---- K Phase: Load K[slot, kh] ONCE and score all 3 Q heads! ----
-        for (int k_off = wid; k_off < tile_n; k_off += 4) {
-            int t = t0 + k_off;
-            int slot = (window > 0) ? (t & (kv_cap - 1)) : t;
-            size_t row = (size_t)slot * 8 + kh;
-            const bool tl = TAIL && t >= vram_rows;
-            const void* kc = tl ? k_tail : k_cache;
-            const float* kcs = tl ? k_tail_sc : k_cache_sc;
-            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
-
-            if (kv_mode == 0) {
-                const uint2* kp = reinterpret_cast<const uint2*>(kc) + row * 32;
-                uint2 kv4 = __ldg(kp + lane);
-                float k0 = h2f(kv4.x & 0xFFFFu), k1 = h2f(kv4.x >> 16);
-                float k2 = h2f(kv4.y & 0xFFFFu), k3 = h2f(kv4.y >> 16);
-                float4 q0 = sq0_f4[lane], q1 = sq1_f4[lane], q2 = sq2_f4[lane];
-                d0 = warp_sum(__fmaf_rn(k0, q0.x, __fmaf_rn(k1, q0.y, __fmaf_rn(k2, q0.z, k3 * q0.w)))) * inv_sqrt_d;
-                d1 = warp_sum(__fmaf_rn(k0, q1.x, __fmaf_rn(k1, q1.y, __fmaf_rn(k2, q1.z, k3 * q1.w)))) * inv_sqrt_d;
-                d2 = warp_sum(__fmaf_rn(k0, q2.x, __fmaf_rn(k1, q2.y, __fmaf_rn(k2, q2.z, k3 * q2.w)))) * inv_sqrt_d;
-            } else if (kv_mode == 1) {
-                const int32_t* kp = reinterpret_cast<const int32_t*>(kc) + row * 32;
-                int32_t k4 = __ldg(kp + lane);
-                int i0 = __dp4a(k4, sq0_i32[lane], 0);
-                int i1 = __dp4a(k4, sq1_i32[lane], 0);
-                int i2 = __dp4a(k4, sq2_i32[lane], 0);
-                #pragma unroll
-                for (int m = 16; m >= 1; m >>= 1) {
-                    i0 += __shfl_down_sync(0xFFFFFFFFu, i0, m);
-                    i1 += __shfl_down_sync(0xFFFFFFFFu, i1, m);
-                    i2 += __shfl_down_sync(0xFFFFFFFFu, i2, m);
+        // For Q8, eight lanes read a key in int4s. The warp scores four keys with three shuffle steps.
+        if (kv_mode == 1) {
+            const int d = lane & 7;
+            for (int base = wid * 4; base < tile_n; base += 16) {
+                const int i = base + (lane >> 3);
+                const int t = t0 + i;
+                const int slot = window > 0 ? t & (kv_cap - 1) : t;
+                const size_t row = (size_t)slot * 8 + kh;
+                const bool tl = TAIL && t >= vram_rows;
+                int4 k = make_int4(0, 0, 0, 0);
+                if (i < tile_n) k = __ldg(reinterpret_cast<const int4*>(tl ? k_tail : k_cache) + row * 8 + d);
+                const bool write = d == 0 && i < tile_n;
+                const float ks = write ? __ldg((tl ? k_tail_sc : k_cache_sc) + row) * inv_sqrt_d : 0.0f;
+                // Set up the V loads once per key, while the row and the cache choice are known.
+                if (write) {
+                    s_vrow[i] = reinterpret_cast<const int8_t*>(tl ? v_tail : v_cache) + row * 128;
+                    s_vsc[i] = __ldg((tl ? v_tail_sc : v_cache_sc) + row);
                 }
-                float ksc = __ldg(kcs + row) * inv_sqrt_d;
-                d0 = (float)i0 * (s_qsc[0] * ksc);
-                d1 = (float)i1 * (s_qsc[1] * ksc);
-                d2 = (float)i2 * (s_qsc[2] * ksc);
-            } else {
-                const uint16_t* kp = reinterpret_cast<const uint16_t*>(kc) + row * 32;
-                uint32_t p = (uint32_t)__ldg(kp + lane);
-                int32_t k4 = ((uint8_t)(int8_t)((p & 15u) - 8))
-                           | (((uint32_t)(uint8_t)(int8_t)(((p >> 4) & 15u) - 8)) << 8)
-                           | (((uint32_t)(uint8_t)(int8_t)(((p >> 8) & 15u) - 8)) << 16)
-                           | (((uint32_t)(uint8_t)(int8_t)(((p >> 12) & 15u) - 8)) << 24);
-                int i0 = __dp4a(k4, sq0_i32[lane], 0);
-                int i1 = __dp4a(k4, sq1_i32[lane], 0);
-                int i2 = __dp4a(k4, sq2_i32[lane], 0);
+                int dots[3];
                 #pragma unroll
-                for (int m = 4; m >= 1; m >>= 1) {
-                    i0 += __shfl_down_sync(0xFFFFFFFFu, i0, m);
-                    i1 += __shfl_down_sync(0xFFFFFFFFu, i1, m);
-                    i2 += __shfl_down_sync(0xFFFFFFFFu, i2, m);
+                for (int h = 0; h < 3; ++h) {
+                    const int4 q = s_q_i8[h][d];
+                    int dot = __dp4a(k.x, q.x, 0);
+                    dot = __dp4a(k.y, q.y, dot);
+                    dot = __dp4a(k.z, q.z, dot);
+                    dot = __dp4a(k.w, q.w, dot);
+                    dots[h] = dot;
                 }
-                float gsc = ((lane & 7) == 0) ? sc8_load(kcs, row, lane >> 3) : 0.0f;
-                float g0 = (float)i0 * gsc, g1 = (float)i1 * gsc, g2 = (float)i2 * gsc;
-                g0 += __shfl_down_sync(0xFFFFFFFFu, g0, 16); g0 += __shfl_down_sync(0xFFFFFFFFu, g0, 8);
-                g1 += __shfl_down_sync(0xFFFFFFFFu, g1, 16); g1 += __shfl_down_sync(0xFFFFFFFFu, g1, 8);
-                g2 += __shfl_down_sync(0xFFFFFFFFu, g2, 16); g2 += __shfl_down_sync(0xFFFFFFFFu, g2, 8);
-                d0 = g0 * (s_qsc[0] * inv_sqrt_d);
-                d1 = g1 * (s_qsc[1] * inv_sqrt_d);
-                d2 = g2 * (s_qsc[2] * inv_sqrt_d);
+                #pragma unroll
+                for (int m = 4; m >= 1; m >>= 1)
+                    #pragma unroll
+                    for (int h = 0; h < 3; ++h) dots[h] += __shfl_down_sync(0xFFFFFFFFu, dots[h], m, 8);
+                if (write) {
+                    #pragma unroll
+                    for (int h = 0; h < 3; ++h) s_p[h][i] = __fmul_rn(i2f_magic(dots[h]), s_qsc[h] * ks);
+                }
             }
-            if (lane == 0) {
-                int dist = pos - t;
-                float b0 = (dist < 1024) ? __ldg(rb0 + dist) : 0.0f;
-                float b1 = (dist < 1024) ? __ldg(rb1 + dist) : 0.0f;
-                float b2 = (dist < 1024) ? __ldg(rb2 + dist) : 0.0f;
-                s_scores[0][k_off] = d0 + b0;
-                s_scores[1][k_off] = d1 + b1;
-                s_scores[2][k_off] = d2 + b2;
+        } else {
+            for (int k_off = wid; k_off < tile_n; k_off += 4) {
+                int t = t0 + k_off;
+                int slot = (window > 0) ? (t & (kv_cap - 1)) : t;
+                size_t row = (size_t)slot * 8 + kh;
+                const bool tl = TAIL && t >= vram_rows;
+                const void* kc = tl ? k_tail : k_cache;
+                const float* kcs = tl ? k_tail_sc : k_cache_sc;
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+
+                if (kv_mode == 0) {
+                    const uint2* kp = reinterpret_cast<const uint2*>(kc) + row * 32;
+                    uint2 kv4 = __ldg(kp + lane);
+                    float k0 = h2f(kv4.x & 0xFFFFu), k1 = h2f(kv4.x >> 16);
+                    float k2 = h2f(kv4.y & 0xFFFFu), k3 = h2f(kv4.y >> 16);
+                    float4 q0 = s_q[0][lane], q1 = s_q[1][lane], q2 = s_q[2][lane];
+                    d0 = warp_sum(__fmaf_rn(k0, q0.x, __fmaf_rn(k1, q0.y, __fmaf_rn(k2, q0.z, k3 * q0.w)))) * inv_sqrt_d;
+                    d1 = warp_sum(__fmaf_rn(k0, q1.x, __fmaf_rn(k1, q1.y, __fmaf_rn(k2, q1.z, k3 * q1.w)))) * inv_sqrt_d;
+                    d2 = warp_sum(__fmaf_rn(k0, q2.x, __fmaf_rn(k1, q2.y, __fmaf_rn(k2, q2.z, k3 * q2.w)))) * inv_sqrt_d;
+                } else {
+                    const uint16_t* kp = reinterpret_cast<const uint16_t*>(kc) + row * 32;
+                    uint32_t p = (uint32_t)__ldg(kp + lane);
+                    int32_t k4 = ((uint8_t)(int8_t)((p & 15u) - 8))
+                               | (((uint32_t)(uint8_t)(int8_t)(((p >> 4) & 15u) - 8)) << 8)
+                               | (((uint32_t)(uint8_t)(int8_t)(((p >> 8) & 15u) - 8)) << 16)
+                               | (((uint32_t)(uint8_t)(int8_t)(((p >> 12) & 15u) - 8)) << 24);
+                    int i0 = __dp4a(k4, sq0_i32[lane], 0);
+                    int i1 = __dp4a(k4, sq1_i32[lane], 0);
+                    int i2 = __dp4a(k4, sq2_i32[lane], 0);
+                    #pragma unroll
+                    for (int m = 4; m >= 1; m >>= 1) {
+                        i0 += __shfl_down_sync(0xFFFFFFFFu, i0, m);
+                        i1 += __shfl_down_sync(0xFFFFFFFFu, i1, m);
+                        i2 += __shfl_down_sync(0xFFFFFFFFu, i2, m);
+                    }
+                    float gsc = ((lane & 7) == 0) ? sc8_load(kcs, row, lane >> 3) : 0.0f;
+                    float g0 = (float)i0 * gsc, g1 = (float)i1 * gsc, g2 = (float)i2 * gsc;
+                    g0 += __shfl_down_sync(0xFFFFFFFFu, g0, 16); g0 += __shfl_down_sync(0xFFFFFFFFu, g0, 8);
+                    g1 += __shfl_down_sync(0xFFFFFFFFu, g1, 16); g1 += __shfl_down_sync(0xFFFFFFFFu, g1, 8);
+                    g2 += __shfl_down_sync(0xFFFFFFFFu, g2, 16); g2 += __shfl_down_sync(0xFFFFFFFFu, g2, 8);
+                    d0 = g0 * (s_qsc[0] * inv_sqrt_d);
+                    d1 = g1 * (s_qsc[1] * inv_sqrt_d);
+                    d2 = g2 * (s_qsc[2] * inv_sqrt_d);
+                }
+                if (lane == 0) {
+                    s_p[0][k_off] = d0;
+                    s_p[1][k_off] = d1;
+                    s_p[2][k_off] = d2;
+                }
             }
         }
         __syncthreads();
 
-        // ---- Online Softmax Phase (parallel 64-thread per Q head) ----
-        #pragma unroll
-        for (int qg = 0; qg < 3; ++qg) {
-            if (tid < 64) {
-                float sv = (tid < tile_n) ? s_scores[qg][tid] : -1e30f;
-                float wm = sv;
-                wm = fmaxf(wm, __shfl_xor_sync(0xFFFFFFFFu, wm, 16));
-                wm = fmaxf(wm, __shfl_xor_sync(0xFFFFFFFFu, wm, 8));
-                wm = fmaxf(wm, __shfl_xor_sync(0xFFFFFFFFu, wm, 4));
-                wm = fmaxf(wm, __shfl_xor_sync(0xFFFFFFFFu, wm, 2));
-                wm = fmaxf(wm, __shfl_xor_sync(0xFFFFFFFFu, wm, 1));
-                if (lane == 0) s_red[wid] = wm;
-            }
-            __syncthreads();
-            float tile_max = fmaxf(r_max[qg], fmaxf(s_red[0], s_red[1]));
-            float rescale = (r_den[qg] > 0.0f) ? expf(r_max[qg] - tile_max) : 0.0f;
-            if (tid < 64) {
-                float e = (tid < tile_n) ? expf(s_scores[qg][tid] - tile_max) : 0.0f;
-                s_probs[qg][tid] = e;
-                float ws = warp_sum(e);
-                if (lane == 0) s_red[wid + 2] = ws;
-            }
-            __syncthreads();
-            r_den[qg] = __fmaf_rn(r_den[qg], rescale, s_red[2] + s_red[3]);
-            r_max[qg] = tile_max;
-            r_out[qg] *= rescale;
+        if (wid < 3) {
+            const float rescale = gqa_softmax(s_p[wid], lane, tile_n, r_max, r_den, rel_bias, kh * 3 + wid, pos - t0);
+            if (lane == 0) s_rs[wid] = rescale;
         }
+        __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) r_out[h] *= s_rs[h];
 
         // ---- V Phase: Load V[slot, kh, tid] ONCE and accumulate all 3 Q heads! ----
         if (kv_mode == 0) {
@@ -974,21 +994,17 @@ __device__ __forceinline__ void gqa_splitk_stage1(
                 int slot = (window > 0) ? (t & (kv_cap - 1)) : t;
                 size_t row = (size_t)slot * 8 + kh;
                 float vv = h2f(__ldg(vbase + row * 128 + tid));
-                r_out[0] = __fmaf_rn(s_probs[0][i], vv, r_out[0]);
-                r_out[1] = __fmaf_rn(s_probs[1][i], vv, r_out[1]);
-                r_out[2] = __fmaf_rn(s_probs[2][i], vv, r_out[2]);
+                r_out[0] = __fmaf_rn(s_p[0][i], vv, r_out[0]);
+                r_out[1] = __fmaf_rn(s_p[1][i], vv, r_out[1]);
+                r_out[2] = __fmaf_rn(s_p[2][i], vv, r_out[2]);
             }
         } else if (kv_mode == 1) {
-            const int8_t* vbase = reinterpret_cast<const int8_t*>(v_cache);
-            const int8_t* vtail = reinterpret_cast<const int8_t*>(v_tail);
+            // Fetch several values ahead. The FMAs still visit keys in increasing order.
+            #pragma unroll 8
             for (int i = 0; i < tile_n; ++i) {
-                int t = t0 + i;
-                int slot = (window > 0) ? (t & (kv_cap - 1)) : t;
-                size_t row = (size_t)slot * 8 + kh;
-                float vv = (float)__ldg((TAIL && t >= vram_rows ? vtail : vbase) + row * 128 + tid) * __ldg((TAIL && t >= vram_rows ? v_tail_sc : v_cache_sc) + row);
-                r_out[0] = __fmaf_rn(s_probs[0][i], vv, r_out[0]);
-                r_out[1] = __fmaf_rn(s_probs[1][i], vv, r_out[1]);
-                r_out[2] = __fmaf_rn(s_probs[2][i], vv, r_out[2]);
+                const float vv = __fmul_rn((float)__ldg(s_vrow[i] + tid), s_vsc[i]);
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) r_out[h] = __fmaf_rn(s_p[h][i], vv, r_out[h]);
             }
         } else {
             const uint8_t* vbase = reinterpret_cast<const uint8_t*>(v_cache);
@@ -1003,9 +1019,9 @@ __device__ __forceinline__ void gqa_splitk_stage1(
                 uint8_t b = __ldg((TAIL && t >= vram_rows ? vtail : vbase) + row * 64 + byte_idx);
                 int q = hi_nib ? ((b >> 4) & 15) : (b & 15);
                 float vv = (float)(q - 8) * sc8_load(TAIL && t >= vram_rows ? v_tail_sc : v_cache_sc, row, grp);
-                r_out[0] = __fmaf_rn(s_probs[0][i], vv, r_out[0]);
-                r_out[1] = __fmaf_rn(s_probs[1][i], vv, r_out[1]);
-                r_out[2] = __fmaf_rn(s_probs[2][i], vv, r_out[2]);
+                r_out[0] = __fmaf_rn(s_p[0][i], vv, r_out[0]);
+                r_out[1] = __fmaf_rn(s_p[1][i], vv, r_out[1]);
+                r_out[2] = __fmaf_rn(s_p[2][i], vv, r_out[2]);
             }
         }
         __syncthreads();
@@ -1015,9 +1031,9 @@ __device__ __forceinline__ void gqa_splitk_stage1(
     for (int qg = 0; qg < 3; ++qg) {
         int h = kh * 3 + qg;
         part_out[((size_t)h * 16 + sp) * 128 + tid] = r_out[qg];
-        if (tid == 0) {
-            part_m[h * 16 + sp] = r_max[qg];
-            part_l[h * 16 + sp] = r_den[qg];
+        if (wid == qg && lane == 0) {
+            part_m[h * 16 + sp] = r_max;
+            part_l[h * 16 + sp] = r_den;
         }
     }
 }
@@ -3111,13 +3127,12 @@ N2_MOE_GROUPED(n2_moe_gu_small, 8, 8, 4, false)     // T <= 8
 N2_MOE_GROUPED(n2_moe_dn_small, 8, 8, 2, true)
 
 // ============================================================================
-// Batched chunk attention, stage 1 (Q8 / Q4 KV): 16 consecutive positions x 3 query heads per block
+// Batched chunk attention, stage 1 (Q8 / Q4 KV): up to 16 consecutive positions x 3 query heads per block
 //     n2_gqa_chunk_stage1 re-reads every key and value for each query token and spends ~20 SM cycles per dot
-//     product on shuffles. Here one thread owns a key: it loads the row once and dots it with all 48 queries.
-//     Values are then decoded once per 16 queries.
-//     Positions 16m .. 16m+15 have the same split length, and split starts that differ by at most 15 (sliding
-//     window), so one block covers the union of their key tiles and gives every query exactly its own tile:
-//     softmax sums, rescaling and value FMAs run in the per-token kernel's order.
+//     product on shuffles. Here one thread loads a key and scores it against all active query heads.
+//     A warp then decodes each value once for its group of query heads.
+//     Each query has its own 64-key tiles. A group covers their union, including any shift of a sliding
+//     window or change in global split length. Softmax sums and value FMAs stay in per-token order.
 //     Grid: (8 KV heads, 16 splits, position groups), Block: (96, 1, 1).
 // ============================================================================
 // 4 packed nibbles (low 16 bits) -> int8x4, value = nibble - 8.
@@ -3127,7 +3142,7 @@ __device__ __forceinline__ int32_t q4_to_i8x4(uint32_t p) {
 }
 
 // N2_GQ: positions per group. The launch covers positions max(pos_base, p_first) .. q_end - 1, group z starting at p_first + z * N2_GQ.
-// A group must not cross a multiple of 16, so that all of it shares one split length (= the one token-by-token decoding uses).
+// Prompt groups start on a multiple of 16. Small batches start at pos_base and may straddle the next multiple.
 template <int N2_GQ>
 __device__ __forceinline__ void gqa_batch_stage1(
     const float* __restrict__ q_ready,      // [T, 24, 128]
@@ -3144,7 +3159,7 @@ __device__ __forceinline__ void gqa_batch_stage1(
     const float* __restrict__ k_tail_sc, const float* __restrict__ v_tail_sc, int vram_rows
 ) {
     constexpr int N2_GQH = N2_GQ * 3;                        // query heads per block
-    constexpr int N2_GKEYS = 64 + (N2_GQ < 16 ? 8 : 16);     // 64-key tile + up to N2_GQ - 1 keys of window shift
+    constexpr int N2_GKEYS = 80;                             // 64 keys + up to 15 positions of shift, rounded up to float4
     const int kh = blockIdx.x, sp = blockIdx.y;
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
     const bool q4 = kv_mode == 2;
@@ -3152,20 +3167,22 @@ __device__ __forceinline__ void gqa_batch_stage1(
 
     const int p0 = p_first + (int)blockIdx.z * N2_GQ;                        // position of query slot 0
     const int t_end = min(q_end, p0 + N2_GQ);                         // keys past the last query are never used
-    const int first0 = (window > 0 && p0 >= window) ? (p0 - window + 1) : 0;
-    const int split = max(64, (p0 - first0 + 1 + 15) >> 4);
+    const int first0 = window > 0 ? max(0, p0 + 1 - window) : 0;
+    const int split = window > 0 ? 64 : max(64, (p0 >> 4) + 1);
     const int beg0 = first0 + sp * split;
-    // Query slot g: position p0 + g, own window start first0 + shift(g), tokens outside the chunk are skipped.
+    // From position 1024 on, global splits grow by one at each multiple of 16. Split sp then starts sp keys later.
+    const int boundary = max(1024, (p0 | 15) + 1);
     #define N2_GPOS(g) (p0 + (g))
-    #define N2_GSHIFT(g) (((window > 0 && N2_GPOS(g) >= window) ? (N2_GPOS(g) - window + 1) : 0) - first0)
+    #define N2_GEXTRA(g) (N2_GQ < 16 && !window && N2_GPOS(g) >= boundary)
+    #define N2_GSHIFT(g) (window > 0 ? max(0, N2_GPOS(g) + 1 - window) - first0 : (N2_GEXTRA(g) ? sp : 0))
     #define N2_GVALID(g) (N2_GPOS(g) >= pos_base && N2_GPOS(g) < q_end)
 
     __shared__ int4 s_q[N2_GQH][8];
     __shared__ float s_qsc[N2_GQH];
     __shared__ float4 s_p[N2_GQH][N2_GKEYS / 4];     // scores, then probabilities
-    __shared__ float s_red[N2_GQH][3];
     __shared__ float s_m[N2_GQH], s_l[N2_GQH], s_rs[N2_GQH];
-    __shared__ float s_vsc[N2_GKEYS][4];
+    __shared__ float s_vsc[4][N2_GKEYS];
+    __shared__ const uint8_t* s_vrow[N2_GKEYS];
 
     #pragma unroll 1
     for (int qh = wid; qh < N2_GQH; qh += 3) {
@@ -3173,161 +3190,157 @@ __device__ __forceinline__ void gqa_batch_stage1(
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (N2_GVALID(g))
             v = __ldg(reinterpret_cast<const float4*>(q_ready + ((size_t)(N2_GPOS(g) - pos_base) * 24 + kh * 3 + qh % 3) * 128) + lane);
-        float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-        #pragma unroll
-        for (int m = 16; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, m));
-        const float inv_q = (am > 1e-12f) ? (127.0f / am) : 0.0f;
-        const int a = max(-127, min(127, __float2int_rn(v.x * inv_q))), b = max(-127, min(127, __float2int_rn(v.y * inv_q)));
-        const int c = max(-127, min(127, __float2int_rn(v.z * inv_q))), d = max(-127, min(127, __float2int_rn(v.w * inv_q)));
-        reinterpret_cast<int32_t*>(s_q[qh])[lane] = (a & 255) | ((b & 255) << 8) | ((c & 255) << 16) | (d << 24);
+        gqa_quantize_q(v, lane, s_q[qh], &s_qsc[qh]);
         if (lane == 0) {
-            s_qsc[qh] = (am > 1e-12f) ? (am * (1.0f / 127.0f)) : 1.0f;
             s_m[qh] = -1e30f; s_l[qh] = 0.0f;
         }
     }
-    // Accumulators: warp w owns query heads 16w .. 16w+15, lane l owns dims 4l .. 4l+3.
+    // Each warp accumulates N2_GQ consecutive query heads, four dimensions per lane.
     float4 acc[N2_GQ];
     #pragma unroll
     for (int i = 0; i < N2_GQ; ++i) acc[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     __syncthreads();
 
-    const int t_stop = min(t_end, beg0 + split + (N2_GQ - 1));
+    // The last query has the latest start and the longest split, which can need one more tile.
+    const int last = t_end - 1 - p0;
+    const int longest = split + N2_GEXTRA(last);
+    const int t_stop = min(t_end, beg0 + longest);
     #pragma unroll 1
-    for (int t0 = beg0; t0 < t_stop && t0 < beg0 + split; t0 += 64) {
-        const int tile_max_n = min(64, beg0 + split - t0);      // keys of this tile for an unshifted query
-        // ---- 1. Scores: thread = key ----
-        {
+    for (int t0 = beg0; t0 < t_stop; t0 += 64) {
+        const int n_keys = min(t_end - t0, N2_GSHIFT(last) + min(64, beg0 + longest - t0));
+        // 1. Each thread scores one key. Save its V address to avoid repeating the cache selection.
+        if (tid < n_keys) {
             const int t = t0 + tid;
-            const bool have = tid < N2_GKEYS && t < t_end;
             const bool stg = t >= pos_base;
-            const size_t row = have ? (stg ? ((size_t)(t - pos_base) * 8 + kh) : ((size_t)((window > 0) ? (t & (kv_cap - 1)) : t) * 8 + kh)) : 0;
+            const int slot = stg ? t - pos_base : window > 0 ? t & (kv_cap - 1) : t;
+            const size_t row = (size_t)slot * 8 + kh;
             const bool tail = t >= vram_rows;
             const void* kc = stg ? k_stage : tail ? k_tail : k_cache;
             const float* kcs = stg ? k_stage_sc : tail ? k_tail_sc : k_cache_sc;
             const float* vcs = stg ? v_stage_sc : tail ? v_tail_sc : v_cache_sc;
+            const void* vc = stg ? v_stage : tail ? v_tail : v_cache;
+            s_vrow[tid] = reinterpret_cast<const uint8_t*>(vc) + row * (q4 ? 64 : 128);
             int32_t k[32];
-            float ks[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            #pragma unroll
-            for (int i = 0; i < 32; ++i) k[i] = 0;
-            if (have) {
-                if (q4) {
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        const uint4 p = __ldg(reinterpret_cast<const uint4*>(kc) + row * 4 + i);
-                        k[i*8+0] = q4_to_i8x4(p.x); k[i*8+1] = q4_to_i8x4(p.x >> 16);
-                        k[i*8+2] = q4_to_i8x4(p.y); k[i*8+3] = q4_to_i8x4(p.y >> 16);
-                        k[i*8+4] = q4_to_i8x4(p.z); k[i*8+5] = q4_to_i8x4(p.z >> 16);
-                        k[i*8+6] = q4_to_i8x4(p.w); k[i*8+7] = q4_to_i8x4(p.w >> 16);
-                    }
-                    const uint32_t s4 = __ldg(reinterpret_cast<const uint32_t*>(kcs) + row), v4 = __ldg(reinterpret_cast<const uint32_t*>(vcs) + row);
-                    #pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        ks[i] = sc8_decode((s4 >> (8 * i)) & 255u);
-                        s_vsc[tid][i] = sc8_decode((v4 >> (8 * i)) & 255u);
-                    }
-                } else {
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const int4 p = __ldg(reinterpret_cast<const int4*>(kc) + row * 8 + i);
-                        k[i*4+0] = p.x; k[i*4+1] = p.y; k[i*4+2] = p.z; k[i*4+3] = p.w;
-                    }
-                    ks[0] = __ldg(kcs + row) * inv_sqrt_d;
-                    s_vsc[tid][0] = __ldg(vcs + row);
-                }
-            } else if (tid < N2_GKEYS) {
-                s_vsc[tid][0] = s_vsc[tid][1] = s_vsc[tid][2] = s_vsc[tid][3] = 0.0f;
-            }
-            #pragma unroll 1
-            for (int qh = 0; qh < N2_GQH; ++qh) {
-                const int g = qh / 3, shift = N2_GSHIFT(g);
-                const bool mine = have && N2_GVALID(g) && tid >= shift && tid < shift + tile_max_n && t <= N2_GPOS(g);
-                float score = -1e30f;
-                int ia[4];
+            float ks[4];
+            if (q4) {
                 #pragma unroll
-                for (int gr = 0; gr < 4; ++gr) {
-                    const int4 q0 = s_q[qh][gr * 2], q1 = s_q[qh][gr * 2 + 1];
-                    int a = __dp4a(k[gr*8+0], q0.x, 0); a = __dp4a(k[gr*8+1], q0.y, a);
-                    a = __dp4a(k[gr*8+2], q0.z, a); a = __dp4a(k[gr*8+3], q0.w, a);
-                    a = __dp4a(k[gr*8+4], q1.x, a); a = __dp4a(k[gr*8+5], q1.y, a);
-                    a = __dp4a(k[gr*8+6], q1.z, a); a = __dp4a(k[gr*8+7], q1.w, a);
-                    ia[gr] = a;
+                for (int i = 0; i < 4; ++i) {
+                    const uint4 p = __ldg(reinterpret_cast<const uint4*>(kc) + row * 4 + i);
+                    k[i*8+0] = q4_to_i8x4(p.x); k[i*8+1] = q4_to_i8x4(p.x >> 16);
+                    k[i*8+2] = q4_to_i8x4(p.y); k[i*8+3] = q4_to_i8x4(p.y >> 16);
+                    k[i*8+4] = q4_to_i8x4(p.z); k[i*8+5] = q4_to_i8x4(p.z >> 16);
+                    k[i*8+6] = q4_to_i8x4(p.w); k[i*8+7] = q4_to_i8x4(p.w >> 16);
                 }
-                if (mine) {
-                    const int dist = N2_GPOS(g) - t;
-                    const float b = (dist < 1024) ? __ldg(rel_bias + ((size_t)(N2_GPOS(g) - pos_base) * 24 + kh * 3 + qh % 3) * 1024 + dist) : 0.0f;
-                    if (q4) {
+                const uint32_t s4 = __ldg(reinterpret_cast<const uint32_t*>(kcs) + row);
+                const uint32_t v4 = __ldg(reinterpret_cast<const uint32_t*>(vcs) + row);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    ks[i] = sc8_decode((s4 >> (8 * i)) & 255u);
+                    s_vsc[i][tid] = sc8_decode((v4 >> (8 * i)) & 255u);
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int4 p = __ldg(reinterpret_cast<const int4*>(kc) + row * 8 + i);
+                    k[i*4+0] = p.x; k[i*4+1] = p.y; k[i*4+2] = p.z; k[i*4+3] = p.w;
+                }
+                ks[0] = __ldg(kcs + row) * inv_sqrt_d;
+                s_vsc[0][tid] = __ldg(vcs + row);
+            }
+            // Keep the mode test outside the loop over heads.
+            auto score_keys = [&](bool is_q4) {
+                #pragma unroll 1
+                for (int qh = max(0, pos_base - p0) * 3; qh < (t_end - p0) * 3; ++qh) {
+                    int ia[4];
+                    #pragma unroll
+                    for (int gr = 0; gr < 4; ++gr) {
+                        const int4 q0 = s_q[qh][gr * 2], q1 = s_q[qh][gr * 2 + 1];
+                        int a = __dp4a(k[gr*8+0], q0.x, 0); a = __dp4a(k[gr*8+1], q0.y, a);
+                        a = __dp4a(k[gr*8+2], q0.z, a); a = __dp4a(k[gr*8+3], q0.w, a);
+                        a = __dp4a(k[gr*8+4], q1.x, a); a = __dp4a(k[gr*8+5], q1.y, a);
+                        a = __dp4a(k[gr*8+6], q1.z, a); a = __dp4a(k[gr*8+7], q1.w, a);
+                        ia[gr] = a;
+                    }
+                    float score;
+                    if (is_q4) {
                         const float g0 = __fmul_rn((float)ia[0], ks[0]), g1 = __fmul_rn((float)ia[1], ks[1]);
                         const float g2 = __fmul_rn((float)ia[2], ks[2]), g3 = __fmul_rn((float)ia[3], ks[3]);
-                        score = __fmul_rn((g0 + g2) + (g1 + g3), s_qsc[qh] * inv_sqrt_d) + b;
+                        score = __fmul_rn((g0 + g2) + (g1 + g3), s_qsc[qh] * inv_sqrt_d);
                     } else {
-                        score = __fmul_rn((float)(ia[0] + ia[1] + ia[2] + ia[3]), s_qsc[qh] * ks[0]) + b;
+                        score = __fmul_rn(i2f_magic(ia[0] + ia[1] + ia[2] + ia[3]), s_qsc[qh] * ks[0]);
                     }
+                    reinterpret_cast<float*>(s_p[qh])[tid] = score;
                 }
-                if (tid < N2_GKEYS) reinterpret_cast<float*>(s_p[qh])[tid] = score;
-                #pragma unroll
-                for (int m = 16; m >= 1; m >>= 1) score = fmaxf(score, __shfl_xor_sync(0xFFFFFFFFu, score, m));
-                if (lane == 0) s_red[qh][wid] = score;
-            }
+            };
+            if (q4) score_keys(true);
+            else score_keys(false);
+        } else if (tid < N2_GKEYS) {
+            // Pad the final group of four values.
+            s_vrow[tid] = reinterpret_cast<const uint8_t*>(v_stage);
+            s_vsc[0][tid] = s_vsc[1][tid] = s_vsc[2][tid] = s_vsc[3][tid] = 0.0f;
         }
         __syncthreads();
-        // ---- 2. Softmax over each query's own tile: warp w owns query heads w, w+3, ... ----
-        #pragma unroll 1
-        for (int qh = wid; qh < N2_GQH; qh += 3) {
-            const int shift = N2_GSHIFT(qh / 3);
-            float* pr = reinterpret_cast<float*>(s_p[qh]);
-            const float m_old = s_m[qh], l_old = s_l[qh];
-            const float tile_max = fmaxf(m_old, fmaxf(fmaxf(s_red[qh][0], s_red[qh][1]), s_red[qh][2]));
-            const float rescale = (l_old > 0.0f) ? expf(m_old - tile_max) : 0.0f;
-            float ws[2];
-            #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int i = shift + h * 32 + lane;
-                const float sv = pr[i];
-                const float e = (sv > -1e29f) ? expf(sv - tile_max) : 0.0f;
-                pr[i] = e;
-                ws[h] = warp_sum(e);
+        // With five tokens the last warp has no output. It must still help score keys in the next tile.
+        if (wid * N2_GQ < (t_end - p0) * 3) {
+            // 2. Each warp computes softmax for its own accumulators, so a warp barrier suffices here.
+            #pragma unroll 1
+            for (int i = 0; i < N2_GQ; ++i) {
+                const int qh = wid * N2_GQ + i;
+                const int g = qh / 3, shift = N2_GSHIFT(g);
+                const int end = min(N2_GPOS(g) + 1 - shift, beg0 + split + N2_GEXTRA(g));
+                const int n = N2_GVALID(g) ? min(64, end - t0) : 0;
+                float* pr = reinterpret_cast<float*>(s_p[qh]);
+                float m = s_m[qh], l = s_l[qh];
+                const int dist = N2_GPOS(g) - t0 - shift;
+                const int h = (N2_GPOS(g) - pos_base) * 24 + kh * 3 + qh % 3;
+                const float rescale = gqa_softmax(pr + shift, lane, n, m, l, rel_bias, h, dist);
+                if (lane < N2_GKEYS - 64) pr[lane < shift ? lane : lane + 64] = 0.0f;
+                if (lane == 0) {
+                    s_l[qh] = l;
+                    s_m[qh] = m;
+                    s_rs[qh] = rescale;
+                }
             }
             __syncwarp();
-            // Keys outside this query's tile (16 of the 80) contribute nothing.
-            if (lane < N2_GKEYS - 64) pr[lane < shift ? lane : lane + 64] = 0.0f;
-            if (lane == 0) {
-                s_l[qh] = __fmaf_rn(l_old, rescale, ws[0] + ws[1]);
-                s_m[qh] = tile_max;
-                s_rs[qh] = rescale;
-            }
-        }
-        __syncthreads();
-        // ---- 3. Values: decode 4 keys x 4 dims, apply to this warp's 16 query heads ----
-        #pragma unroll
-        for (int i = 0; i < N2_GQ; ++i) {
-            const float rs = s_rs[wid * N2_GQ + i];
-            acc[i].x *= rs; acc[i].y *= rs; acc[i].z *= rs; acc[i].w *= rs;
-        }
-        const int n_keys = min(N2_GKEYS, t_end - t0);
-        #pragma unroll 1
-        for (int k4 = 0; k4 * 4 < n_keys; ++k4) {
-            float vv[4][4];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int t = min(t0 + k4 * 4 + j, t_end - 1);
-                const bool stg = t >= pos_base;
-                const size_t row = stg ? ((size_t)(t - pos_base) * 8 + kh) : ((size_t)((window > 0) ? (t & (kv_cap - 1)) : t) * 8 + kh);
-                const void* vc = stg ? v_stage : t >= vram_rows ? v_tail : v_cache;
-                int32_t w; float sc;
-                if (q4) { w = q4_to_i8x4(__ldg(reinterpret_cast<const uint16_t*>(vc) + row * 32 + lane)); sc = s_vsc[k4 * 4 + j][lane >> 3]; }
-                else    { w = __ldg(reinterpret_cast<const int32_t*>(vc) + row * 32 + lane); sc = s_vsc[k4 * 4 + j][0]; }
-                vv[j][0] = __fmul_rn((float)(int8_t)w, sc);         vv[j][1] = __fmul_rn((float)(int8_t)(w >> 8), sc);
-                vv[j][2] = __fmul_rn((float)(int8_t)(w >> 16), sc); vv[j][3] = __fmul_rn((float)(w >> 24), sc);
-            }
+            // 3. Fetch the next four values while applying the current four to every head of this warp.
             #pragma unroll
             for (int i = 0; i < N2_GQ; ++i) {
-                const float4 p = s_p[wid * N2_GQ + i][k4];
-                float4 a = acc[i];
-                a.x = __fmaf_rn(p.w, vv[3][0], __fmaf_rn(p.z, vv[2][0], __fmaf_rn(p.y, vv[1][0], __fmaf_rn(p.x, vv[0][0], a.x))));
-                a.y = __fmaf_rn(p.w, vv[3][1], __fmaf_rn(p.z, vv[2][1], __fmaf_rn(p.y, vv[1][1], __fmaf_rn(p.x, vv[0][1], a.y))));
-                a.z = __fmaf_rn(p.w, vv[3][2], __fmaf_rn(p.z, vv[2][2], __fmaf_rn(p.y, vv[1][2], __fmaf_rn(p.x, vv[0][2], a.z))));
-                a.w = __fmaf_rn(p.w, vv[3][3], __fmaf_rn(p.z, vv[2][3], __fmaf_rn(p.y, vv[1][3], __fmaf_rn(p.x, vv[0][3], a.w))));
-                acc[i] = a;
+                const float rs = s_rs[wid * N2_GQ + i];
+                acc[i].x *= rs; acc[i].y *= rs; acc[i].z *= rs; acc[i].w *= rs;
+            }
+            int32_t words[4];
+            auto load_values = [&](int k) {
+                if (q4) {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        words[j] = q4_to_i8x4(__ldg(reinterpret_cast<const uint16_t*>(s_vrow[k + j]) + lane));
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        words[j] = __ldg(reinterpret_cast<const int32_t*>(s_vrow[k + j]) + lane);
+                }
+            };
+            load_values(0);
+            #pragma unroll 1
+            for (int k4 = 0; k4 * 4 < n_keys; ++k4) {
+                float vv[4][4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float sc = s_vsc[q4 ? lane >> 3 : 0][k4 * 4 + j];
+                    #pragma unroll
+                    for (int d = 0; d < 4; ++d) vv[j][d] = __fmul_rn(i8_byte_to_f32(words[j], d), sc);
+                }
+                if ((k4 + 1) * 4 < n_keys) load_values((k4 + 1) * 4);
+                #pragma unroll
+                for (int i = 0; i < N2_GQ; ++i) {
+                    const float4 p = s_p[wid * N2_GQ + i][k4];
+                    float4 a = acc[i];
+                    a.x = __fmaf_rn(p.w, vv[3][0], __fmaf_rn(p.z, vv[2][0], __fmaf_rn(p.y, vv[1][0], __fmaf_rn(p.x, vv[0][0], a.x))));
+                    a.y = __fmaf_rn(p.w, vv[3][1], __fmaf_rn(p.z, vv[2][1], __fmaf_rn(p.y, vv[1][1], __fmaf_rn(p.x, vv[0][1], a.y))));
+                    a.z = __fmaf_rn(p.w, vv[3][2], __fmaf_rn(p.z, vv[2][2], __fmaf_rn(p.y, vv[1][2], __fmaf_rn(p.x, vv[0][2], a.z))));
+                    a.w = __fmaf_rn(p.w, vv[3][3], __fmaf_rn(p.z, vv[2][3], __fmaf_rn(p.y, vv[1][3], __fmaf_rn(p.x, vv[0][3], a.w))));
+                    acc[i] = a;
+                }
             }
         }
         __syncthreads();
@@ -3343,8 +3356,8 @@ __device__ __forceinline__ void gqa_batch_stage1(
         }
     }
 }
-#define N2_GQA_BATCH(NAME, GQ) \
-extern "C" __global__ void __launch_bounds__(96) NAME( \
+#define N2_GQA_BATCH(NAME, GQ, ...) \
+extern "C" __global__ void __launch_bounds__(__VA_ARGS__) NAME( \
     const float* __restrict__ q_ready, const void* __restrict__ k_cache, const void* __restrict__ v_cache, \
     const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc, const void* __restrict__ k_stage, const void* __restrict__ v_stage, \
     const float* __restrict__ k_stage_sc, const float* __restrict__ v_stage_sc, const float* __restrict__ rel_bias, \
@@ -3355,11 +3368,14 @@ extern "C" __global__ void __launch_bounds__(96) NAME( \
     gqa_batch_stage1<GQ>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, k_stage, v_stage, k_stage_sc, v_stage_sc, rel_bias, part_out, part_m, part_l, \
                          pos_base, window, kv_cap, kv_mode, p_first, q_end, k_tail, v_tail, k_tail_sc, v_tail_sc, vram_rows); \
 }
-N2_GQA_BATCH(n2_gqa_batch_stage1, 16)
-N2_GQA_BATCH(n2_gqa_batch_stage1_g8, 8)
-N2_GQA_BATCH(n2_gqa_batch_stage1_g4, 4)
-N2_GQA_BATCH(n2_gqa_batch_stage1_g2, 2)
+// Limit g2 and g4 to 80 registers on Pascal. The larger groups need more registers for their accumulators.
+N2_GQA_BATCH(n2_gqa_batch_stage1, 16, 96)
+N2_GQA_BATCH(n2_gqa_batch_stage1_g8, 8, 96)
+N2_GQA_BATCH(n2_gqa_batch_stage1_g4, 4, 96, 8)
+N2_GQA_BATCH(n2_gqa_batch_stage1_g2, 2, 96, 8)
+#undef N2_GQA_BATCH
 #undef N2_GPOS
+#undef N2_GEXTRA
 #undef N2_GSHIFT
 #undef N2_GVALID
 
