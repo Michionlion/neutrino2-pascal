@@ -87,6 +87,7 @@ struct Neutrino2Engine {
     CUfunction fn_msg_gate_down = nullptr;
     CUfunction fn_msg_gate_apply[3] = {};       // 1, 4, 8 tokens per block
     CUfunction fn_msg_gate_apply_rmsnorm[2] = {}; // fused 1-tok msg_gate_apply + rmsnorm_r51(_i8)
+    CUfunction fn_msg_gate_prep[4] = {};        // fused 1-tok block_attn_res + msg_gate_down (2..5 states)
     CUfunction fn_rmsnorm_r51_2304 = nullptr, fn_rmsnorm_r51_2304_i8 = nullptr;     // _i8: quantized output for the experts
     CUfunction fn_eora_b[2] = {};               // 1, 4 tokens per block
     CUfunction fn_qkv[2][SMALL_T + 1] = {};     // [K and V in NF5][tokens], up to SMALL_T tokens
@@ -101,6 +102,7 @@ struct Neutrino2Engine {
     CUfunction fn_router_fused_t1 = nullptr;
     CUfunction fn_router_select = nullptr;
     CUfunction fn_moe_gu = nullptr;
+    CUfunction fn_moe_gu_swiglu = nullptr;
     CUfunction fn_swiglu_r51_dn = nullptr;
     CUfunction fn_moe_dn = nullptr;
     CUfunction fn_moe_dn_reduce_1tok = nullptr;
@@ -346,6 +348,7 @@ struct Neutrino2Engine {
         fn_msg_gate_apply[2]  = gpu.get_fn("n2_msg_gate_apply_t8");
         fn_msg_gate_apply_rmsnorm[0] = gpu.get_fn("n2_msg_gate_apply_rmsnorm_t1");
         fn_msg_gate_apply_rmsnorm[1] = gpu.get_fn("n2_msg_gate_apply_rmsnorm_t1_i8");
+        for (int i = 0; i < 4; ++i) fn_msg_gate_prep[i] = gpu.get_fn(("n2_msg_gate_prep_down_s" + std::to_string(i + 2)).c_str());
         fn_rmsnorm_r51_2304   = gpu.get_fn("n2_rmsnorm_r51_2304");
         fn_rmsnorm_r51_2304_i8 = gpu.get_fn("n2_rmsnorm_r51_2304_i8");
         for (int i = 0; i < 2; ++i) {
@@ -364,6 +367,7 @@ struct Neutrino2Engine {
         fn_router_fused_t1    = gpu.get_fn("n2_router_fused_t1");
         fn_router_select      = gpu.get_fn("n2_router_select_top8");
         fn_moe_gu             = gpu.get_fn("n2_moe_gu_trellis");
+        fn_moe_gu_swiglu      = gpu.get_fn("n2_moe_gu_swiglu_1tok");
         fn_swiglu_r51_dn      = gpu.get_fn("n2_swiglu_r51_dn");
         fn_moe_dn             = gpu.get_fn("n2_moe_dn_trellis");
         fn_moe_dn_reduce_1tok = gpu.get_fn("n2_moe_dn_reduce_1tok");
@@ -804,16 +808,22 @@ struct Neutrino2Engine {
         launch_b(2, (is_i8 ? fn_res_rmsnorm_i8 : fn_res_rmsnorm)[n_stack - 1], (uint32_t)n_q, T, 1, 256, 1, 1, args);
     }
 
-    // Fused 1-token msg_gate_down + msg_gate_apply + rmsnorm_r51(_i8): saves 48 launches/tok and keeps d_gated in L2.
-    void msg_gate_rmsnorm_1tok(const LayerWeights& L, int first, int n, CUdeviceptr x, int x_per_gate, CUdeviceptr msgs,
-                               CUdeviceptr g, CUdeviceptr out, CUdeviceptr nw0, CUdeviceptr nw1, CUdeviceptr nw2,
-                               CUdeviceptr sg, CUdeviceptr q9, CUdeviceptr x_norm, CUdeviceptr x_rot, bool is_i8) {
+    // Fused 1-token block_attn_res (x + message) + msg_gate_down + msg_gate_apply + rmsnorm_r51(_i8).
+    // Saves 72 launches/tok vs separate block_attn_res + msg_gate_down + apply.
+    void msg_gate_prep_rmsnorm_1tok(const LayerWeights& L, int first, int n,
+                                    CUdeviceptr x_stack, int stack_len, CUdeviceptr x_cur, CUdeviceptr x_queries,
+                                    int x_is_3stream, int x_mix, CUdeviceptr bank, CUdeviceptr msg_queries,
+                                    CUdeviceptr g, CUdeviceptr gated_out, CUdeviceptr nw0, CUdeviceptr nw1, CUdeviceptr nw2,
+                                    CUdeviceptr sg, CUdeviceptr q9, CUdeviceptr x_norm, CUdeviceptr x_rot, bool is_i8) {
         CUdeviceptr d[3], f[3], w[3];
         for (int i = 0; i < 3; ++i) { const int m = first + std::min(i, n - 1); d[i] = L.mg_down[m]; f[i] = L.mg_forget[m]; w[i] = L.mg_gain[m]; }
         float eps = 1e-6f; const uint32_t ng = (uint32_t)n; int os = n * HIDDEN;
-        void* a[] = { &x, &msgs, &d[0], &d[1], &d[2], &g, &x_per_gate, &first, &eps };
-        launch_b(1, fn_msg_gate_down, 4, ng, 1, 256, 1, 1, a);
-        void* b[] = { &x, &msgs, &g, &f[0], &f[1], &f[2], &w[0], &w[1], &w[2], &out, &x_per_gate, &first,
+        int i3 = x_is_3stream, ix = x_mix;
+        if (stack_len < 1 || stack_len > 4) throw std::runtime_error("msg_gate_prep: bad stack");
+        void* a[] = { &x_stack, &x_cur, &x_queries, &bank, &msg_queries, &d[0], &d[1], &d[2],
+                      &g, &d_attn_mix, &d_msgs, &i3, &first, &ix, &eps };
+        launch_b(1, fn_msg_gate_prep[stack_len - 1], 4, ng, 1, 256, 1, 1, a);
+        void* b[] = { &d_attn_mix, &d_msgs, &g, &f[0], &f[1], &f[2], &w[0], &w[1], &w[2], &gated_out, &i3, &first,
                       &nw0, &nw1, &nw2, &sg, &q9, &x_norm, &x_rot, &os, &eps, &d_sync_cnt };
         launch_b(1, fn_msg_gate_apply_rmsnorm[is_i8 ? 1 : 0], 9, ng, 1, 256, 1, 1, b);
     }
@@ -894,10 +904,8 @@ struct Neutrino2Engine {
             }
 
             bool has_msg = (l >= 6 && l <= 17 && lp > 0);
-            if (has_msg) {
-                const CUdeviceptr queries = W.msg_input_query + (uint64_t)(l - 6) * 4ULL * HIDDEN * sizeof(float);
-                block_attn_res(d_bank, HIDDEN, 1, d_bank + (uint64_t)HIDDEN * sizeof(float), queries, 4, d_msgs, 1);
-            }
+            const CUdeviceptr msg_queries = has_msg
+                ? (W.msg_input_query + (uint64_t)(l - 6) * 4ULL * HIDDEN * sizeof(float)) : 0;
 
             // ---- Attention Block-AttnRes Mix + Message Gates + RMSNorm/r51 ----
             int n_attn_streams = 1;
@@ -912,14 +920,10 @@ struct Neutrino2Engine {
                                 nw0, nw1, nw2, sg, q9, d_x_norm, d_x_rot,
                                 n_attn_streams, n_attn_streams * HIDDEN, 1, false);
                 } else if (has_msg) {
-                    CUdeviceptr attn_src = d_hidden;
-                    if (L.has_attn_res) {
-                        n_attn_streams = L.is_sliding ? 1 : 3;
-                        block_attn_res(d_stack, HIDDEN, stack_len, d_hidden, L.attn_res_q, n_attn_streams, d_attn_mix, 1);
-                        attn_src = d_attn_mix;
-                    }
-                    msg_gate_rmsnorm_1tok(L, 0, 3, attn_src, n_attn_streams == 3, d_msgs, d_mg_g, d_gated,
-                                          nw0, nw1, nw2, sg, q9, d_x_norm, d_x_rot, false);
+                    n_attn_streams = L.is_sliding ? 1 : 3;
+                    msg_gate_prep_rmsnorm_1tok(L, 0, 3, d_stack, stack_len, d_hidden, L.attn_res_q,
+                                               n_attn_streams == 3, 1, d_bank, msg_queries,
+                                               d_mg_g, d_gated, nw0, nw1, nw2, sg, q9, d_x_norm, d_x_rot, false);
                     n_attn_streams = 3;
                 } else {
                     int xs = HIDDEN, os = HIDDEN;
@@ -975,13 +979,12 @@ struct Neutrino2Engine {
                 int cap = kv.cap;
                 int kvm = (int)kv.mode;
                 CUdeviceptr rpr = L.rel_proj;
+                CUdeviceptr osg = L.sg_o_in, q3 = L.Q_o_in;
+                CUdeviceptr oun = L.has_eora ? d_o_unrot : 0;
                 void* args1[] = { &d_q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc,
                                   &d_rel_bias, &rpr, &d_attn_part_out, &d_attn_part_m, &d_attn_part_l,
                                   &d_pos, &win, &cap, &kvm };
                 launch_b(6, fn_gqa_splitk1, 8, 16, 1, 128, 1, 1, args1);
-
-                CUdeviceptr osg = L.sg_o_in, q3 = L.Q_o_in;
-                CUdeviceptr oun = L.has_eora ? d_o_unrot : 0;
                 void* args2[] = { &d_attn_part_out, &d_attn_part_m, &d_attn_part_l,
                                   &d_sink, &d_og_raw, &osg, &q3, &d_o_mid, &oun, &d_o_rot, &d_sync_cnt };
                 launch_b(6, fn_gqa_reduce_h8q3, 24, 1, 1, 128, 1, 1, args2);
@@ -1013,10 +1016,10 @@ struct Neutrino2Engine {
                             L.post_attn_norm, L.post_attn_norm, L.post_attn_norm, L.sg_gu, L.Q_gu,
                             d_x_norm, d_x_rot, 1, HIDDEN, 1, true);
             } else {
-                block_attn_res(d_stack, HIDDEN, stack_len, d_resid, L.ffn_res_q, 1, d_attn_mix, 1);
-                msg_gate_rmsnorm_1tok(L, 3, 1, d_attn_mix, 0, d_msgs, d_mg_g, d_gated,
-                                      L.post_attn_norm, L.post_attn_norm, L.post_attn_norm, L.sg_gu, L.Q_gu,
-                                      d_x_norm, d_x_rot, true);
+                msg_gate_prep_rmsnorm_1tok(L, 3, 1, d_stack, stack_len, d_resid, L.ffn_res_q,
+                                           0, 1, d_bank, msg_queries,
+                                           d_mg_g, d_gated, L.post_attn_norm, L.post_attn_norm, L.post_attn_norm,
+                                           L.sg_gu, L.Q_gu, d_x_norm, d_x_rot, true);
             }
 
             // ---- Parallel MoE Router Top-8 (16 blocks x 8 warps = 128 experts across all SMs!) ----
@@ -1024,18 +1027,13 @@ struct Neutrino2Engine {
                 router(L, d_x_norm, d_router_scores, d_router_biased, d_top8_ids, d_top8_wts, 1);
             }
 
-            // ---- MoE Gate-Up Trellis (2 tiles/block -> Grid 36 x 8, 4 KB smem max occupancy!) ----
+            // ---- MoE Gate-Up Trellis + Last-CTA SwiGLU + r51_dn Rotation (fused) ----
             {
                 CUdeviceptr gup = L.moe_gu_pay, gua = L.moe_gu_al, meta = L.moe_meta;
-                void* args[] = { &gup, &gua, &meta, &d_top8_ids, &d_x_rot, &W.exp_lut_i8, &d_moe_gu };
-                launch_b(9, fn_moe_gu, 36, 8, 1, 128, 1, 1, args);
-            }
-
-            // ---- SwiGLU + r51_dn Rotation ----
-            {
                 CUdeviceptr dsg = L.sg_dn, dq9 = L.Q_dn;
-                void* args[] = { &d_moe_gu, &dsg, &dq9, &d_moe_dn_rot };
-                launch_b(10, fn_swiglu_r51_dn, 8, 1, 1, 128, 1, 1, args);
+                void* args[] = { &gup, &gua, &meta, &d_top8_ids, &d_x_rot, &W.exp_lut_i8,
+                                 &d_moe_gu, &dsg, &dq9, &d_moe_dn_rot, &d_sync_cnt };
+                launch_b(9, fn_moe_gu_swiglu, 36, 8, 1, 128, 1, 1, args);
             }
 
             // ---- Fused MoE Down Trellis + Reduce + Post-MLP Short-Conv + Residual ----

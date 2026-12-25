@@ -330,6 +330,228 @@ extern "C" __global__ void n2_msg_gate_down(
     }
 }
 
+// Fused 1-token Block-AttnRes (x stream S states + message from bank 2 states) + Message Gate Down.
+// Grid: (4, n_gates, 1), Block: (256, 1, 1). Replicates block_attn_res + msg_gate_down arithmetic bit-for-bit.
+template <int S>
+__device__ __forceinline__ void msg_gate_prep_down_1tok(
+    const float* __restrict__ x_stack,      // [S-1, 2304]
+    const float* __restrict__ x_cur,        // [2304]
+    const float* __restrict__ x_queries,    // [n_q, 2304]
+    const float* __restrict__ bank_buf,     // [2, 2304]
+    const float* __restrict__ msg_queries,  // [4, 2304]
+    const uint16_t* __restrict__ down_w0,
+    const uint16_t* __restrict__ down_w1,
+    const uint16_t* __restrict__ down_w2,
+    float* __restrict__ g_out,              // [n_gates, 64]
+    float* __restrict__ x_out,              // [n_q, 2304] (written by blockIdx.x == 0)
+    float* __restrict__ msg_out,            // [4, 2304] (written by blockIdx.x == 0)
+    int x_is_3stream, int msg_base_idx, int x_mix, float eps
+) {
+    const int g = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_x[2304];
+    __shared__ float s_m[2304];
+    __shared__ float s_sq[5][8];
+    __shared__ float s_dot[5][8];
+    __shared__ float s_weight[5];
+    __shared__ float s_red_x[8];
+    __shared__ float s_red_m[8];
+
+    // ---- 1) x vector: block_attn_res mix of S states (exact block_attn_res arithmetic) or direct read ----
+    {
+        float xv[9];
+        if (x_mix) {
+            const int xq = x_is_3stream ? g : 0;
+            const float* qptr = x_queries + (size_t)xq * 2304;
+            #pragma unroll
+            for (int s = 0; s < S; ++s) {
+                const float* src = (s == S - 1) ? x_cur : (x_stack + (size_t)s * 2304);
+                float sum_sq = 0.0f, dot = 0.0f;
+                #pragma unroll
+                for (int b = 0; b < 9; ++b) {
+                    const int idx = (b << 8) + tid;
+                    const float v = __ldg(src + idx);
+                    sum_sq = __fmaf_rn(v, v, sum_sq);
+                    dot = __fmaf_rn(v, __ldg(qptr + idx), dot);
+                }
+                sum_sq = warp_sum(sum_sq);
+                dot = warp_sum(dot);
+                if (lane == 0) { s_sq[s][wid] = sum_sq; s_dot[s][wid] = dot; }
+            }
+            __syncthreads();
+            if (wid == 0) {
+                float score = -1e38f, inv_rms = 0.0f;
+                if (lane < S) {
+                    const float sq = s_sq[lane][0] + s_sq[lane][1] + s_sq[lane][2] + s_sq[lane][3]
+                                   + s_sq[lane][4] + s_sq[lane][5] + s_sq[lane][6] + s_sq[lane][7];
+                    const float dot = s_dot[lane][0] + s_dot[lane][1] + s_dot[lane][2] + s_dot[lane][3]
+                                    + s_dot[lane][4] + s_dot[lane][5] + s_dot[lane][6] + s_dot[lane][7];
+                    inv_rms = rsqrtf(__fmaf_rn(sq, 1.0f / 2304.0f, eps));
+                    score = dot * inv_rms * (1.0f / 48.0f);
+                }
+                float mx = score;
+                #pragma unroll
+                for (int m = 4; m >= 1; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, m));
+                const float e = expf(score - mx);
+                float denom = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < S; ++s) denom += __shfl_sync(0xFFFFFFFFu, e, s);
+                const float inv_d = 1.0f / denom;
+                if (lane < S) s_weight[lane] = (e * inv_d) * inv_rms;
+            }
+            __syncthreads();
+            #pragma unroll
+            for (int b = 0; b < 9; ++b) {
+                const int idx = (b << 8) + tid;
+                float acc = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < S; ++s) {
+                    const float* src = (s == S - 1) ? x_cur : (x_stack + (size_t)s * 2304);
+                    acc = __fmaf_rn(__ldg(src + idx), s_weight[s], acc);
+                }
+                xv[b] = acc;
+            }
+            if (blockIdx.x == 0) {
+                float* xo = x_out + (size_t)xq * 2304;
+                #pragma unroll
+                for (int b = 0; b < 9; ++b) xo[(b << 8) + tid] = xv[b];
+            }
+        } else {
+            const float* xp = x_cur + (size_t)(x_is_3stream ? g : 0) * 2304;
+            #pragma unroll
+            for (int b = 0; b < 9; ++b) xv[b] = __ldg(xp + (b << 8) + tid);
+        }
+        float sx = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 9; ++b) {
+            s_x[(b << 8) + tid] = xv[b];
+            sx = __fmaf_rn(xv[b], xv[b], sx);
+        }
+        sx = warp_sum(sx);
+        if (lane == 0) s_red_x[wid] = sx;
+    }
+    __syncthreads();
+
+    // ---- 2) message vector: block_attn_res mix of bank[0], bank[1] with msg query msg_base_idx + g ----
+    {
+        const int qi = msg_base_idx + g;
+        const float* qptr = msg_queries + (size_t)qi * 2304;
+        float mv[9];
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const float* src = bank_buf + (size_t)s * 2304;
+            float sum_sq = 0.0f, dot = 0.0f;
+            #pragma unroll
+            for (int b = 0; b < 9; ++b) {
+                const int idx = (b << 8) + tid;
+                const float v = __ldg(src + idx);
+                sum_sq = __fmaf_rn(v, v, sum_sq);
+                dot = __fmaf_rn(v, __ldg(qptr + idx), dot);
+            }
+            sum_sq = warp_sum(sum_sq);
+            dot = warp_sum(dot);
+            if (lane == 0) { s_sq[s][wid] = sum_sq; s_dot[s][wid] = dot; }
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float score = -1e38f, inv_rms = 0.0f;
+            if (lane < 2) {
+                const float sq = s_sq[lane][0] + s_sq[lane][1] + s_sq[lane][2] + s_sq[lane][3]
+                               + s_sq[lane][4] + s_sq[lane][5] + s_sq[lane][6] + s_sq[lane][7];
+                const float dot = s_dot[lane][0] + s_dot[lane][1] + s_dot[lane][2] + s_dot[lane][3]
+                                + s_dot[lane][4] + s_dot[lane][5] + s_dot[lane][6] + s_dot[lane][7];
+                inv_rms = rsqrtf(__fmaf_rn(sq, 1.0f / 2304.0f, eps));
+                score = dot * inv_rms * (1.0f / 48.0f);
+            }
+            float mx = score;
+            #pragma unroll
+            for (int m = 4; m >= 1; m >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, m));
+            const float e = expf(score - mx);
+            float denom = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < 2; ++s) denom += __shfl_sync(0xFFFFFFFFu, e, s);
+            const float inv_d = 1.0f / denom;
+            if (lane < 2) s_weight[lane] = (e * inv_d) * inv_rms;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int b = 0; b < 9; ++b) {
+            const int idx = (b << 8) + tid;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < 2; ++s) {
+                const float* src = bank_buf + (size_t)s * 2304;
+                acc = __fmaf_rn(__ldg(src + idx), s_weight[s], acc);
+            }
+            mv[b] = acc;
+        }
+        if (blockIdx.x == 0) {
+            float* mo = msg_out + (size_t)qi * 2304;
+            #pragma unroll
+            for (int b = 0; b < 9; ++b) mo[(b << 8) + tid] = mv[b];
+        }
+        float sm = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 9; ++b) {
+            s_m[(b << 8) + tid] = mv[b];
+            sm = __fmaf_rn(mv[b], mv[b], sm);
+        }
+        sm = warp_sum(sm);
+        if (lane == 0) s_red_m[wid] = sm;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float tx = s_red_x[0]+s_red_x[1]+s_red_x[2]+s_red_x[3]+s_red_x[4]+s_red_x[5]+s_red_x[6]+s_red_x[7];
+        const float tm = s_red_m[0]+s_red_m[1]+s_red_m[2]+s_red_m[3]+s_red_m[4]+s_red_m[5]+s_red_m[6]+s_red_m[7];
+        s_red_x[0] = rsqrtf(__fmaf_rn(tx, 1.0f / 2304.0f, eps));
+        s_red_m[0] = rsqrtf(__fmaf_rn(tm, 1.0f / 2304.0f, eps));
+    }
+    __syncthreads();
+    const float inv_x = s_red_x[0], inv_m = s_red_m[0];
+
+    // ---- 3) gate downsample (exact msg_gate_down loop) ----
+    const uint16_t* dw = (g == 0) ? down_w0 : ((g == 1) ? down_w1 : down_w2);
+    const int r0 = (blockIdx.x * 8 + wid) * 2;
+    float acc[2] = { 0.0f, 0.0f };
+    for (int c = lane * 8; c < 2304; c += 256) {
+        const float4 x0 = *reinterpret_cast<const float4*>(s_x + c), x1 = *reinterpret_cast<const float4*>(s_x + c + 4);
+        const float4 m0 = *reinterpret_cast<const float4*>(s_m + c), m1 = *reinterpret_cast<const float4*>(s_m + c + 4);
+        const float x[8] = { x0.x * inv_x, x0.y * inv_x, x0.z * inv_x, x0.w * inv_x, x1.x * inv_x, x1.y * inv_x, x1.z * inv_x, x1.w * inv_x };
+        const float m[8] = { m0.x * inv_m, m0.y * inv_m, m0.z * inv_m, m0.w * inv_m, m1.x * inv_m, m1.y * inv_m, m1.z * inv_m, m1.w * inv_m };
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint16_t* wrow = dw + (size_t)(r0 + i) * 4608;
+            const uint4 wx = __ldg(reinterpret_cast<const uint4*>(wrow + c));
+            const uint4 wm = __ldg(reinterpret_cast<const uint4*>(wrow + 2304 + c));
+            const uint32_t wxs[4] = { wx.x, wx.y, wx.z, wx.w }, wms[4] = { wm.x, wm.y, wm.z, wm.w };
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) acc[i] = __fmaf_rn(h2f((wxs[k >> 1] >> ((k & 1) << 4)) & 0xFFFFu), x[k], acc[i]);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) acc[i] = __fmaf_rn(h2f((wms[k >> 1] >> ((k & 1) << 4)) & 0xFFFFu), m[k], acc[i]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float sum = warp_sum(acc[i]);
+        if (lane == 0) g_out[g * 64 + r0 + i] = sum;
+    }
+}
+#define N2_MSG_GATE_PREP(S) \
+extern "C" __global__ void n2_msg_gate_prep_down_s##S( \
+    const float* x_stack, const float* x_cur, const float* x_queries, \
+    const float* bank_buf, const float* msg_queries, \
+    const uint16_t* down_w0, const uint16_t* down_w1, const uint16_t* down_w2, \
+    float* g_out, float* x_out, float* msg_out, int x_is_3stream, int msg_base_idx, int x_mix, float eps) { \
+    msg_gate_prep_down_1tok<S>(x_stack, x_cur, x_queries, bank_buf, msg_queries, down_w0, down_w1, down_w2, g_out, x_out, msg_out, x_is_3stream, msg_base_idx, x_mix, eps); \
+}
+N2_MSG_GATE_PREP(2)
+N2_MSG_GATE_PREP(3)
+N2_MSG_GATE_PREP(4)
+N2_MSG_GATE_PREP(5)
+
 // The forget and gain weights [2304, 64] are stored for this kernel (tile_rows in fv51_weights.h): 72 tiles of 32 rows, in a
 // tile 8 groups of 8 columns, in a group 32 rows x 16 bytes. So one load by a warp reads 512 bytes in a row.
 // Grid: (2304 / BLOCK, n_gates, ceil(n_tok / NT)), Block: (BLOCK, 1, 1)
@@ -1922,6 +2144,109 @@ extern "C" __global__ void n2_moe_gu_trellis(
             out_base[row] = sum * (al * (1.0f / 36.0f));
         }
         if (t == 0) __syncthreads();
+    }
+}
+
+// ============================================================================
+// 13b. Fused 1-token MoE Gate-Up Trellis + SwiGLU + r51_dn Rotation!
+//      Last-arriving CTA per expert slot (36 blocks/slot) runs SwiGLU+r51 from L2.
+//      Eliminates 48 n2_swiglu_r51_dn launches/token & d_moe_gu global round-trip.
+//      Grid: (36, 8, 1), Block: (128, 1, 1)
+// ============================================================================
+extern "C" __global__ void n2_moe_gu_swiglu_1tok(
+    const uint8_t* __restrict__ gu_pay,
+    const uint16_t* __restrict__ gu_al,
+    const uint4* __restrict__ moe_meta,
+    const uint32_t* __restrict__ top8_ids,
+    const int4* __restrict__ x_rot,
+    const uint32_t* __restrict__ exp_lut_i8,
+    float* __restrict__ gu_out,              // [8, 2304]
+    const float* __restrict__ dn_signs,      // [1152]
+    const float* __restrict__ dn_Q9,         // [9, 9]
+    int4* __restrict__ dn_rot_out,           // [8, 2, N2_XQ]
+    uint32_t* __restrict__ done_cnt          // [8], zero-initialized (self-resets to 0!)
+) {
+    const int tile0 = blockIdx.x * 2;
+    const int slot  = blockIdx.y;      // 0..7 (also expert slot)
+    const int tid   = threadIdx.x;
+    const int wid   = tid >> 5;
+    const int lane  = tid & 31;
+    const int sub   = wid;             // 0..3
+
+    __shared__ uint32_t s_lut[N2_TRELLIS_LUT];
+    __shared__ int4 s_xq[4][36];
+    __shared__ float s_red[128];
+    __shared__ int s_last;
+
+    stage_trellis_lut<128>(s_lut, exp_lut_i8);
+    const int4 xe = load_xq(x_rot + (size_t)sub * N2_XQ, s_xq[sub], lane);
+    __syncthreads();
+
+    uint32_t eid = top8_ids[slot];
+    uint4 meta = __ldg(moe_meta + eid);
+    int rate = (int)meta.x;
+    size_t sub_bytes = (size_t)rate * 576ULL;
+    const uint8_t* ebase = gu_pay + (size_t)meta.z;
+    float* out_base = gu_out + (size_t)slot * 2304;
+    const uint16_t* al_base = gu_al + (size_t)eid * 2304;
+
+    #pragma unroll 1
+    for (int t = 0; t < 2; ++t) {
+        int tile = tile0 + t;
+        const uint8_t* sub_ptr = ebase + ((size_t)tile * 4 + sub) * sub_bytes;
+        float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, lane, rate);
+        s_red[tid] = part;
+        __syncthreads();
+
+        if (tid < 32) {
+            float sum = s_red[lane] + s_red[lane + 32] + s_red[lane + 64] + s_red[lane + 96];
+            int row = (tile << 5) + lane;
+            float al = h2f(__ldg(al_base + row));
+            out_base[row] = sum * (al * (1.0f / 36.0f));
+        }
+        if (t == 0) __syncthreads();
+    }
+
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) s_last = (atomicAdd(done_cnt + slot, 1u) == 35u);
+    __syncthreads();
+    if (!s_last) return;
+    if (tid == 0) done_cnt[slot] = 0u;
+
+    // SwiGLU + r51_dn (exact copy of n2_swiglu_r51_dn tail, reading gu_out plain from L2)
+    __shared__ float s_Q[81];
+    __shared__ __align__(16) float s_buf[9][128];
+    if (tid < 81) s_Q[tid] = dn_Q9[tid];
+    __syncthreads();
+
+    float s_vals[9];
+    #pragma unroll
+    for (int b = 0; b < 9; ++b) {
+        int idx = (b << 7) + tid;
+        float g = out_base[idx];
+        float u = out_base[idx + 1152];
+        float act = (100.0f * tanhf(g * 0.25f) * tanhf(u * 0.04f)) / (1.0f + expf(-g));
+        s_vals[b] = act * __ldg(dn_signs + idx);
+    }
+    #pragma unroll
+    for (int blk = 0; blk < 9; ++blk) {
+        float u = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 9; ++b) u = __fmaf_rn(s_Q[blk * 9 + b], s_vals[b], u);
+        s_buf[blk][tid] = warp_fwht32(u, lane);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int blk = 0; blk < 9; ++blk) s_vals[blk] = fwht_across_warps<4>(s_buf[blk], wid, lane) * 0.08838834764831845f;
+    __syncthreads();
+    #pragma unroll
+    for (int blk = 0; blk < 9; ++blk) s_buf[blk][tid] = s_vals[blk];
+    __syncthreads();
+    if (wid < 2) {
+        int4* dst = dn_rot_out + ((size_t)slot * 2 + wid) * N2_XQ;
+        const int4 e = quantize_576(reinterpret_cast<const float4*>(&s_buf[0][0]) + wid * 144, dst, lane);
+        if (lane == 0) dst[36] = e;
     }
 }
 
