@@ -346,7 +346,7 @@ int main(int argc, char** argv) {
         eng.use_cuda_graphs = !no_graph;
         eng.prefill_chunk = prefill_chunk;
         eng.kv_vram_rows = kv_vram_rows;
-        if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::DRAFT_RESERVE;
+        if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

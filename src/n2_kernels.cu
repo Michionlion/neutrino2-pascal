@@ -875,6 +875,7 @@ extern "C" __global__ void n2_kv_qkv_prep_1tok(
     } else {
         final_v = conv_val * rsqrtf(tot_sq * (1.0f / 128.0f) + eps);
     }
+    __syncthreads();    // Q8 reuses s_red: every warp must have read tot_sq first
 
     // Store to KV cache at [kv_slot, kh, tid]
     size_t row_idx = (size_t)kv_slot * 8 + kh;

@@ -31,7 +31,7 @@ struct DraftHead {
         const uint64_t before = gpu->vram_allocated;
         std::ifstream f(path, std::ios::binary);
         if (!f) throw std::runtime_error("cannot open drafter " + path);
-        char magic[8]; uint64_t n = 0;
+        char magic[8] = {}; uint64_t n = 0;
         f.read(magic, 8); f.read((char*)&n, 8);
         if (memcmp(magic, "FEAG3M01", 8) != 0 || n > (1u << 20)) throw std::runtime_error("not a Neutrino-2-Draft (FEAG3M01) file: " + path);
         std::string js((size_t)n, '\0'); f.read(js.data(), (std::streamsize)n);
@@ -63,7 +63,7 @@ struct DraftHead {
         };
         auto F = [&](size_t floats, const char* tag) { return gpu->alloc(floats * 4, tag); };
         fused = F((size_t)4 * batch * H, "d_fused"); k_raw = F((size_t)batch * 1024, "d_k"); v_raw = F((size_t)batch * 1024, "d_v");
-        x = F(H, "d_x"); h = F(H, "d_h"); emb = F(H, "d_emb"); fin = F(H, "d_fin"); q_raw = F(3072, "d_qraw"); q = F(3072, "d_q");
+        x = F(H, "d_x"); h = F(H, "d_h"); fin = F(H, "d_fin"); q_raw = F(3072, "d_qraw"); q = F(3072, "d_q");
         part = F(24 * 8 * 128, "d_part"); part_ml = F(24 * 8 * 2, "d_ml"); o_in = F(3072, "d_oin"); o_out = F(H, "d_o");
         g = F(9216, "d_g"); u = F(9216, "d_u"); dn = F(H, "d_dn"); x_norm = F(H, "d_xn"); x_rot = F(H, "d_xr");
         logits = F(vocab, "d_logits"); top_part = F(768, "d_tp"); top = F(2, "d_top");
