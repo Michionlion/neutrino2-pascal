@@ -681,6 +681,51 @@ extern "C" __global__ void n2_eora_b_t##NT(const uint16_t* B_w, const float* x_i
 N2_EORA_B(1)
 N2_EORA_B(4)
 
+// For long prompts share each input load across eight rows. Keep the same columns per thread and the same four warp sums.
+// Grid: (4, ceil(T / 4), 1), Block: (128, 1, 1).
+extern "C" __global__ void __launch_bounds__(128, 4) n2_eora_b_batch(
+    const uint16_t* __restrict__ B, const float* __restrict__ x, float* __restrict__ out, int dim, int stride, int T
+) {
+    const int row = blockIdx.x * 8, tok = blockIdx.y * 4, nt = min(4, T - tok);
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    float acc[8][4] = {};
+    for (int c = tid * 8; c < dim; c += 1024) {
+        float w[8][8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const uint4 b = __ldg(reinterpret_cast<const uint4*>(B + (row + r) * dim + c));
+            w[r][0] = h2f(b.x); w[r][1] = h2f(b.x >> 16); w[r][2] = h2f(b.y); w[r][3] = h2f(b.y >> 16);
+            w[r][4] = h2f(b.z); w[r][5] = h2f(b.z >> 16); w[r][6] = h2f(b.w); w[r][7] = h2f(b.w >> 16);
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const float4* p = reinterpret_cast<const float4*>(x + (tok + min(t, nt - 1)) * stride + c);
+            #pragma unroll
+            for (int j = 0; j < 8; j += 4) {
+                const float4 a = __ldg(p + j / 4);
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    float v = acc[r][t];
+                    v = __fmaf_rn(w[r][j], a.x, v);     v = __fmaf_rn(w[r][j + 1], a.y, v);
+                    v = __fmaf_rn(w[r][j + 2], a.z, v); v = __fmaf_rn(w[r][j + 3], a.w, v);
+                    acc[r][t] = v;
+                }
+            }
+        }
+    }
+    __shared__ float red[32][4];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r)
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const float ws = warp_sum(acc[r][t]);
+            if (!lane) red[t * 8 + r][wid] = ws;
+        }
+    __syncthreads();
+    if (tid < nt * 8)
+        out[(tok + tid / 8) * 32 + row + tid % 8] = red[tid][0] + red[tid][1] + red[tid][2] + red[tid][3];
+}
+
 // Q4 stores each 32-value group's scale as an 8-bit float (4-bit exponent, 4-bit mantissa, 2^-10 .. 2^6), so a value costs 4.25 bits
 // instead of the 5 it takes with a 32-bit scale. The 4-bit codes are computed from the rounded scale.
 #define N2_SC8_BIAS ((127 - 10) << 4)
@@ -2818,13 +2863,18 @@ extern "C" __global__ void n2_gqa_chunk_stage1(
 // ============================================================================
 #define N2_XCH 384   // input columns staged per step (3 NF4 groups / 6 NF5 groups)
 
-// Stage columns [c0, c0 + 384) of NT tokens. Rows past the last token repeat it (their results are dropped).
+// Each warp copies all three 128-column groups for one token at a time. Pad the last block by repeating its final token.
 template <int NT>
 __device__ __forceinline__ void stage_x_chunk(float4 (*s_x)[N2_XCH / 4], const float* __restrict__ x, size_t stride,
                                               int tok0, int nt, int c0) {
-    for (int i = threadIdx.x; i < NT * (N2_XCH / 4); i += blockDim.x) {
-        int t = i / (N2_XCH / 4), c = i % (N2_XCH / 4);
-        s_x[t][c] = __ldg(reinterpret_cast<const float4*>(x + (size_t)(tok0 + min(t, nt - 1)) * stride + c0) + c);
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    #pragma unroll
+    for (int i = 0; i < NT; i += 4) {
+        const int t = i + wid;
+        if (t >= NT) break;
+        const float4* p = reinterpret_cast<const float4*>(x + (size_t)(tok0 + min(t, nt - 1)) * stride + c0) + lane;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) s_x[t][j * 32 + lane] = __ldg(p + j * 32);
     }
 }
 
@@ -2861,7 +2911,9 @@ __device__ __forceinline__ void nf4_group(const uint4* __restrict__ pay, const u
         uint4 p[R];
         #pragma unroll
         for (int r = 0; r < R; ++r) p[r] = __ldg(pay + (((size_t)(tile0 + r) * n_groups + g) << 7) + (ch << 5) + lane);
-        #pragma unroll
+        // Keep the larger prefill loop short. Decode and the draft still fully unroll.
+        constexpr int UNROLL = R == 2 ? 8 : 4;
+        #pragma unroll UNROLL
         for (int h = 0; h < 8; ++h) {
             float w[R][4];
             #pragma unroll
@@ -2900,7 +2952,8 @@ __device__ __forceinline__ void nf5_group(const uint8_t* __restrict__ pay, const
         #pragma unroll
         for (int r = 0; r < R; ++r)
             p[r] = __ldg(reinterpret_cast<const uint4*>(pay + ((size_t)(tile0 + r) * 36 + g) * 1280ULL + hf * 512) + lane);
-        #pragma unroll
+        constexpr int UNROLL = NT > 8 ? 4 : 8;
+        #pragma unroll UNROLL
         for (int h = 0; h < 8; ++h) {
             float w[R][4];
             #pragma unroll
@@ -2984,8 +3037,9 @@ __device__ __forceinline__ void eora_rows(float* __restrict__ out, int width, co
         }
 }
 
+// Run adjacent blocks over different tokens of the same rows so their weight loads hit L2.
 // Batched q (96 row tiles), o_gate (96) and rel (12) projections of n2_attn_qkv_uber.
-// Grid: (ceil(204 / 4R), ceil(T / NT), 1), Block: (128, 1, 1), R row tiles per warp.
+// Grid: (ceil(T / NT), 204 / 4R, 1), Block: (128, 1, 1), R row tiles per warp.
 template <int R, int NT>
 __device__ __forceinline__ void attn_q_batch(
     const uint4* __restrict__ q_pay,   const uint16_t* __restrict__ q_sc,
@@ -2995,18 +3049,19 @@ __device__ __forceinline__ void attn_q_batch(
     float* __restrict__ q_out, float* __restrict__ og_out, float* __restrict__ rel_out, int x_stride, int T
 ) {
     __shared__ float4 s_x[NT][N2_XCH / 4];
-    const int tok0 = blockIdx.y * NT;
+    const int tok0 = blockIdx.x * NT;
     const int nt = min(NT, T - tok0);
-    const int gt = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
+    static_assert(12 % (4 * R) == 0);
+    const int gt = (blockIdx.y * 4 + (threadIdx.x >> 5)) * R;
     const uint4* p = q_pay; const uint16_t* s = q_sc; float* out = q_out;
     int tile = gt, width = 3072;
     if (gt >= 192)     { p = rel_pay; s = rel_sc; tile = gt - 192; out = rel_out; width = 384; }
     else if (gt >= 96) { p = og_pay; s = og_sc; tile = gt - 96; out = og_out; }
-    dense_rows<R, NT, 2304, false>(p, s, tile, x_rot, x_stride, tok0, nt, gt < 204, s_x, out, width);
+    dense_rows<R, NT, 2304, false>(p, s, tile, x_rot, x_stride, tok0, nt, true, s_x, out, width);
     if (gt < 96 && q_eora_A && q_eora_u) eora_rows<R, NT>(out, width, q_eora_A, q_eora_u, tile, tok0, nt);
 }
 
-// Batched k (32 row tiles) and v (32) projections. Grid: (64 / 4R, ceil(T / NT), 1), Block: (128, 1, 1).
+// Batched k (32 row tiles) and v (32) projections. Grid: (ceil(T / NT), 64 / 4R, 1), Block: (128, 1, 1).
 // Global layers read k and v inputs from streams 1 and 2 of x_rot.
 template <int R, int NT, bool NF5>
 __device__ __forceinline__ void attn_kv_batch(
@@ -3016,32 +3071,34 @@ __device__ __forceinline__ void attn_kv_batch(
     int is_sliding, int x_stride, int T
 ) {
     __shared__ float4 s_x[NT][N2_XCH / 4];
-    const int tok0 = blockIdx.y * NT;
+    const int tok0 = blockIdx.x * NT;
     const int nt = min(NT, T - tok0);
-    const int gt = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
+    const int gt = (blockIdx.y * 4 + (threadIdx.x >> 5)) * R;
     const bool is_v = gt >= 32;
     const float* x = x_rot + (is_sliding ? 0 : (is_v ? 4608 : 2304));
     dense_rows<R, NT, 2304, NF5>(is_v ? v_pay : k_pay, is_v ? v_sc : k_sc, gt & 31, x, x_stride, tok0, nt, true,
                                  s_x, is_v ? v_out : k_out, 1024);
 }
 
-// Batched O projection (3072 -> 2304) with EoRA. Grid: (ceil(72 / 4R), ceil(T / NT), 1), Block: (128, 1, 1).
+// Batched O projection (3072 -> 2304) with EoRA. Grid: (ceil(T / NT), 72 / 4R, 1), Block: (128, 1, 1).
 template <int R, int NT>
 __device__ __forceinline__ void oproj_batch(
     const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
     const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
 ) {
     __shared__ float4 s_x[NT][N2_XCH / 4];
-    const int tok0 = blockIdx.y * NT;
+    const int tok0 = blockIdx.x * NT;
     const int nt = min(NT, T - tok0);
-    const int tile = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
-    dense_rows<R, NT, 3072, false>(o_pay, o_sc, tile, o_rot, 3072, tok0, nt, tile < 72, s_x, out, 2304);
-    if (tile < 72 && o_eora_A && o_eora_u) eora_rows<R, NT>(out, 2304, o_eora_A, o_eora_u, tile, tok0, nt);
+    static_assert(72 % (4 * R) == 0);
+    const int tile = (blockIdx.y * 4 + (threadIdx.x >> 5)) * R;
+    dense_rows<R, NT, 3072, false>(o_pay, o_sc, tile, o_rot, 3072, tok0, nt, true, s_x, out, 2304);
+    if (o_eora_A && o_eora_u) eora_rows<R, NT>(out, 2304, o_eora_A, o_eora_u, tile, tok0, nt);
 }
 
-#define N2_DENSE_NT 8        // tokens per block (engine: DENSE_NT)
-#define N2_DENSE_ROWS 4      // row tiles per warp
-// minBlocks = 4 caps registers at 128 so that 16 warps stay resident; without it ptxas takes 168.
+#define N2_DENSE_NT 8        // Q tokens per block (engine: DENSE_NT)
+#define N2_O_NT 10           // O tokens per block (engine: O_NT)
+#define N2_DENSE_ROWS 3      // 12 tiles per block divide Q, gate, relative and O exactly
+// Cap each thread at 128 registers so four blocks can stay resident.
 extern "C" __global__ void __launch_bounds__(128, 4) n2_attn_q_batch(
     const uint4* __restrict__ q_pay, const uint16_t* __restrict__ q_sc,
     const uint4* __restrict__ og_pay, const uint16_t* __restrict__ og_sc,
@@ -3052,22 +3109,23 @@ extern "C" __global__ void __launch_bounds__(128, 4) n2_attn_q_batch(
     attn_q_batch<N2_DENSE_ROWS, N2_DENSE_NT>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, x_rot, q_eora_A, q_eora_u,
                                              q_out, og_out, rel_out, x_stride, T);
 }
-#define N2_KV_BATCH(NAME, NF5) \
+#define N2_KV_BATCH(NAME, NF5, R, NT) \
 extern "C" __global__ void __launch_bounds__(128, 4) NAME( \
     const void* __restrict__ k_pay, const uint16_t* __restrict__ k_sc, \
     const void* __restrict__ v_pay, const uint16_t* __restrict__ v_sc, \
     const float* __restrict__ x_rot, float* __restrict__ k_out, float* __restrict__ v_out, \
     int is_sliding, int x_stride, int T \
 ) { \
-    attn_kv_batch<N2_DENSE_ROWS, N2_DENSE_NT, NF5>(k_pay, k_sc, v_pay, v_sc, x_rot, k_out, v_out, is_sliding, x_stride, T); \
+    attn_kv_batch<R, NT, NF5>(k_pay, k_sc, v_pay, v_sc, x_rot, k_out, v_out, is_sliding, x_stride, T); \
 }
-N2_KV_BATCH(n2_attn_kv_batch_nf4, false)
-N2_KV_BATCH(n2_attn_kv_batch_nf5, true)
+// NF5 spends more instructions decoding a weight. 13 tokens give 160 blocks for T = 256, four waves on GP106.
+N2_KV_BATCH(n2_attn_kv_batch_nf4, false, 4, 7)
+N2_KV_BATCH(n2_attn_kv_batch_nf5, true, 2, 13)
 extern "C" __global__ void __launch_bounds__(128, 4) n2_oproj_batch(
     const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
     const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
 ) {
-    oproj_batch<N2_DENSE_ROWS, N2_DENSE_NT>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, out, T);
+    oproj_batch<N2_DENSE_ROWS, N2_O_NT>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, out, T);
 }
 
 // ============================================================================

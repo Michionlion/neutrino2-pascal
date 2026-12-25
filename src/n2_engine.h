@@ -64,7 +64,8 @@ struct Neutrino2Engine {
     static constexpr int VOCAB = 200058;
     static constexpr int NUM_PASSES = 48;
     static constexpr int SLIDING_WINDOW = 1024;
-    static constexpr int DENSE_NT = 8;  // tokens per block in the batched dense projections (N2_DENSE_NT)
+    // Tokens per block in the batched projections (N2_DENSE_NT, N2_KV_BATCH, N2_O_NT).
+    static constexpr int DENSE_NT = 8, KV4_NT = 7, KV5_NT = 13, O_NT = 10;
     static constexpr int F16_NT = 4;    // the same in the message gates and the router (N2_F16_NT)
     static constexpr int SMALL_T = 8;   // chunks up to this size use the small-batch kernels
     static constexpr int STACK_SLOTS = 4;   // earlier states kept for the residual mix
@@ -118,6 +119,7 @@ struct Neutrino2Engine {
     CUfunction fn_sconv_resid_chunk = nullptr;
     CUfunction fn_moe_wsum_chunk = nullptr;
     CUfunction fn_gqa_chunk1 = nullptr;
+    CUfunction fn_eora_b_batch = nullptr;
     CUfunction fn_attn_q_batch = nullptr;
     CUfunction fn_attn_kv_batch_nf4 = nullptr;
     CUfunction fn_attn_kv_batch_nf5 = nullptr;
@@ -388,6 +390,7 @@ struct Neutrino2Engine {
         fn_sconv_resid_chunk  = gpu.get_fn("n2_sconv_resid_chunk");
         fn_moe_wsum_chunk     = gpu.get_fn("n2_moe_wsum_chunk");
         fn_gqa_chunk1         = gpu.get_fn("n2_gqa_chunk_stage1");
+        fn_eora_b_batch       = gpu.get_fn("n2_eora_b_batch");
         fn_attn_q_batch       = gpu.get_fn("n2_attn_q_batch");
         fn_attn_kv_batch_nf4  = gpu.get_fn("n2_attn_kv_batch_nf4");
         fn_attn_kv_batch_nf5  = gpu.get_fn("n2_attn_kv_batch_nf5");
@@ -713,7 +716,8 @@ struct Neutrino2Engine {
     void eora_b(CUdeviceptr weights, CUdeviceptr x, CUdeviceptr u, int dim, int stride, uint32_t T) {
         int iT = (int)T;
         void* args[] = { &weights, &x, &u, &dim, &stride, &iT };
-        launch_b(3, fn_eora_b[T > 1], 32, T > 1 ? (T + 3) / 4 : 1, 1, 128, 1, 1, args);
+        if (T > SMALL_T) launch_b(3, fn_eora_b_batch, 4, (T + 3) / 4, 1, 128, 1, 1, args);
+        else             launch_b(3, fn_eora_b[T > 1], 32, (T + 3) / 4, 1, 128, 1, 1, args);
     }
     void router(const LayerWeights& L, CUdeviceptr x_norm, CUdeviceptr scores, CUdeviceptr biased, CUdeviceptr ids, CUdeviceptr wts, uint32_t T) {
         CUdeviceptr rw = L.router_w, rb = L.router_bias;
@@ -1271,7 +1275,6 @@ struct Neutrino2Engine {
                 int shared_qkv = (n_attn_streams == 1) ? 1 : 0;
                 int xs = xs_attn;
                 int iT = T;
-                const uint32_t gy = (uT + DENSE_NT - 1) / DENSE_NT;
                 if (small) {
                     void* a_s[] = { &qp, &qs, &ogp, &ogs, &rp, &rs, &kp, &ks, &vp, &vs, &C.x_rot, &ea, &eu,
                                     &C.q_raw, &C.og_raw, &C.rel_raw, &C.k_raw, &C.v_raw, &shared_qkv, &xs, &iT };
@@ -1281,9 +1284,10 @@ struct Neutrino2Engine {
                     if (eu) eu = at(eu, q0, 32);
                     int nq = T - q0;
                     void* args_q[] = { &qp, &qs, &ogp, &ogs, &rp, &rs, &x, &ea, &eu, &q, &og, &rel, &xs, &nq };
-                    launch_b(4, fn_attn_q_batch, 13, (uint32_t)(nq + DENSE_NT - 1) / DENSE_NT, 1, 128, 1, 1, args_q);
+                    launch_b(4, fn_attn_q_batch, (uint32_t)(nq + DENSE_NT - 1) / DENSE_NT, 17, 1, 128, 1, 1, args_q);
                     void* args_kv[] = { &kp, &ks, &vp, &vs, &C.x_rot, &C.k_raw, &C.v_raw, &shared_qkv, &xs, &iT };
-                    launch_b(4, L.kv_is_nf5 ? fn_attn_kv_batch_nf5 : fn_attn_kv_batch_nf4, 4, gy, 1, 128, 1, 1, args_kv);
+                    if (L.kv_is_nf5) launch_b(4, fn_attn_kv_batch_nf5, (uT + KV5_NT - 1) / KV5_NT, 8, 1, 128, 1, 1, args_kv);
+                    else             launch_b(4, fn_attn_kv_batch_nf4, (uT + KV4_NT - 1) / KV4_NT, 4, 1, 128, 1, 1, args_kv);
                 }
             }
 
@@ -1384,7 +1388,7 @@ struct Neutrino2Engine {
                 CUdeviceptr rot = at(C.o_rot, q0, 3072), out = C.o_out;
                 if (eu) eu = at(eu, q0, 32);
                 void* args[] = { &op, &os, &rot, &ea, &eu, &out, &nq };
-                if (nq > small_t) launch_b(7, fn_oproj_batch, 5, (uint32_t)(nq + DENSE_NT - 1) / DENSE_NT, 1, 128, 1, 1, args);
+                if (nq > small_t) launch_b(7, fn_oproj_batch, (uint32_t)(nq + O_NT - 1) / O_NT, 6, 1, 128, 1, 1, args);
                 else for (int t = 0, n; t < nq; t += n) {       // two launches for 5-8 tokens: 5 = 3 + 2, 6 = 3 + 3, 7 = 4 + 3, 8 = 4 + 4
                     n = t ? nq - t : nq > 4 ? (nq + 1) / 2 : nq;
                     launch_b(7, fn_oproj[n], 36, 1, 1, 256, 1, 1, args);
