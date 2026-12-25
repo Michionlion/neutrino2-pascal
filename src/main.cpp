@@ -96,8 +96,8 @@ static void print_help() {
         "Generation & Server Options:\n"
         "  --port <N>             HTTP server port (default: 8080)\n"
         "  --no-browser           Do not auto-open browser on --serve\n"
-        "  --cache-dir <dir>      Keep system messages and conversations on disk, so that switching between them and\n"
-        "                         restarting do not read them again (100-900 MB per conversation, not encrypted)\n"
+        "  --cache-dir <dir>      Save conversations and progress on disk. Retry the same request after a server\n"
+        "                         failure to resume an unfinished reply (files contain unencrypted tokens)\n"
         "  --cache-size <MiB>     Limit for --cache-dir; the least recently used files go first (default: 4096)\n"
         "  --checkpoints <n>      Points in RAM that the server can go back to in the live conversation (default: 3)\n"
         "  --effort <level>       Thinking effort: none|minimal|low|medium|high|xhigh|max (default: medium)\n"
@@ -461,12 +461,21 @@ int main(int argc, char** argv) {
         PrefixCache cache(eng, checkpoints);
         printf("[cache] %d checkpoints of %.0f MiB in RAM\n", checkpoints, checkpoints ? cache.points[0].data.size() / 1048576.0 : 0.0);
         if (!cache_dir.empty()) {
-            cache.open(cache_dir, (uint64_t)cache_mib << 20, weights_path);
+            cache.open(cache_dir, (uint64_t)cache_mib << 20, weights_path, draft_path);
             printf("[cache] %zu saved states in %s (%.1f of %.1f GB)\n", cache.store->entries.size(), cache_dir.c_str(),
                    cache.store->total_bytes() / 1e9, ((uint64_t)cache_mib << 20) / 1e9);
         }
         HttpServer srv{ eng, tok, cache };
-#ifndef _WIN32
+#ifdef _WIN32
+        if (!cache_dir.empty()) {
+            static HttpServer& active = srv;    // Windows runs console handlers on a separate thread.
+            SetConsoleCtrlHandler([](DWORD) -> BOOL {
+                if (active.stopping) return FALSE;
+                active.stop();
+                return TRUE;
+            }, TRUE);
+        }
+#else
         static int wake[2];
         if (!cache_dir.empty() && pipe(wake) == 0) {        // Ctrl+C and a supervisor's SIGTERM save the conversation first; a second one kills
             struct sigaction sa = {};
