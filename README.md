@@ -45,7 +45,7 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
 - **Fixed Memory Use:** VRAM and pinned RAM are both taken at startup. Every kernel path runs once before the server reports ready, and the allocator refuses anything after that, so a long conversation cannot run out of memory halfway.
 - **`Q4_0` at 4.25 bits per value:** the scale of each 32-value group is an 8-bit float instead of a 32-bit one. `--kv q8q4` keeps the 40 sliding-window passes at `Q8_0` and uses `Q4_0` only for the 8 global ones, which set the size of the cache.
 - **Zero FP16 Arithmetic:** Pascal throttles FP16 ALU to 1/64 speed; FP16 is used strictly for storage via full-speed `cvt.f32.f16`.
-- **0 Bytes Register Spills in the 25 Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Of the 15 prefill kernels, 7 trade registers (80–150) for less memory traffic, and the 4 dense ones spill 24–144 bytes, which measured faster than any spill-free variant. The other kernels don't spill (`4.2 MiB` native CUBIN + `5.1 MiB` `compute_61` PTX embedded directly inside `neutrino2.exe`).
+- **0 Bytes Register Spills in the 25 Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Of the 15 prefill kernels, 7 trade registers (80–150) for less memory traffic, and the 4 dense ones spill 24–144 bytes, which measured faster than any spill-free variant. The other kernels don't spill (`4.3 MiB` native CUBIN + `5.3 MiB` `compute_61` PTX embedded directly inside `neutrino2.exe`).
 - **Full-Speed Pascal `__dp4a` INT8 Trellis MoE & LM-Head:** Hadamard-rotated (`r51`) activations are warp-quantized to `int8x4` in shared memory with exact carry-free bytewise sign negation (`__dp4a(rp ^ neg, xq)` - `__dp4a(neg, xq)`). The state hash is written for the 16-bit multiply and bit-field instructions Pascal has, and the sign masks come from a shared-memory table: 12% less time per decoded token.
 - **Zero-Bank-Conflict `__shfl_sync` Register LUTs:** Eliminates constant-cache serialization for `NF3` / `NF4` / `NF5` weight dequantization (`2.9x–3.3x` faster attention & O-projections).
 - **CUDA Graphs (`cuGraphLaunch`):** Device-side `d_pos` captures all 48 looped passes + 4-tier LM head + argmax into a single GPU submission, eliminating ~960 Windows WDDM kernel launches per token.
@@ -56,6 +56,7 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
   - *Attention (Q8/Q4 KV):* 16 consecutive positions x 3 query heads share each decoded key and value.
   - *Small batches (up to 8 tokens):* separate kernels cut the work into many small blocks, because the prefill shapes would leave most SMs idle. One token uses the decode kernels. All of them give bit-identical results.
   - The chunk buffers take ~0.86 MiB per token. The chunk is halved automatically when they would push weights out of VRAM.
+- **Speculative Decoding (`--draft <file>`):** [Neutrino-2-Draft](https://huggingface.co/FermionResearch/Neutrino-2-Draft) proposes up to 7 tokens, the model checks them in one pass, and only tokens it would have produced itself are kept. Greedy output is identical to plain decoding. It takes about 200 MiB of VRAM.
 - **Multi-Turn Prefix KV Cache Reuse** + native zero-dependency C++20 ByteLevel BPE tokenizer (exact token-ID parity with HuggingFace `tokenizers`).
 
 ---
@@ -79,7 +80,13 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 An 18,467-token prompt at `--kv q4 --ctx 65536` (5,408 MiB) reached its first token in 116 s (160 tok/s). Peak VRAM above includes 221 MiB of prefill buffers, which `--prefill-chunk 1` gives back.
 
-- **64K context at `Q8_0` on the same card** (`--kv q8 --ctx 65536`): 5,677 MiB of VRAM holds the first 50,688 tokens, and 239 MiB of RAM the rest. Decoding runs at 29 tok/s at position 2,048, 25 at 16,384, 22 at 34,000 and 16 at 65,000.
+- **With the drafter** (`--draft`, greedy, 200 tokens, plain decoding is ~31 tok/s):
+
+| Tool calls | JSON | Code, math | Chat |
+|---:|---:|---:|---:|
+| 54 tok/s | 47–50 tok/s | 42–46 tok/s | 31–34 tok/s |
+
+- **64K context at `Q8_0` on the same card** (`--kv q8 --ctx 65536`, with the drafter): 5,681 MiB of VRAM holds the first 34,304 tokens, and 503 MiB of RAM the rest. A 42,928-token prompt took 384 s to read, and its reply decoded at 22.9 tok/s.
 
 ### End-to-End Verification Checklist
 
@@ -137,8 +144,9 @@ python3 -m venv .venv-linux
 
 ## Project Layout
 
-- `src/n2_kernels.cu` — 51 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming)
+- `src/n2_kernels.cu` — 62 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture, prefix KV reuse
+- `src/n2_draft.h` — Neutrino-2-Draft loader and draft steps
 - `src/n2_kv_tail.h` — K/V rows beyond VRAM: pinned-RAM storage and streaming
 - `src/fv51_weights.h` — `FV51MAC1` parser, CPU 4-tier embeddings, VRAM budget + pinned-host spillover
 - `src/cuda_drv.h` — Dynamic `nvcuda.dll` Driver API loader & VRAM cap allocator
