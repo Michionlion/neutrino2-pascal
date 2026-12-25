@@ -11,7 +11,9 @@
 #include <string>
 #include <algorithm>
 #include "n2_draft.h"
+#include "copy_draft.h"
 #include "n2_kv_tail.h"
+#include "sampler.h"
 #include <random>
 #include <chrono>
 #include <functional>
@@ -142,6 +144,7 @@ struct Neutrino2Engine {
 
     // Speculative decoding (see speculate)
     DraftHead draft;
+    CopyDraft copy_draft;
     bool draft_on = false;
     struct {                                               // K/V staging and conv inputs of every pass, kept until the
         CUdeviceptr k_stage = 0, v_stage = 0, k_sc = 0, v_sc = 0, k_raw = 0, v_raw = 0, o_out = 0, moe_sum = 0;   // accepted length is known
@@ -149,7 +152,7 @@ struct Neutrino2Engine {
     std::function<uint32_t(int)> spec_pick;                // set while verifying: target's choice after chunk token t
     int spec_accepted = 0;
     uint32_t spec_next = 0;
-    struct { uint64_t rounds = 0, drafted = 0, tokens = 0; double draft_ms = 0, verify_ms = 0; } spec_stats;
+    struct { uint64_t rounds = 0, drafted = 0, copied = 0, tokens = 0; double draft_ms = 0, verify_ms = 0; } spec_stats;
 
     int small_t = SMALL_T;                                 // 0 turns the small-batch kernels off (benchmarks)
 
@@ -568,7 +571,8 @@ struct Neutrino2Engine {
             }
             if (draft_on && pos + SMALL_T <= max_seq) {
                 std::vector<uint32_t> out;
-                speculate(1000, SMALL_T - 1, 0.0f, [&](int) { read_head(nullptr); return *h_argmax_id; }, out);
+                // 2000 is not in the text yet: nothing to copy, so the drafter runs.
+                speculate(2000, SMALL_T - 1, 0.0f, [&](int) { read_head(nullptr); return *h_argmax_id; }, out);
             }
         }
         spec_stats = {};
@@ -576,9 +580,10 @@ struct Neutrino2Engine {
         gpu.sealed = true;
     }
 
-    // One round: draft up to max_k tokens after cur (stopping when their joint confidence drops below min_conf), check them
-    // with the target in one pass, keep the prefix it agrees with. pick(t) returns the target's token after chunk token t
-    // (argmax or a sample from its logits) and is called in order until it disagrees. Appends cur's successors to out.
+    // One round: draft up to max_k tokens after cur (copied, if the conversation had the last few tokens before; else by the drafter,
+    // which stops when their joint confidence drops below min_conf), check them with the target in one pass, keep the prefix it agrees
+    // with. pick(t) returns the target's token after chunk token t (argmax or a sample from its logits) and is called in order until
+    // it disagrees. Appends cur's successors to out.
     void speculate(uint32_t cur, int max_k, float min_conf, const std::function<uint32_t(int)>& pick, std::vector<uint32_t>& out,
                    uint32_t stop_tok = ~0u) {
         uint32_t toks[SMALL_T] = { cur }; int T = 1; float conf = 1.0f;
@@ -594,7 +599,11 @@ struct Neutrino2Engine {
             void* a2[] = { &W.head_t0_w, &xn, &W.head_inv_perm, &lg, &n0, &sc };
             cu.check(cu.cuLaunchKernel(fn_lm_t0, 58, 1, 1, 128, 1, 1, 0, gpu.stream, a2, nullptr), "draft head");
         };
-        for (int k = 0; k < max_k && pos > 0; ++k) {
+        for (uint32_t t : copy_draft.suggest(kv_tokens, cur, max_k)) {
+            if (t == stop_tok) break;
+            toks[T++] = t; spec_stats.copied++;
+        }
+        for (int k = 0; k < max_k && pos > 0 && T == k + 1; ++k) {
             W.embed.lookup_normed(toks[k], draft.h_emb, 1e-6f);
             const DraftHead::Out o = draft.step(k, pos - 1, head);
             spec_stats.drafted++;
@@ -1512,71 +1521,6 @@ struct Neutrino2Engine {
         gpu.wait(st, "argmax sync");
         return *h_argmax_id;
     }
-
-    // Standard top-p / top-k / temperature sampler on CPU (runs only when temp > 0). top_k <= 0 means no top-k limit.
-    static uint32_t sample_logits(std::vector<float>& logits, float temp, float top_p, int top_k,
-                                  std::vector<uint32_t> recent, float rep_penalty, std::mt19937& rng,
-                                  const std::function<bool(uint32_t)>& allowed = {}) {
-        if (rep_penalty > 1.0f && !recent.empty()) {
-            std::sort(recent.begin(), recent.end());        // once per distinct token, however often it occurs
-            recent.erase(std::unique(recent.begin(), recent.end()), recent.end());
-            for (uint32_t t : recent) {
-                if (t < logits.size()) {
-                    logits[t] = (logits[t] > 0.0f) ? (logits[t] / rep_penalty) : (logits[t] * rep_penalty);
-                }
-            }
-        }
-        const bool greedy = temp <= 1e-4f;
-        if (greedy && !allowed) {
-            return (uint32_t)(std::max_element(logits.begin(), logits.end()) - logits.begin());
-        }
-        // Partial sort top-k candidates
-        int k = (top_k > 0 && top_k < (int)logits.size()) ? top_k : (int)logits.size();
-        if (allowed) k = greedy ? 64 : std::min(k, 1000);
-        std::vector<std::pair<float, uint32_t>> cand(logits.size());
-        for (size_t i = 0; i < logits.size(); ++i) cand[i] = { logits[i], (uint32_t)i };
-        std::nth_element(cand.begin(), cand.begin() + k, cand.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        const auto better = [](const auto& a, const auto& b) { return a.first > b.first; };
-        if (allowed) {
-            std::sort(cand.begin(), cand.begin() + k, better);
-            const auto end = std::remove_if(cand.begin(), cand.begin() + k, [&](const auto& c) { return !allowed(c.second); });
-            if (end == cand.begin()) {      // nothing the model had in mind: the best of the rest
-                std::sort(cand.begin() + k, cand.end(), better);
-                const auto it = std::find_if(cand.begin() + k, cand.end(), [&](const auto& c) { return allowed(c.second); });
-                if (it == cand.end()) throw std::runtime_error("no token can continue the reply");
-                return it->second;
-            }
-            if (greedy) return cand[0].second;
-            k = (int)(end - cand.begin());
-        }
-        cand.resize(k);
-        std::sort(cand.begin(), cand.end(), better);
-
-        float mx = cand[0].first;
-        float sum = 0.0f;
-        for (auto& c : cand) {
-            c.first = expf((c.first - mx) / temp);
-            sum += c.first;
-        }
-        float cum = 0.0f;
-        int keep = k;
-        for (int i = 0; i < k; ++i) {
-            cand[i].first /= sum;
-            cum += cand[i].first;
-            if (cum >= top_p) { keep = i + 1; break; }
-        }
-        float renorm = 0.0f;
-        for (int i = 0; i < keep; ++i) renorm += cand[i].first;
-        std::uniform_real_distribution<float> dist(0.0f, renorm);
-        float r = dist(rng);
-        float acc = 0.0f;
-        for (int i = 0; i < keep; ++i) {
-            acc += cand[i].first;
-            if (r <= acc) return cand[i].second;
-        }
-        return cand[0].second;
-    }
 };
 
 // Produces the reply one token at a time, by plain decoding or, with a drafter loaded, by speculation. Both give the same
@@ -1644,10 +1588,10 @@ private:
     void remember(uint32_t t) { recent.push_back(t); if (recent.size() > 64) recent.erase(recent.begin()); }
     // The next token, from `logits` when sampling, else `best`, the model's favourite.
     uint32_t pick(uint32_t best) {
-        if (sampling()) best = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, recent, rep_penalty, rng, allowed);
+        if (sampling()) best = sampler::sample(logits, temp, top_p, top_k, recent, rep_penalty, rng, allowed);
         else if (allowed && !allowed(best)) {
             eng.read_head(logits.data());
-            best = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, {}, 1.0f, rng, allowed);
+            best = sampler::sample(logits, temp, top_p, top_k, {}, 1.0f, rng, allowed);
         }
         if (chosen) chosen(best);
         return best;
