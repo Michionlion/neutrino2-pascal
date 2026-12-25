@@ -82,18 +82,18 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 | Mode | Prefill, 128 tok | Prefill, 2K tok | Token-by-token prefill (`--prefill-chunk 1`) | Decode (pos 128 / 2048) |
 |---|---:|---:|---:|---:|
-| `Q8_0@16K` | 242 tok/s | 246 tok/s | ~46 tok/s | 42.8 / 41.0 tok/s |
-| `Q4_0@32K` | 243 tok/s | 242 tok/s | ~45 tok/s | 41.9 / 39.1 tok/s |
+| `Q8_0@16K` | 327 tok/s | 359 tok/s | ~47 tok/s | 44.2 / 42.0 tok/s |
+| `Q4_0@32K` | 326 tok/s | 350 tok/s | ~46 tok/s | 43.0 / 39.7 tok/s |
 
-- **With the drafter** (`--draft`, temperature 0.6, sampling included; plain decoding runs at ~43 tok/s):
+- **With the drafter** (`--draft`, temperature 0.6, sampling included; plain decoding runs at ~44 tok/s):
 
 | Returning an edited file | Quoting a log | JSON | Code, math | Tool call | Chat |
 |---:|---:|---:|---:|---:|---:|
-| 90 tok/s | 85 tok/s | 65 tok/s | 54–55 tok/s | 52 tok/s | 44–55 tok/s |
+| 99 tok/s | 94 tok/s | 71 tok/s | 59–60 tok/s | 53 tok/s | 48–60 tok/s |
 
-- **64K context at `Q8_0` on the same card** (`--kv q8 --ctx 65536`, with the drafter): 5,677 MiB of VRAM holds the first 44,288 tokens, and 342 MiB of RAM the rest. A 41,771-token prompt took 249 s to read, and its reply decoded at 27.8 tok/s.
+- **64K context at `Q8_0` on the same card** (`--kv q8 --ctx 65536`, with the drafter): 5,677 MiB of VRAM holds the first 44,288 tokens, and 342 MiB of RAM the rest. A 41,771-token prompt took 193 s to read, and its reply decoded at 28.0 tok/s.
 
-- **Prompt reuse on the same card** (`--cache-dir` on a SATA SSD, 12.2K tokens of system message and tools, 24 tokens of reply; measured before the faster kernels, which read 12.5K tokens in 59 s):
+- **Prompt reuse on the same card** (`--cache-dir` on a SATA SSD, 12.2K tokens of system message and tools, 24 tokens of reply; measured before the faster kernels, which read 12.5K tokens in 39 s):
 
 | Request | Without reuse | With reuse |
 |---|---:|---:|
@@ -111,9 +111,9 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 | **Windows DLL Audit (`dumpbin /dependents`)** | **5 Windows OS DLLs only** (`WS2_32.dll`, `WINHTTP.dll`, `bcrypt.dll`, `SHELL32.dll`, `KERNEL32.dll`; loads `nvcuda.dll` dynamically) |
 | **Linux Shared Lib Audit (`ldd`)** | **2 glibc libs only** (`libc.so.6`, `libm.so.6`; statically links `libstdc++`/`libgcc`; loads `libcuda.so.1` dynamically) |
 | **Live `--prompt` & HTTP/SSE OpenAI Server E2E** | Passed on **Windows & Linux/WSL2** (`GET /`, `/health`, `/v1/models`, non-streaming JSON `17*23 -> 391`, multi-turn SSE `+9 -> 400` in `202–240 ms` TTFT via prefix KV reuse, built-in SHA-256 verified) |
-| **Decode Speed (short / pos 128, Q8@16K)** | **157.6 tok/s** on RTX 4070 Ti (v1.2.0); **42.8 tok/s** measured on GTX 1060 6GB Mobile for v1.1.0 (pre-Wave-1 kernels) |
-| **Decode Speed (long / pos 2048, Q8@16K)** | **152.4 tok/s** on RTX 4070 Ti (v1.2.0); **41.0 tok/s** measured on GTX 1060 6GB Mobile for v1.1.0 |
-| **Prefill Speed (Q8@16K)** | **1,960-1,980 tok/s** (128 tok) / **2,160 tok/s** (2K tok) on RTX 4070 Ti (v1.2.0); **242 tok/s** measured on GTX 1060 6GB |
+| **Decode Speed (short / pos 128, Q8@16K)** | **157.6 tok/s** on RTX 4070 Ti (v1.2.0); **44.2 tok/s** measured on GTX 1060 6GB Mobile |
+| **Decode Speed (long / pos 2048, Q8@16K)** | **152.4 tok/s** on RTX 4070 Ti (v1.2.0); **42.0 tok/s** measured on GTX 1060 6GB Mobile |
+| **Prefill Speed (Q8@16K)** | **1,960-1,980 tok/s** (128 tok) / **2,160 tok/s** (2K tok) on RTX 4070 Ti (v1.2.0); **327 tok/s** (128 tok) / **359 tok/s** (2K tok) measured on GTX 1060 6GB Mobile |
 | **Batched vs token-by-token prefill** | Logits **bit-identical** in `FP16`, `Q8`, `Q4`; 1,100-token prompt (past the 1,024-token window) in chunks of 256, 8 and 1 (`Q8`/`Q4` also 7, 5 and 3, with K/V rows in RAM), and 150 tokens in chunks of 1–9, 100 and 256 |
 
 ---
@@ -162,7 +162,7 @@ python3 -m venv .venv-linux
 
 ## Project Layout
 
-- `src/n2_kernels.cu` — 93 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
+- `src/n2_kernels.cu` — 115 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture
 - `src/sampler.h` — picks the next token on the CPU; `src/copy_draft.h` — drafts copied from the conversation; tests: `src/test_sampler.cpp`, `src/test_copy_draft.cpp`
 - `src/n2_prefix_cache.h` — checkpoints in RAM and saved conversations; `src/state_store.h` — their files; tests: `src/test_prefix_cache.cpp` (needs the GPU), `src/test_state_store.cpp`
