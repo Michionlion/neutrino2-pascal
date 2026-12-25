@@ -211,6 +211,7 @@ struct Neutrino2Engine {
     float* h_embed_ring = nullptr;
     CUdeviceptr d_embed_ring = 0;    // the same memory as seen by kernels
     int embed_ring_idx = 0;
+    CUevent pace[2] = {};           // see forward_chunk
     uint32_t* h_argmax_id = nullptr;
     float* h_argmax_val = nullptr;
     std::vector<uint32_t> kv_tokens; // Exact tokens currently loaded in KV+sconv cache (enables prefix reuse!)
@@ -500,7 +501,10 @@ struct Neutrino2Engine {
         if (graph_body_exec)   { gpu.cu.cuGraphExecDestroy(graph_body_exec);   graph_body_exec = nullptr; }
     }
 
-    ~Neutrino2Engine() { destroy_graphs(); }
+    ~Neutrino2Engine() {
+        destroy_graphs();
+        for (CUevent e : pace) if (e) gpu.cu.cuEventDestroy_v2(e);
+    }
 
     void reset_cache() {
         tail.sync();            // a request that failed may have left copies running
@@ -613,7 +617,7 @@ struct Neutrino2Engine {
         auto& cu = gpu.cu;
         if (logits_cpu) cu.check(cu.cuMemcpyDtoHAsync_v2(logits_cpu, d_logits, VOCAB * sizeof(float), gpu.stream), "logits DtoH");
         else cu.check(cu.cuMemcpyDtoHAsync_v2(h_argmax_id, d_arg_out_id, sizeof(uint32_t), gpu.stream), "argmax DtoH");
-        cu.check(cu.cuStreamSynchronize(gpu.stream), "head sync");
+        gpu.wait(gpu.stream, "head sync");
     }
 
     // Emit the 100% static GPU kernel graph for 1 token (all 48 passes + optional LM head + argmax + d_pos++)
@@ -999,7 +1003,7 @@ struct Neutrino2Engine {
 
         if (out_logits_cpu) {
             cu.check(cu.cuMemcpyDtoHAsync_v2(out_logits_cpu, d_logits, VOCAB * sizeof(float), st), "logits DtoH");
-            cu.check(cu.cuStreamSynchronize(st), "logits sync");
+            gpu.wait(st, "logits sync");
             uint32_t best = 0;
             float bv = out_logits_cpu[0];
             for (int i = 1; i < VOCAB; ++i) {
@@ -1008,7 +1012,7 @@ struct Neutrino2Engine {
             return best;
         } else {
             cu.check(cu.cuMemcpyDtoHAsync_v2(h_argmax_id, d_arg_out_id, sizeof(uint32_t), st), "argmax DtoH");
-            cu.check(cu.cuStreamSynchronize(st), "argmax sync");
+            gpu.wait(st, "argmax sync");
             if (prof) prof->steps++;
             return *h_argmax_id;
         }
@@ -1125,6 +1129,13 @@ struct Neutrino2Engine {
         }
 
         for (int p = 0; p < NUM_PASSES; ++p) {
+            // Stay at most 16 passes ahead of the GPU. When its queue is full, the driver spins until there is room.
+            if (!small && p % 8 == 0) {
+                CUevent& e = pace[p / 8 % 2];
+                if (!e) cu.check(cu.cuEventCreate(&e, CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING), "pace event");
+                cu.check(cu.cuEventSynchronize(e), "pace");
+                cu.check(cu.cuEventRecord(e, st), "pace");
+            }
             int l = pass_layer[p];
             int lp = pass_loop_idx[p];
             const auto& L = W.layers[l];
@@ -1488,14 +1499,14 @@ struct Neutrino2Engine {
         head(T - 1);
         if (out_logits_cpu) {
             cu.check(cu.cuMemcpyDtoHAsync_v2(out_logits_cpu, d_logits, VOCAB * sizeof(float), st), "logits DtoH");
-            cu.check(cu.cuStreamSynchronize(st), "logits sync");
+            gpu.wait(st, "logits sync");
             uint32_t best = 0;
             float bv = out_logits_cpu[0];
             for (int i = 1; i < VOCAB; ++i) if (out_logits_cpu[i] > bv) { bv = out_logits_cpu[i]; best = (uint32_t)i; }
             return best;
         }
         cu.check(cu.cuMemcpyDtoHAsync_v2(h_argmax_id, d_arg_out_id, sizeof(uint32_t), st), "argmax DtoH");
-        cu.check(cu.cuStreamSynchronize(st), "argmax sync");
+        gpu.wait(st, "argmax sync");
         return *h_argmax_id;
     }
 
