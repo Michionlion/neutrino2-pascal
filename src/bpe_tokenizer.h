@@ -8,7 +8,11 @@
 #include <vector>
 #include <algorithm>
 #include <stdexcept>
+#include <array>
+#include <initializer_list>
+#include <iterator>
 #include "chat_format.h"
+#include "unicode_classes.h"
 
 // Fast zero-dependency C++20 ByteLevel BPE Tokenizer + Neutrino-2 Chat Template
 // Loads HuggingFace tokenizer.json (~26 MB) in ~150-250 ms with zero external libraries.
@@ -169,7 +173,7 @@ struct Neutrino2Tokenizer {
         size_t sz = (size_t)f.tellg();
         f.seekg(0);
         std::string buf(sz, '\0');
-        f.read(buf.data(), sz);
+        if (!f.read(buf.data(), (std::streamsize)sz)) throw std::runtime_error("Cannot read tokenizer.json: " + path);
         const char* d = buf.data();
 
         id_to_token.resize(200058);
@@ -223,7 +227,8 @@ struct Neutrino2Tokenizer {
         if (m_pos == std::string::npos) throw std::runtime_error("tokenizer.json missing model");
         size_t v_pos = buf.find("\"vocab\"", m_pos);
         if (v_pos == std::string::npos) throw std::runtime_error("tokenizer.json missing vocab");
-        size_t p = buf.find('{', v_pos) + 1;
+        size_t p = buf.find('{', v_pos);
+        if (p++ == std::string::npos) throw std::runtime_error("tokenizer.json: vocab is not an object");
         size_t vocab_count = 0;
         while (p < sz) {
             skip_ws(d, sz, p);
@@ -249,7 +254,8 @@ struct Neutrino2Tokenizer {
         // 3. Parse "merges" array (supports both ["a b", ...] and [["a","b"], ...])
         size_t mg_pos = buf.find("\"merges\"", p);
         if (mg_pos == std::string::npos) throw std::runtime_error("tokenizer.json missing merges");
-        p = buf.find('[', mg_pos) + 1;
+        p = buf.find('[', mg_pos);
+        if (p++ == std::string::npos) throw std::runtime_error("tokenizer.json: merges is not a list");
         merges.reserve(450000);
         uint32_t rank = 0;
         while (p < sz) {
@@ -290,141 +296,162 @@ struct Neutrino2Tokenizer {
                 rank++;
             }
         }
+        if (vocab_count < 199998 || merges.empty()) throw std::runtime_error("tokenizer.json is incomplete: " + path);
         if (!quiet) {
             printf("[tokenizer] Loaded %zu vocab + %zu special + %zu merges\n",
                    vocab_count, special_list.size(), merges.size());
         }
     }
 
-    // Fast pre-tokenizer matching Neutrino-2 / o200k exact split pattern (including CamelCase Upper*Lower+ split!)
-    static bool is_ascii_upper(unsigned char c) { return (c >= 'A' && c <= 'Z'); }
-    static bool is_ascii_lower(unsigned char c) { return (c >= 'a' && c <= 'z'); }
-    static bool is_ascii_alpha(unsigned char c) { return is_ascii_upper(c) || is_ascii_lower(c); }
-    static bool is_ascii_digit(unsigned char c) { return (c >= '0' && c <= '9'); }
-    static bool is_ascii_space(unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; }
-    static bool is_letter_byte(unsigned char c) { return is_ascii_alpha(c) || c >= 0x80; }
+    // Class of a character (see unicode_classes.h).
+    static CharClass char_class(uint32_t cp) {
+        static const std::array<uint8_t, 128> ascii = [] {
+            std::array<uint8_t, 128> t{};
+            for (uint32_t c = 0; c < 128; ++c) t[c] = lookup_class(c);
+            return t;
+        }();
+        return cp < 128 ? (CharClass)ascii[cp] : lookup_class(cp);
+    }
+    static CharClass lookup_class(uint32_t cp) {
+        const uint32_t* end = std::end(UNICODE_RUNS);
+        return (CharClass)(std::upper_bound(std::begin(UNICODE_RUNS), end, cp << 3 | 7u)[-1] & 7u);
+    }
 
+    // The "Split" regex of tokenizer.json, whose alternatives are tried in this order (\p{M} counts as a letter in
+    // words but not elsewhere):
+    //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    //   \p{N}{1,3}    ?[^\s\p{L}\p{N}]+[\r\n/]*    \s*[\r\n]+    \s+(?!\S)    \s+
     static void pretokenize_chunk(const std::string& text, std::vector<std::string>& out) {
-        size_t n = text.size(), i = 0;
-        while (i < n) {
-            unsigned char c = (unsigned char)text[i];
+        std::vector<uint8_t> cls;       // class and byte offset of every character
+        std::vector<uint32_t> at;
+        cls.reserve(text.size());
+        at.reserve(text.size() + 1);
+        for (size_t b = 0; b < text.size();) {
+            at.push_back((uint32_t)b);
+            const uint32_t cp = decode_utf8_at(text, b);
+            cls.push_back((uint8_t)char_class(cp));
+        }
+        const size_t n = cls.size();
+        at.push_back((uint32_t)text.size());
 
-            // 1. Newline run
-            if (c == '\r' || c == '\n') {
-                size_t start = i;
-                while (i < n && (text[i] == '\r' || text[i] == '\n')) i++;
-                out.push_back(text.substr(start, i - start));
-                continue;
-            }
-
-            // 2. Optional single non-letter/non-digit/non-newline prefix + Upper*Lower+ or Upper+Lower* + contraction
-            if (is_letter_byte(c) || (c != '\r' && c != '\n' && !is_ascii_digit(c) && i + 1 < n && is_letter_byte((unsigned char)text[i + 1]))) {
-                size_t start = i;
-                if (!is_letter_byte(c)) i++;
-                // Consume leading uppercase run, then lowercase/UTF-8 letter run (exact CamelCase split!)
-                while (i < n && is_ascii_upper((unsigned char)text[i])) i++;
-                while (i < n && (is_ascii_lower((unsigned char)text[i]) || (unsigned char)text[i] >= 0x80)) i++;
-                // Check English contractions: 's 't 're 've 'm 'll 'd (case-insensitive)
-                if (i + 1 < n && text[i] == '\'') {
-                    char c1 = (char)tolower((unsigned char)text[i + 1]);
-                    char c2 = (i + 2 < n) ? (char)tolower((unsigned char)text[i + 2]) : 0;
-                    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-                        i += 2;
-                    } else if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
-                        i += 3;
-                    }
+        auto is = [&](size_t i, std::initializer_list<CharClass> set) {
+            if (i < n) for (CharClass c : set) if (cls[i] == c) return true;
+            return false;
+        };
+        auto after_contraction = [&](size_t i) {
+            auto ch = [&](size_t k) { return k < n ? (char)tolower((unsigned char)text[at[k]]) : '\0'; };
+            if (ch(i) != '\'') return i;
+            const char a = ch(i + 1), b = ch(i + 2);
+            if (a == 's' || a == 't' || a == 'm' || a == 'd') return i + 2;
+            return ((a == 'r' || a == 'v') && b == 'e') || (a == 'l' && b == 'l') ? i + 3 : i;
+        };
+        // End of the word starting at i, or i if there is none.
+        auto word_end = [&](size_t i) {
+            const size_t first = is(i, { CH_OTHER, CH_SPACE, CH_MARK }) ? 1 : 0;
+            for (size_t prefix = first + 1; prefix-- > 0;) {
+                size_t j = i + prefix, caseless = 0;
+                for (; is(j, { CH_UPPER, CH_LETTER, CH_MARK }); ++j) if (cls[j] != CH_UPPER) caseless = j + 1;
+                if (is(j, { CH_LOWER })) {
+                    while (is(j, { CH_LOWER, CH_LETTER, CH_MARK })) ++j;
+                    return after_contraction(j);
                 }
-                out.push_back(text.substr(start, i - start));
-                continue;
+                if (caseless) return after_contraction(caseless);
             }
+            size_t j = i + first;
+            while (is(j, { CH_UPPER })) ++j;
+            return j > i + first ? after_contraction(j) : i;
+        };
 
-            // 3. Numbers: 1 to 3 digits
-            if (is_ascii_digit(c)) {
-                size_t start = i;
-                int cnt = 0;
-                while (i < n && is_ascii_digit((unsigned char)text[i]) && cnt < 3) { i++; cnt++; }
-                out.push_back(text.substr(start, i - start));
-                continue;
-            }
-
-            // 4. Optional single space + punctuation run (+ trailing \r\n/)
-            if ((!is_ascii_space(c)) || (c == ' ' && i + 1 < n && !is_ascii_space((unsigned char)text[i + 1]) && !is_letter_byte((unsigned char)text[i + 1]) && !is_ascii_digit((unsigned char)text[i + 1]))) {
-                size_t start = i;
-                if (c == ' ') i++;
-                while (i < n && !is_ascii_space((unsigned char)text[i]) && !is_letter_byte((unsigned char)text[i]) && !is_ascii_digit((unsigned char)text[i])) i++;
-                while (i < n && (text[i] == '\r' || text[i] == '\n' || text[i] == '/')) i++;
-                out.push_back(text.substr(start, i - start));
-                continue;
-            }
-
-            // 5. Whitespace run (if followed by newline, include newline; else leave last space for next word if >1)
-            {
-                size_t start = i;
-                while (i < n && is_ascii_space((unsigned char)text[i]) && text[i] != '\r' && text[i] != '\n') i++;
-                if (i < n && (text[i] == '\r' || text[i] == '\n')) {
-                    while (i < n && (text[i] == '\r' || text[i] == '\n')) i++;
-                } else if (i - start > 1 && i < n) {
-                    i--; // trailing space attaches to next word
+        for (size_t i = 0, j; i < n; i = j) {
+            j = word_end(i);
+            if (j == i) while (j < i + 3 && is(j, { CH_DIGIT })) ++j;
+            if (j == i) {
+                size_t k = i + (text[at[i]] == ' ' ? 1 : 0);
+                const size_t start = k;
+                while (is(k, { CH_OTHER, CH_MARK })) ++k;
+                if (k > start) {
+                    while (is(k, { CH_NEWLINE }) || (k < n && text[at[k]] == '/')) ++k;
+                    j = k;
                 }
-                out.push_back(text.substr(start, i - start));
             }
+            if (j == i) {
+                size_t newline = 0;
+                for (; is(j, { CH_SPACE, CH_NEWLINE }); ++j) if (cls[j] == CH_NEWLINE) newline = j + 1;
+                if (newline) j = newline;
+                else if (j < n && j - i > 1) --j;       // the last space belongs to the next word
+            }
+            out.push_back(text.substr(at[i], at[j] - at[i]));
         }
     }
 
+    // Merges the lowest-ranked adjacent pair until none is left (the leftmost one among equals), in O(n log n).
     void bpe_encode_piece(const std::string& piece, std::vector<uint32_t>& out) const {
         if (piece.empty()) return;
-        std::vector<uint32_t> syms;
+        std::string key;
+        for (unsigned char b : piece) key += byte_to_utf8[b];
+        // tokenizer.json sets ignore_merges: a piece that is a token itself is that token, whatever merging would give.
+        if (auto whole = token_to_id.find(key); whole != token_to_id.end()) { out.push_back(whole->second); return; }
+
+        struct Sym { uint32_t id; int prev, next; };
+        struct Pair { uint32_t rank; int pos; uint32_t left, right, merged; };
+        std::vector<Sym> syms;
         syms.reserve(piece.size());
         for (unsigned char b : piece) {
             auto it = token_to_id.find(byte_to_utf8[b]);
-            if (it != token_to_id.end()) syms.push_back(it->second);
+            if (it != token_to_id.end()) syms.push_back({ it->second, (int)syms.size() - 1, (int)syms.size() + 1 });
         }
-        while (syms.size() >= 2) {
-            uint32_t best_rank = 0xFFFFFFFFu;
-            uint32_t best_merged = 0;
-            size_t best_pos = std::string::npos;
-            for (size_t i = 0; i + 1 < syms.size(); ++i) {
-                uint64_t key = ((uint64_t)syms[i] << 32) | (uint64_t)syms[i + 1];
-                auto it = merges.find(key);
-                if (it != merges.end() && it->second.first < best_rank) {
-                    best_rank = it->second.first;
-                    best_merged = it->second.second;
-                    best_pos = i;
-                }
-            }
-            if (best_pos == std::string::npos) break;
-            syms[best_pos] = best_merged;
-            syms.erase(syms.begin() + (ptrdiff_t)best_pos + 1);
+        if (syms.empty()) return;
+        syms.back().next = -1;
+        auto later = [](const Pair& a, const Pair& b) { return a.rank != b.rank ? a.rank > b.rank : a.pos > b.pos; };
+        std::vector<Pair> heap;
+        auto add = [&](int a) {
+            const int b = a < 0 ? -1 : syms[a].next;
+            if (b < 0) return;
+            auto it = merges.find(((uint64_t)syms[a].id << 32) | (uint64_t)syms[b].id);
+            if (it == merges.end()) return;
+            heap.push_back({ it->second.first, a, syms[a].id, syms[b].id, it->second.second });
+            std::push_heap(heap.begin(), heap.end(), later);
+        };
+        constexpr uint32_t GONE = 0xFFFFFFFFu;
+        for (int a = 0; a + 1 < (int)syms.size(); ++a) add(a);
+        while (!heap.empty()) {
+            std::pop_heap(heap.begin(), heap.end(), later);
+            const Pair p = heap.back();
+            heap.pop_back();
+            const int b = syms[p.pos].next;
+            if (syms[p.pos].id != p.left || b < 0 || syms[b].id != p.right) continue;     // one side was merged meanwhile
+            syms[p.pos].id = p.merged;
+            syms[p.pos].next = syms[b].next;
+            if (syms[b].next >= 0) syms[syms[b].next].prev = p.pos;
+            syms[b].id = GONE;
+            add(syms[p.pos].prev);
+            add(p.pos);
         }
-        for (uint32_t id : syms) out.push_back(id);
+        for (int a = 0; a >= 0; a = syms[a].next) out.push_back(syms[a].id);
     }
 
+    // Text that spells a special token becomes that token, unless chat::literal() marked it as plain text.
     std::vector<uint32_t> encode(const std::string& text) const {
         std::vector<uint32_t> out;
-        size_t pos = 0, n = text.size();
-        while (pos < n) {
-            // Check for any special token at current position
-            if (text[pos] == '<' && pos + 2 < n && text[pos + 1] == '|') {
-                bool matched = false;
-                for (const auto& sp : special_list) {
-                    if (pos + sp.first.size() <= n && memcmp(text.data() + pos, sp.first.data(), sp.first.size()) == 0) {
-                        out.push_back(sp.second);
-                        pos += sp.first.size();
-                        matched = true;
-                        break;
-                    }
-                }
-                if (matched) continue;
-            }
-            // Find next "<|" special token boundary
-            size_t next_sp = text.find("<|", pos);
-            if (next_sp == pos) next_sp = text.find("<|", pos + 2);
-            size_t end = (next_sp == std::string::npos) ? n : next_sp;
-            std::vector<std::string> pieces;
-            pretokenize_chunk(text.substr(pos, end - pos), pieces);
+        std::vector<std::string> pieces;
+        auto encode_plain = [&](size_t from, size_t to) {
+            std::string part = text.substr(from, to - from);
+            std::erase(part, chat::LITERAL_MARK);
+            pieces.clear();
+            pretokenize_chunk(part, pieces);
             for (const auto& pc : pieces) bpe_encode_piece(pc, out);
-            pos = end;
+        };
+        size_t done = 0;
+        for (size_t p = text.find("<|"); p != std::string::npos; p = text.find("<|", p)) {
+            auto sp = std::find_if(special_list.begin(), special_list.end(),
+                                   [&](const auto& s) { return text.compare(p, s.first.size(), s.first) == 0; });
+            if (sp == special_list.end()) { p += 2; continue; }
+            encode_plain(done, p);
+            out.push_back(sp->second);
+            done = p += sp->first.size();
         }
+        encode_plain(done, text.size());
         return out;
     }
 
