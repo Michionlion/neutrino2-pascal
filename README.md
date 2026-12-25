@@ -12,7 +12,7 @@ A zero-dependency native **Windows & Linux** CUDA inference engine for **[Fermio
 ### Windows x64
 1. Download **`neutrino2-pascal-gtx1060-win64.zip`** (~4.5 MiB) from the [latest GitHub Release](https://github.com/jan-bures/neutrino2-pascal/releases/latest).
 2. Extract anywhere (e.g., `C:\Neutrino2\`).
-3. Double-click **`Start-Neutrino2.bat`** (`Q8_0@16K`, ~4.73 GiB VRAM) or **`Start-Neutrino2-32K.bat`** (`Q4_0@32K`, ~4.75 GiB VRAM).
+3. Double-click **`Start-Neutrino2.bat`** (`Q8_0@16K`, ~4.95 GiB VRAM) or **`Start-Neutrino2-32K.bat`** (`Q4_0@32K`, ~4.97 GiB VRAM).
    - **No CUDA Toolkit**, **no Python**, and **no VC++ Redistributable** required (statically linked `/MT`; dynamically loads `nvcuda.dll` from your GeForce driver).
 
 ### Linux x64 (glibc >= 2.35 — Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch, WSL2)
@@ -28,8 +28,8 @@ A zero-dependency native **Windows & Linux** CUDA inference engine for **[Fermio
 On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.weights` (4.51 GiB, resumable) directly from HuggingFace into `models/`, then open **`http://127.0.0.1:8080/`** (Web Chat UI + OpenAI API at `/v1/chat/completions`).
 
 ### Included Launchers
-- **`Start-Neutrino2.bat` / `start-neutrino2.sh`** — Web Chat UI + OpenAI API (`Q8_0` INT8 KV cache @ 16K context, **4,844 MiB VRAM**)
-- **`Start-Neutrino2-32K.bat` / `start-neutrino2-32k.sh`** — Long-context mode (`Q4_0` per-32-group INT4 KV cache @ 32K context, **4,868 MiB VRAM**)
+- **`Start-Neutrino2.bat` / `start-neutrino2.sh`** — Web Chat UI + OpenAI API (`Q8_0` INT8 KV cache @ 16K context, **5,065 MiB VRAM**)
+- **`Start-Neutrino2-32K.bat` / `start-neutrino2-32k.sh`** — Long-context mode (`Q4_0` per-32-group INT4 KV cache @ 32K context, **5,088 MiB VRAM**)
 - **`Start-CLI.bat` / `start-cli.sh`** — Streaming terminal chat (`/think none|low|medium|high`, `/clear`, `/stats`, `/quit`)
 - **`Benchmark-My-GPU.bat` / `benchmark-my-gpu.sh`** — Measures prefill, short/long-context decode speed, and VRAM on your GPU
 
@@ -42,11 +42,16 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
   - GPU weights = `4,492.4 MiB` (`3,901 MiB` Trellis MoE + `441 MiB` NF4/NF5 attention + `150 MiB` 4-tier LM head)
   - Automatic pinned-host overflow (`cuMemHostAlloc` with `DEVICEMAP`) for cold MoE layers if free VRAM is tighter than usual
 - **Zero FP16 Arithmetic:** Pascal throttles FP16 ALU to 1/64 speed; FP16 is used strictly for storage via full-speed `cvt.f32.f16`.
-- **0 Bytes Register Spills Across All 25 `sm_61` Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64` (`1.28 MiB` native CUBIN + `1.23 MiB` `compute_61` PTX embedded directly inside `neutrino2.exe`).
+- **0 Bytes Register Spills in the 25 Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Of the 15 prefill kernels, 7 trade registers (80–150) for less memory traffic, and the 4 dense ones spill 24–144 bytes, which measured faster than any spill-free variant (`2.6 MiB` native CUBIN + `2.8 MiB` `compute_61` PTX embedded directly inside `neutrino2.exe`).
 - **Full-Speed Pascal `__dp4a` INT8 Trellis MoE & LM-Head:** Hadamard-rotated (`r51`) activations are warp-quantized to `int8x4` in shared memory with exact carry-free bytewise sign negation (`__dp4a(rp ^ flip, xq)` + `__dp4a(add1, xq)`).
 - **Zero-Bank-Conflict `__shfl_sync` Register LUTs:** Eliminates constant-cache serialization for `NF3` / `NF4` / `NF5` weight dequantization (`2.9x–3.3x` faster attention & O-projections).
 - **CUDA Graphs (`cuGraphLaunch`):** Device-side `d_pos` captures all 48 looped passes + 4-tier LM head + argmax into a single GPU submission, eliminating ~960 Windows WDDM kernel launches per token.
 - **3:1 GQA-Shared Split-K FlashDecoding:** Reads each K/V head once across all 3 query heads (3× less KV bandwidth) and parallelizes sequence length 16× across SMs (**3.0× faster** at 2K+ context).
+- **Batched Prefill (`--prefill-chunk`, default 256 tokens per pass):** prompts run through all 48 passes in chunks, and the logits are **bit-identical** to a token-by-token prefill.
+  - *Dense projections:* on Pascal a 128-bit global load that every lane shares costs ~10 SM cycles per warp, an FMA ~0.3. Each thread therefore computes 4 rows x 8 tokens from inputs staged in shared memory, so one load feeds 16 FMAs.
+  - *MoE:* the chunk's (token, expert) pairs are grouped by expert. Each trellis-coded row is decoded once for up to 16 tokens, and the sign is folded into the decoded bytes, which leaves one `__dp4a` per token instead of two.
+  - *Attention (Q8/Q4 KV):* 16 consecutive positions x 3 query heads share each decoded key and value.
+  - The chunk buffers take ~0.86 MiB per token. The chunk is halved automatically when they would push weights out of VRAM.
 - **Multi-Turn Prefix KV Cache Reuse** + native zero-dependency C++20 ByteLevel BPE tokenizer (exact token-ID parity with HuggingFace `tokenizers`).
 
 ---
@@ -57,25 +62,33 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 | Mode | Context | Peak VRAM | `T=0` Oracle Parity (`hello`, `capital`, `code`) | RTX 4070 Ti Decode | Est. GTX 1060 6GB (192 GB/s) |
 |---|---:|---:|---|---:|---:|
-| `FP16` | 4,096 | 4,785 MiB | **30 / 30 exact** | ~118–133 tok/s | ~45–50 tok/s |
-| `Q8_0` (`__dp4a`, default) | 16,384 | 4,844 MiB | **30 / 30 exact** | ~90–130 tok/s (pos 128)<br>73.5 tok/s (pos 2048) | ~34–49 tok/s (pos 128)<br>~28.0 tok/s (pos 2048) |
-| `Q4_0` (per-32-group `__dp4a`) | 32,768 | 4,868 MiB | **30 / 30 exact** | ~80–120 tok/s (pos 128)<br>62.8 tok/s (pos 2048) | ~30–46 tok/s (pos 128)<br>~24.0 tok/s (pos 2048) |
+| `FP16` | 4,096 | 5,006 MiB | **30 / 30 exact** | ~118–133 tok/s | ~45–50 tok/s |
+| `Q8_0` (`__dp4a`, default) | 16,384 | 5,065 MiB | **30 / 30 exact** | ~90–130 tok/s (pos 128)<br>73.5 tok/s (pos 2048) | ~34–49 tok/s (pos 128)<br>~28.0 tok/s (pos 2048) |
+| `Q4_0` (per-32-group `__dp4a`) | 32,768 | 5,088 MiB | **30 / 30 exact** | ~80–120 tok/s (pos 128)<br>62.8 tok/s (pos 2048) | ~30–46 tok/s (pos 128)<br>~24.0 tok/s (pos 2048) |
 
-- **Prefill (128 tok, Q8@16K):** `128.0 tok/s` on RTX 4070 Ti (~49 tok/s est. on GTX 1060 6GB)
+- **Batched prefill, measured on a real GTX 1060 6GB** (`sm_61`, driver 580, Linux, `--bench`):
+
+| Mode | Prefill, 128 tok | Prefill, 2K tok | Token-by-token prefill (`--prefill-chunk 1`) | Decode (pos 128 / 2048) |
+|---|---:|---:|---:|---:|
+| `Q8_0@16K` | 208 tok/s | 204 tok/s | ~29 tok/s | 27.5 / 26.0 tok/s |
+| `Q4_0@32K` | 208 tok/s | 199 tok/s | ~29 tok/s | 27.5 / 25.9 tok/s |
+
+An 18,467-token prompt at `--kv q4 --ctx 65536` (5,408 MiB) reached its first token in 116 s (160 tok/s). Peak VRAM above includes 221 MiB of prefill buffers, which `--prefill-chunk 1` gives back.
 
 ### End-to-End Verification Checklist
 
 | Check | Result |
 |---|---|
 | **`T=0` Parity vs Official Fermion CUDA Oracle** | **90 / 90 exact tokens** on **both Windows & Linux/WSL2** (`hello`, `capital`, `code` across `FP16@4K` 30/30, `Q8@16K` 30/30, `Q4@32K` 30/30) |
-| **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** across all 25 compiled `sm_61` kernels (`<= 64` regs/thread) |
+| **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** in the 25 decode kernels (`<= 64` regs/thread); 4 of the 15 prefill kernels spill 24–144 bytes |
 | **C++ BPE Tokenizer vs HuggingFace `tokenizers`** | **5 / 5 exact token-ID match** (prose, CamelCase code, contractions, special tokens, chat template) |
 | **Windows DLL Audit (`dumpbin /dependents`)** | **5 Windows OS DLLs only** (`WS2_32.dll`, `WINHTTP.dll`, `bcrypt.dll`, `SHELL32.dll`, `KERNEL32.dll`; loads `nvcuda.dll` dynamically) |
 | **Linux Shared Lib Audit (`ldd`)** | **2 glibc libs only** (`libc.so.6`, `libm.so.6`; statically links `libstdc++`/`libgcc`; loads `libcuda.so.1` dynamically) |
 | **Live `--prompt` & HTTP/SSE OpenAI Server E2E** | Passed on **Windows & Linux/WSL2** (`GET /`, `/health`, `/v1/models`, non-streaming JSON `17*23 -> 391`, multi-turn SSE `+9 -> 400` in `202–240 ms` TTFT via prefix KV reuse, built-in SHA-256 verified) |
 | **Decode Speed (short / pos 128, Q8@16K)** | **112.5 tok/s** Linux / **~90–130 tok/s** Windows on RTX 4070 Ti (**~34–49 tok/s** est. on GTX 1060 6GB Mobile) |
 | **Decode Speed (long / pos 2048, Q8@16K)** | **74.0 tok/s** Linux / **73.5 tok/s** Windows on RTX 4070 Ti (**~28.0 tok/s** est. on GTX 1060 6GB Mobile, 3.0× over pre-Split-K) |
-| **Prefill Speed (128 tok, Q8@16K)** | **114–128 tok/s** on RTX 4070 Ti (**~43–49 tok/s** est. on GTX 1060 6GB Mobile) |
+| **Prefill Speed (128 tok, Q8@16K)** | **208 tok/s** measured on GTX 1060 6GB with batched prefill. Before it: 114–128 tok/s on RTX 4070 Ti |
+| **Batched vs token-by-token prefill** | Logits **bit-identical** (max diff 0) and the same greedy continuation in `FP16`, `Q8`, `Q4`; 1,100-token prompt (past the 1,024-token window), chunk 256, plus unaligned chunks of 100 and 37 in `Q8`/`Q4` |
 
 ---
 
@@ -118,7 +131,7 @@ python3 -m venv .venv-linux
 
 ## Project Layout
 
-- `src/n2_kernels.cu` — 25 Pascal `sm_61` CUDA kernels
+- `src/n2_kernels.cu` — 40 Pascal `sm_61` CUDA kernels (25 for decode, 15 for batched prefill)
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture, prefix KV reuse
 - `src/fv51_weights.h` — `FV51MAC1` parser, CPU 4-tier embeddings, VRAM budget + pinned-host spillover
 - `src/cuda_drv.h` — Dynamic `nvcuda.dll` Driver API loader & VRAM cap allocator
@@ -130,5 +143,6 @@ python3 -m venv .venv-linux
 - `src/http_server.h` — Native WinSock2 HTTP/SSE OpenAI API server + embedded Web Chat UI
 - `src/main.cpp` — CLI, interactive chat, benchmark, and server entrypoint
 - `tools/chat_golden.py`, `src/test_chat_format.cpp` — template golden tests; `tools/api_test.py` — end-to-end server checks
+- `src/test_parity.cpp` — oracle parity and stage profile; `--compare --chunk 256,64` checks that chunked prefill is bit-identical to token-by-token
 - `tools/build.py` — NVRTC + `ptxas -arch=sm_61` register/spill audit + static `/MT` MSVC build script
 - `launchers/` — Double-click Windows `.bat` launchers
