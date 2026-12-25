@@ -28,6 +28,7 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <mutex>
 #include <random>
 #include <sstream>
@@ -366,7 +367,7 @@ struct HttpServer {
             close_net_socket(cs); return;
         }
         if (method == "GET" && path == "/health") {
-            const char* kvl = (eng.kv_mode == KV_FP16) ? "fp16" : (eng.kv_mode == KV_Q8 ? "q8" : "q4");
+            const char* kvl = kv_mode_name(eng.kv_mode);
             char j[512];
             snprintf(j, sizeof(j),
                 "{\"status\":\"ok\",\"model\":\"neutrino-2\",\"gpu\":\"%s\",\"sm\":\"sm_%d%d\","
@@ -387,7 +388,18 @@ struct HttpServer {
             close_net_socket(cs); return;
         }
         if (method == "POST" && path == "/v1/chat/completions") {
-            handle_chat_completion(cs, body);
+            bool response_started = false;      // the SSE headers are out: an error can only be reported as an event
+            try {
+                handle_chat_completion(cs, body, response_started);
+            } catch (const std::exception& e) {
+                fprintf(stderr, "[server] request failed: %s\n", e.what());
+                if (response_started) {
+                    const std::string ev = "data: {\"error\":{\"message\":" + json::quote(e.what()) + ",\"type\":\"server_error\"}}\n\n";
+                    send_all(cs, ev.data(), ev.size());
+                } else {
+                    send_error(cs, "500 Internal Server Error", e.what(), "server_error");
+                }
+            }
             close_net_socket(cs); return;
         }
 
@@ -395,7 +407,7 @@ struct HttpServer {
         close_net_socket(cs);
     }
 
-    void handle_chat_completion(NetSocket cs, const std::string& body) {
+    void handle_chat_completion(NetSocket cs, const std::string& body, bool& response_started) {
         // ---- Parse and validate the request (before taking the engine lock) ----
         json::Value req;
         try {
@@ -463,6 +475,12 @@ struct HttpServer {
         int max_tokens = (max_tok_d > 0) ? (int)std::min<double>(max_tok_d, room) : room;
 
         std::lock_guard<std::mutex> lock(mu);
+        eng.gpu.make_current();
+        // If the engine throws below, the next request must start from an empty cache.
+        struct DropCacheOnError {
+            Neutrino2Engine& e; int before = std::uncaught_exceptions();
+            ~DropCacheOnError() { if (std::uncaught_exceptions() > before) e.kv_tokens.clear(); }
+        } drop_cache_on_error{ eng };
 
         std::mt19937_64 idrng((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count());
         const std::string resp_id = "chatcmpl-" + random_hex(idrng, 24);
@@ -481,6 +499,7 @@ struct HttpServer {
                 "Cache-Control: no-cache\r\n"
                 "Access-Control-Allow-Origin: *\r\n"
                 "Connection: close\r\n\r\n";
+            response_started = true;
             send_event(hdr);
             send_event(chunk_head + "{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n");
         }

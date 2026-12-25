@@ -682,9 +682,18 @@ extern "C" __global__ void n2_attn_qkv_uber(
     }
 }
 
+// Q4 stores each 32-value group's scale as an 8-bit float (4-bit exponent, 4-bit mantissa, 2^-10 .. 2^6), so a value costs 4.25 bits
+// instead of the 5 it takes with a 32-bit scale. The 4-bit codes are computed from the rounded scale.
+#define N2_SC8_BIAS ((127 - 10) << 4)
+__device__ __forceinline__ float sc8_decode(uint32_t c) { return __int_as_float((int)((c << 19) + ((uint32_t)N2_SC8_BIAS << 19))); }
+__device__ __forceinline__ uint32_t sc8_encode(float s) { return (uint32_t)max(0, min(255, ((__float_as_int(s) + 0x40000) >> 19) - N2_SC8_BIAS)); }
+__device__ __forceinline__ float sc8_load(const float* __restrict__ sc, size_t row, int group) {
+    return sc8_decode((uint32_t)__ldg(reinterpret_cast<const uint8_t*>(sc) + row * 4 + group));
+}
+
 // ============================================================================
 // 7. Q/REL/SINK Prep + K/V Short-Conv (static or dynamic) + L2-Clip/V-Norm + KV Store
-//    Supports KV modes: 0 = FP16, 1 = Q8_0 (int8 + fp32 scale per head-tok), 2 = Q4_0 (int4 + fp32 scale)
+//    Supports KV modes: 0 = FP16, 1 = Q8_0 (int8 + fp32 scale per head-tok), 2 = Q4_0 (int4 + 8-bit float scale per 32)
 //    Note: Runs sequentially per token for short-conv state update (or single token B=1).
 //    Grid: (40, 1, 1), Block: (128, 1, 1)
 //      block 0..23  : Q head h (clip + log_scale), REL head h (clip + log_scale + bias[1024]), SINK head h
@@ -893,15 +902,15 @@ extern "C" __global__ void n2_kv_qkv_prep_1tok(
         if (tid == 0) (is_v ? v_cache_sc : k_cache_sc)[row_idx] = scale;
     } else {
         // Q4_0 per-32-group symmetric (4 scales per 128-dim head: wid = tid >> 5 is the group 0..3!)
-        // Zero cross-warp sync needed, +5 dB SNR over per-128 Q4, only +12 MiB at 32K context!
+        // Zero cross-warp sync needed, +5 dB SNR over per-128 Q4!
         float amax = fabsf(final_v);
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 16));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 8));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-        float scale = (amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 1.0f;
-        float inv_s = (amax > 1e-12f) ? (7.0f / amax) : 0.0f;
+        const uint32_t sc = sc8_encode(amax * (1.0f / 7.0f));
+        const float inv_s = 1.0f / sc8_decode(sc);
         int q = __float2int_rn(final_v * inv_s);
         q = max(-7, min(7, q)) + 8; // bias to [1..15]
         __shared__ uint8_t s_q4[128];
@@ -911,7 +920,7 @@ extern "C" __global__ void n2_kv_qkv_prep_1tok(
             uint8_t* dst = reinterpret_cast<uint8_t*>(is_v ? v_cache : k_cache) + row_idx * 64;
             dst[tid] = (uint8_t)((s_q4[tid * 2] & 15u) | ((s_q4[tid * 2 + 1] & 15u) << 4));
         }
-        if (lane == 0) (is_v ? v_cache_sc : k_cache_sc)[row_idx * 4 + wid] = scale;
+        if (lane == 0) reinterpret_cast<uint8_t*>(is_v ? v_cache_sc : k_cache_sc)[row_idx * 4 + wid] = (uint8_t)sc;
     }
 }
 
@@ -924,11 +933,13 @@ extern "C" __global__ void n2_kv_qkv_prep_1tok(
 //    Stage 2: Grid (24 Q heads, 1, 1), Block (128, 1, 1)
 //      - Exact log-sum-exp combine of 16 splits + sink logit + sigmoid(ogate) + o_signs + FWHT128.
 // ============================================================================
-extern "C" __global__ void n2_gqa_splitk_stage1(
+// TAIL: positions from vram_rows on are read from the k_tail/v_tail arrays (also indexed by position).
+template <bool TAIL>
+__device__ __forceinline__ void gqa_splitk_stage1(
     const float* __restrict__ q_ready,      // [24, 128]
     const void* __restrict__ k_cache,       // [cap, 8, 128] (fp16/int8) or [cap, 8, 64] (q4)
     const void* __restrict__ v_cache,
-    const float* __restrict__ k_cache_sc,   // [cap, 8] (q8) or [cap, 8, 4] (q4)
+    const float* __restrict__ k_cache_sc,   // [cap, 8] (q8) or [cap, 8, 4] 8-bit codes (q4)
     const float* __restrict__ v_cache_sc,
     const float* __restrict__ rel_bias,     // [24, 1024]
     float* __restrict__ part_out,           // [24, 16, 128]
@@ -937,7 +948,9 @@ extern "C" __global__ void n2_gqa_splitk_stage1(
     const int* __restrict__ d_pos_ptr,      // device-side pos
     int window,                             // 1024 if sliding, 0 if full
     int kv_cap,                             // 1024 if sliding, max_seq if full
-    int kv_mode                             // 0=fp16, 1=q8, 2=q4
+    int kv_mode,                            // 0=fp16, 1=q8, 2=q4
+    const void* __restrict__ k_tail, const void* __restrict__ v_tail,
+    const float* __restrict__ k_tail_sc, const float* __restrict__ v_tail_sc, int vram_rows
 ) {
     const int kh = blockIdx.x;  // 0..7
     const int sp = blockIdx.y;  // 0..15
@@ -1017,10 +1030,13 @@ extern "C" __global__ void n2_gqa_splitk_stage1(
             int t = t0 + k_off;
             int slot = (window > 0) ? (t & (kv_cap - 1)) : t;
             size_t row = (size_t)slot * 8 + kh;
+            const bool tl = TAIL && t >= vram_rows;
+            const void* kc = tl ? k_tail : k_cache;
+            const float* kcs = tl ? k_tail_sc : k_cache_sc;
             float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
 
             if (kv_mode == 0) {
-                const uint2* kp = reinterpret_cast<const uint2*>(k_cache) + row * 32;
+                const uint2* kp = reinterpret_cast<const uint2*>(kc) + row * 32;
                 uint2 kv4 = __ldg(kp + lane);
                 float k0 = h2f(kv4.x & 0xFFFFu), k1 = h2f(kv4.x >> 16);
                 float k2 = h2f(kv4.y & 0xFFFFu), k3 = h2f(kv4.y >> 16);
@@ -1029,7 +1045,7 @@ extern "C" __global__ void n2_gqa_splitk_stage1(
                 d1 = warp_sum(__fmaf_rn(k0, q1.x, __fmaf_rn(k1, q1.y, __fmaf_rn(k2, q1.z, k3 * q1.w)))) * inv_sqrt_d;
                 d2 = warp_sum(__fmaf_rn(k0, q2.x, __fmaf_rn(k1, q2.y, __fmaf_rn(k2, q2.z, k3 * q2.w)))) * inv_sqrt_d;
             } else if (kv_mode == 1) {
-                const int32_t* kp = reinterpret_cast<const int32_t*>(k_cache) + row * 32;
+                const int32_t* kp = reinterpret_cast<const int32_t*>(kc) + row * 32;
                 int32_t k4 = __ldg(kp + lane);
                 int i0 = __dp4a(k4, sq0_i32[lane], 0);
                 int i1 = __dp4a(k4, sq1_i32[lane], 0);
@@ -1040,12 +1056,12 @@ extern "C" __global__ void n2_gqa_splitk_stage1(
                     i1 += __shfl_down_sync(0xFFFFFFFFu, i1, m);
                     i2 += __shfl_down_sync(0xFFFFFFFFu, i2, m);
                 }
-                float ksc = __ldg(k_cache_sc + row) * inv_sqrt_d;
+                float ksc = __ldg(kcs + row) * inv_sqrt_d;
                 d0 = (float)i0 * (s_qsc[0] * ksc);
                 d1 = (float)i1 * (s_qsc[1] * ksc);
                 d2 = (float)i2 * (s_qsc[2] * ksc);
             } else {
-                const uint16_t* kp = reinterpret_cast<const uint16_t*>(k_cache) + row * 32;
+                const uint16_t* kp = reinterpret_cast<const uint16_t*>(kc) + row * 32;
                 uint32_t p = (uint32_t)__ldg(kp + lane);
                 int32_t k4 = ((uint8_t)(int8_t)((p & 15u) - 8))
                            | (((uint32_t)(uint8_t)(int8_t)(((p >> 4) & 15u) - 8)) << 8)
@@ -1060,7 +1076,7 @@ extern "C" __global__ void n2_gqa_splitk_stage1(
                     i1 += __shfl_down_sync(0xFFFFFFFFu, i1, m);
                     i2 += __shfl_down_sync(0xFFFFFFFFu, i2, m);
                 }
-                float gsc = ((lane & 7) == 0) ? __ldg(k_cache_sc + row * 4 + (lane >> 3)) : 0.0f;
+                float gsc = ((lane & 7) == 0) ? sc8_load(kcs, row, lane >> 3) : 0.0f;
                 float g0 = (float)i0 * gsc, g1 = (float)i1 * gsc, g2 = (float)i2 * gsc;
                 g0 += __shfl_down_sync(0xFFFFFFFFu, g0, 16); g0 += __shfl_down_sync(0xFFFFFFFFu, g0, 8);
                 g1 += __shfl_down_sync(0xFFFFFFFFu, g1, 16); g1 += __shfl_down_sync(0xFFFFFFFFu, g1, 8);
@@ -1123,17 +1139,19 @@ extern "C" __global__ void n2_gqa_splitk_stage1(
             }
         } else if (kv_mode == 1) {
             const int8_t* vbase = reinterpret_cast<const int8_t*>(v_cache);
+            const int8_t* vtail = reinterpret_cast<const int8_t*>(v_tail);
             for (int i = 0; i < tile_n; ++i) {
                 int t = t0 + i;
                 int slot = (window > 0) ? (t & (kv_cap - 1)) : t;
                 size_t row = (size_t)slot * 8 + kh;
-                float vv = (float)__ldg(vbase + row * 128 + tid) * __ldg(v_cache_sc + row);
+                float vv = (float)__ldg((TAIL && t >= vram_rows ? vtail : vbase) + row * 128 + tid) * __ldg((TAIL && t >= vram_rows ? v_tail_sc : v_cache_sc) + row);
                 r_out[0] = __fmaf_rn(s_probs[0][i], vv, r_out[0]);
                 r_out[1] = __fmaf_rn(s_probs[1][i], vv, r_out[1]);
                 r_out[2] = __fmaf_rn(s_probs[2][i], vv, r_out[2]);
             }
         } else {
             const uint8_t* vbase = reinterpret_cast<const uint8_t*>(v_cache);
+            const uint8_t* vtail = reinterpret_cast<const uint8_t*>(v_tail);
             int byte_idx = tid >> 1;
             int hi_nib = tid & 1;
             int grp = tid >> 5;
@@ -1141,9 +1159,9 @@ extern "C" __global__ void n2_gqa_splitk_stage1(
                 int t = t0 + i;
                 int slot = (window > 0) ? (t & (kv_cap - 1)) : t;
                 size_t row = (size_t)slot * 8 + kh;
-                uint8_t b = __ldg(vbase + row * 64 + byte_idx);
+                uint8_t b = __ldg((TAIL && t >= vram_rows ? vtail : vbase) + row * 64 + byte_idx);
                 int q = hi_nib ? ((b >> 4) & 15) : (b & 15);
-                float vv = (float)(q - 8) * __ldg(v_cache_sc + row * 4 + grp);
+                float vv = (float)(q - 8) * sc8_load(TAIL && t >= vram_rows ? v_tail_sc : v_cache_sc, row, grp);
                 r_out[0] = __fmaf_rn(s_probs[0][i], vv, r_out[0]);
                 r_out[1] = __fmaf_rn(s_probs[1][i], vv, r_out[1]);
                 r_out[2] = __fmaf_rn(s_probs[2][i], vv, r_out[2]);
@@ -1161,6 +1179,23 @@ extern "C" __global__ void n2_gqa_splitk_stage1(
             part_l[h * 16 + sp] = r_den[qg];
         }
     }
+}
+extern "C" __global__ void n2_gqa_splitk_stage1(
+    const float* __restrict__ q_ready, const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+    const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc, const float* __restrict__ rel_bias,
+    float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l, const int* __restrict__ d_pos_ptr, int window, int kv_cap, int kv_mode
+) {
+    gqa_splitk_stage1<false>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, rel_bias, part_out, part_m, part_l, d_pos_ptr, window, kv_cap, kv_mode,
+                             nullptr, nullptr, nullptr, nullptr, 0);
+}
+extern "C" __global__ void n2_gqa_splitk_stage1_tail(
+    const float* __restrict__ q_ready, const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+    const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc, const float* __restrict__ rel_bias,
+    float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l, const int* __restrict__ d_pos_ptr, int window, int kv_cap, int kv_mode,
+    const void* __restrict__ k_tail, const void* __restrict__ v_tail, const float* __restrict__ k_tail_sc, const float* __restrict__ v_tail_sc, int vram_rows
+) {
+    gqa_splitk_stage1<true>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, rel_bias, part_out, part_m, part_l, d_pos_ptr, window, kv_cap, kv_mode,
+                            k_tail, v_tail, k_tail_sc, v_tail_sc, vram_rows);
 }
 
 extern "C" __global__ void n2_gqa_splitk_reduce_ogate_fwht128(
@@ -2206,7 +2241,7 @@ extern "C" __global__ void n2_kv_qkv_prep_chunk(
     float* __restrict__ sink_out,            // [T, 24]
     void* __restrict__ k_stage,              // [T, 8, 128|64]
     void* __restrict__ v_stage,
-    float* __restrict__ k_stage_sc,          // [T, 8] (q8) or [T, 8, 4] (q4)
+    float* __restrict__ k_stage_sc,          // [T, 8] (q8) or [T, 8, 4] 8-bit codes (q4)
     float* __restrict__ v_stage_sc,
     int is_sliding,
     int kv_mode,
@@ -2370,8 +2405,8 @@ extern "C" __global__ void n2_kv_qkv_prep_chunk(
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-        float scale = (amax > 1e-12f) ? (amax * (1.0f / 7.0f)) : 1.0f;
-        float inv_s = (amax > 1e-12f) ? (7.0f / amax) : 0.0f;
+        const uint32_t sc = sc8_encode(amax * (1.0f / 7.0f));
+        const float inv_s = 1.0f / sc8_decode(sc);
         int q = max(-7, min(7, __float2int_rn(final_v * inv_s))) + 8;
         __shared__ uint8_t s_q4[128];
         s_q4[tid] = (uint8_t)q;
@@ -2380,8 +2415,14 @@ extern "C" __global__ void n2_kv_qkv_prep_chunk(
             uint8_t* dst = reinterpret_cast<uint8_t*>(is_v ? v_stage : k_stage) + row_idx * 64;
             dst[tid] = (uint8_t)((s_q4[tid * 2] & 15u) | ((s_q4[tid * 2 + 1] & 15u) << 4));
         }
-        if (lane == 0) (is_v ? v_stage_sc : k_stage_sc)[row_idx * 4 + wid] = scale;
+        if (lane == 0) reinterpret_cast<uint8_t*>(is_v ? v_stage_sc : k_stage_sc)[row_idx * 4 + wid] = (uint8_t)sc;
     }
+}
+
+// Copy n floats (also from mapped host memory). Grid: ceil(n / 256), Block: 256.
+extern "C" __global__ void n2_copy_f32(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n) dst[i] = src[i];
 }
 
 // Copy the chunk's staged K/V into the cache. Grid: (8, T, 1), Block: (128, 1, 1).
@@ -2404,14 +2445,13 @@ extern "C" __global__ void n2_kv_commit_chunk(
     } else if (kv_mode == 1) {
         reinterpret_cast<int8_t*>(k_cache)[dst * 128 + tid] = reinterpret_cast<const int8_t*>(k_stage)[src * 128 + tid];
         reinterpret_cast<int8_t*>(v_cache)[dst * 128 + tid] = reinterpret_cast<const int8_t*>(v_stage)[src * 128 + tid];
-        if (tid == 0) { k_cache_sc[dst] = k_stage_sc[src]; v_cache_sc[dst] = v_stage_sc[src]; }
     } else {
         if (tid < 64) {
             reinterpret_cast<uint8_t*>(k_cache)[dst * 64 + tid] = reinterpret_cast<const uint8_t*>(k_stage)[src * 64 + tid];
             reinterpret_cast<uint8_t*>(v_cache)[dst * 64 + tid] = reinterpret_cast<const uint8_t*>(v_stage)[src * 64 + tid];
         }
-        if (tid < 4) { k_cache_sc[dst * 4 + tid] = k_stage_sc[src * 4 + tid]; v_cache_sc[dst * 4 + tid] = v_stage_sc[src * 4 + tid]; }
     }
+    if (kv_mode != 0 && tid == 0) { k_cache_sc[dst] = k_stage_sc[src]; v_cache_sc[dst] = v_stage_sc[src]; }
 }
 
 // After a chunk: the conv history becomes the chunk's last 3 inputs. Grid: (ceil(C/256)), Block: 256.
@@ -2490,7 +2530,7 @@ __device__ __forceinline__ float kv_load_v(const void* __restrict__ vc, const fl
     if (kv_mode == 1) return (float)__ldg(reinterpret_cast<const int8_t*>(vc) + row * 128 + tid) * __ldg(vsc + row);
     uint8_t b = __ldg(reinterpret_cast<const uint8_t*>(vc) + row * 64 + (tid >> 1));
     int q = (tid & 1) ? ((b >> 4) & 15) : (b & 15);
-    return (float)(q - 8) * __ldg(vsc + row * 4 + (tid >> 5));
+    return (float)(q - 8) * sc8_load(vsc, row, tid >> 5);
 }
 
 // Chunk attention, stage 1: same math as n2_gqa_splitk_stage1 for each query token of the chunk.
@@ -2629,7 +2669,7 @@ extern "C" __global__ void n2_gqa_chunk_stage1(
                     i1 += __shfl_down_sync(0xFFFFFFFFu, i1, m);
                     i2 += __shfl_down_sync(0xFFFFFFFFu, i2, m);
                 }
-                float gsc = ((lane & 7) == 0) ? __ldg(kcs + row * 4 + (lane >> 3)) : 0.0f;
+                float gsc = ((lane & 7) == 0) ? sc8_load(kcs, row, lane >> 3) : 0.0f;
                 float g0 = (float)i0 * gsc, g1 = (float)i1 * gsc, g2 = (float)i2 * gsc;
                 g0 += __shfl_down_sync(0xFFFFFFFFu, g0, 16); g0 += __shfl_down_sync(0xFFFFFFFFu, g0, 8);
                 g1 += __shfl_down_sync(0xFFFFFFFFu, g1, 16); g1 += __shfl_down_sync(0xFFFFFFFFu, g1, 8);
@@ -3419,7 +3459,9 @@ __device__ __forceinline__ void gqa_batch_stage1(
     float* __restrict__ part_out,           // [T, 24, 16, 128]
     float* __restrict__ part_m,             // [T, 24, 16]
     float* __restrict__ part_l,             // [T, 24, 16]
-    int pos_base, int window, int kv_cap, int kv_mode, int p_first, int q_end
+    int pos_base, int window, int kv_cap, int kv_mode, int p_first, int q_end,
+    const void* __restrict__ k_tail, const void* __restrict__ v_tail,       // rows from vram_rows on (indexed by position)
+    const float* __restrict__ k_tail_sc, const float* __restrict__ v_tail_sc, int vram_rows
 ) {
     constexpr int N2_GQH = N2_GQ * 3;                        // query heads per block
     constexpr int N2_GKEYS = 64 + (N2_GQ < 16 ? 8 : 16);     // 64-key tile + up to N2_GQ - 1 keys of window shift
@@ -3479,9 +3521,10 @@ __device__ __forceinline__ void gqa_batch_stage1(
             const bool have = tid < N2_GKEYS && t < t_end;
             const bool stg = t >= pos_base;
             const size_t row = have ? (stg ? ((size_t)(t - pos_base) * 8 + kh) : ((size_t)((window > 0) ? (t & (kv_cap - 1)) : t) * 8 + kh)) : 0;
-            const void* kc = stg ? k_stage : k_cache;
-            const float* kcs = stg ? k_stage_sc : k_cache_sc;
-            const float* vcs = stg ? v_stage_sc : v_cache_sc;
+            const bool tail = t >= vram_rows;
+            const void* kc = stg ? k_stage : tail ? k_tail : k_cache;
+            const float* kcs = stg ? k_stage_sc : tail ? k_tail_sc : k_cache_sc;
+            const float* vcs = stg ? v_stage_sc : tail ? v_tail_sc : v_cache_sc;
             int32_t k[32];
             float ks[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             #pragma unroll
@@ -3496,10 +3539,12 @@ __device__ __forceinline__ void gqa_batch_stage1(
                         k[i*8+4] = q4_to_i8x4(p.z); k[i*8+5] = q4_to_i8x4(p.z >> 16);
                         k[i*8+6] = q4_to_i8x4(p.w); k[i*8+7] = q4_to_i8x4(p.w >> 16);
                     }
-                    const float4 s4 = __ldg(reinterpret_cast<const float4*>(kcs) + row);
-                    ks[0] = s4.x; ks[1] = s4.y; ks[2] = s4.z; ks[3] = s4.w;
-                    const float4 v4 = __ldg(reinterpret_cast<const float4*>(vcs) + row);
-                    s_vsc[tid][0] = v4.x; s_vsc[tid][1] = v4.y; s_vsc[tid][2] = v4.z; s_vsc[tid][3] = v4.w;
+                    const uint32_t s4 = __ldg(reinterpret_cast<const uint32_t*>(kcs) + row), v4 = __ldg(reinterpret_cast<const uint32_t*>(vcs) + row);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        ks[i] = sc8_decode((s4 >> (8 * i)) & 255u);
+                        s_vsc[tid][i] = sc8_decode((v4 >> (8 * i)) & 255u);
+                    }
                 } else {
                     #pragma unroll
                     for (int i = 0; i < 8; ++i) {
@@ -3587,7 +3632,7 @@ __device__ __forceinline__ void gqa_batch_stage1(
                 const int t = min(t0 + k4 * 4 + j, t_end - 1);
                 const bool stg = t >= pos_base;
                 const size_t row = stg ? ((size_t)(t - pos_base) * 8 + kh) : ((size_t)((window > 0) ? (t & (kv_cap - 1)) : t) * 8 + kh);
-                const void* vc = stg ? v_stage : v_cache;
+                const void* vc = stg ? v_stage : t >= vram_rows ? v_tail : v_cache;
                 int32_t w; float sc;
                 if (q4) { w = q4_to_i8x4(__ldg(reinterpret_cast<const uint16_t*>(vc) + row * 32 + lane)); sc = s_vsc[k4 * 4 + j][lane >> 3]; }
                 else    { w = __ldg(reinterpret_cast<const int32_t*>(vc) + row * 32 + lane); sc = s_vsc[k4 * 4 + j][0]; }
@@ -3624,10 +3669,11 @@ extern "C" __global__ void __launch_bounds__(96) NAME( \
     const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc, const void* __restrict__ k_stage, const void* __restrict__ v_stage, \
     const float* __restrict__ k_stage_sc, const float* __restrict__ v_stage_sc, const float* __restrict__ rel_bias, \
     float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l, \
-    int pos_base, int window, int kv_cap, int kv_mode, int p_first, int q_end \
+    int pos_base, int window, int kv_cap, int kv_mode, int p_first, int q_end, \
+    const void* __restrict__ k_tail, const void* __restrict__ v_tail, const float* __restrict__ k_tail_sc, const float* __restrict__ v_tail_sc, int vram_rows \
 ) { \
     gqa_batch_stage1<GQ>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, k_stage, v_stage, k_stage_sc, v_stage_sc, rel_bias, part_out, part_m, part_l, \
-                         pos_base, window, kv_cap, kv_mode, p_first, q_end); \
+                         pos_base, window, kv_cap, kv_mode, p_first, q_end, k_tail, v_tail, k_tail_sc, v_tail_sc, vram_rows); \
 }
 N2_GQA_BATCH(n2_gqa_batch_stage1, 16)
 N2_GQA_BATCH(n2_gqa_batch_stage1_g8, 8)

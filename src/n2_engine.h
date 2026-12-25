@@ -10,15 +10,31 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include "n2_kv_tail.h"
 #include <random>
+#include <chrono>
 
 enum KvMode : int {
     KV_FP16 = 0,
     KV_Q8   = 1,
     KV_Q4   = 2,
+    KV_Q8Q4 = 3,   // Q8 in the 40 sliding-window passes (small), Q4 in the 8 global ones (they set the size)
 };
 
+// Format one pass actually stores. Kernels only ever see FP16, Q8 or Q4.
+static inline KvMode pass_kv_mode(KvMode mode, bool is_sliding) {
+    return mode == KV_Q8Q4 ? (is_sliding ? KV_Q8 : KV_Q4) : mode;
+}
+static inline const char* kv_mode_name(KvMode mode) {
+    return mode == KV_FP16 ? "fp16" : mode == KV_Q8 ? "q8" : mode == KV_Q4 ? "q4" : "q8q4";
+}
+static inline bool parse_kv_mode(const std::string& s, KvMode& out) {
+    for (KvMode m : { KV_FP16, KV_Q8, KV_Q4, KV_Q8Q4 }) if (s == kv_mode_name(m)) { out = m; return true; }
+    return false;
+}
+
 struct PassKvState {
+    KvMode mode = KV_Q8;
     bool is_sliding = true;
     int cap = 1024;
     CUdeviceptr k_cache = 0;
@@ -41,6 +57,8 @@ struct Neutrino2Engine {
     Neutrino2Weights W;
     KvMode kv_mode = KV_Q8;
     int max_seq = 16384;
+    int kv_vram_rows = 0;    // global-attention positions kept in VRAM, the rest is streamed from RAM (0 = all in VRAM, -1 = as many as fit)
+    KvTail tail;
     int pos = 0;
 
     // Compiled CUDA functions
@@ -87,7 +105,7 @@ struct Neutrino2Engine {
     CUfunction fn_moe_gu_grouped = nullptr;
     CUfunction fn_moe_dn_grouped = nullptr;
     CUfunction fn_qkv_small_nf4 = nullptr, fn_qkv_small_nf5 = nullptr, fn_oproj_small = nullptr, fn_oproj_each = nullptr;
-    CUfunction fn_moe_gu_small = nullptr, fn_moe_dn_small = nullptr, fn_gqa_batch1_g8 = nullptr, fn_gqa_batch1_g4 = nullptr, fn_gqa_batch1_g2 = nullptr;
+    CUfunction fn_moe_gu_small = nullptr, fn_moe_dn_small = nullptr, fn_gqa_batch1_g8 = nullptr, fn_gqa_batch1_g4 = nullptr, fn_gqa_batch1_g2 = nullptr, fn_gqa_splitk1_tail = nullptr, fn_copy_f32 = nullptr;
     static constexpr int DENSE_NT = 8;  // tokens per block in the batched dense projections (N2_DENSE_NT)
     static constexpr int SMALL_T = 8;   // chunks up to this size use the small-batch kernels
     static constexpr int MOE_NT = 16;   // tokens per expert segment in the grouped MoE kernels (N2_MOE_NT)
@@ -168,6 +186,7 @@ struct Neutrino2Engine {
     // Pinned host staging ring (256 slots -> zero CPU/GPU overwrite race during long prefills!)
     static constexpr int EMBED_RING = 256;
     float* h_embed_ring = nullptr;
+    CUdeviceptr d_embed_ring = 0;    // the same memory as seen by kernels
     int embed_ring_idx = 0;
     uint32_t* h_argmax_id = nullptr;
     float* h_argmax_val = nullptr;
@@ -202,22 +221,21 @@ struct Neutrino2Engine {
         f += 24 * 1024 + 24 + 24 * 16 * 128 + 2 * 24 * 16;  // rel_bias, sink, attention partials
         f += 2 * 128 + 2 * 8 + 8 * H + 8 * 1152 + 8 * H;    // router, top8, moe_gu, moe_dn_rot, moe_dn
         size_t bytes = f * sizeof(float) * (size_t)tm;
-        bytes += (size_t)tm * 8 * 128 * 2 * 2 + (size_t)tm * 8 * 4 * sizeof(float) * 2;  // K/V staging
+        bytes += (size_t)tm * 8 * 128 * 2 * 2 + (size_t)tm * 8 * 4 * 2;  // K/V staging
         bytes += 256 + (size_t)moe_max_segments(tm) * 16 + (size_t)tm * 8 * 4;            // MoE segments
         return bytes;
     }
 
-    static size_t estimate_kv_and_scratch_bytes(int max_seq_val, KvMode mode) {
-        size_t elem_b = (mode == KV_FP16) ? 2 : 1; // Q4 is 0.5 handled below
+    // vram_rows: positions of the global passes kept in VRAM (0 = all).
+    static size_t estimate_kv_and_scratch_bytes(int max_seq_val, KvMode mode, int vram_rows = 0) {
         size_t total = 0;
         for (int p = 0; p < NUM_PASSES; ++p) {
             int l = (p < 6) ? p : ((p < 42) ? (6 + ((p - 6) % 12)) : (18 + (p - 42)));
             bool sliding = !((l == 5) || (l == 11) || (l == 17) || (l == 23));
-            int cap = sliding ? SLIDING_WINDOW : max_seq_val;
-            size_t kv_per_tensor = (mode == KV_Q4) ? ((size_t)cap * 8 * 64) : ((size_t)cap * 8 * 128 * elem_b);
-            total += kv_per_tensor * 2;
-            if (mode == KV_Q8) total += (size_t)cap * 8 * sizeof(float) * 2;
-            else if (mode == KV_Q4) total += (size_t)cap * 8 * 4 * sizeof(float) * 2;
+            int cap = sliding ? SLIDING_WINDOW : vram_rows ? vram_rows + (max_seq_val - vram_rows) / 4 : max_seq_val;    // two staging buffers for 8 passes
+            const KvMode pm = pass_kv_mode(mode, sliding);
+            total += (size_t)cap * 8 * (pm == KV_Q4 ? 64 : pm == KV_Q8 ? 128 : 256) * 2;
+            if (pm != KV_FP16) total += (size_t)cap * 8 * 4 * 2;     // scales: one float (Q8) or four 8-bit codes (Q4)
             total += (1024 * 3 * 2 + 2304 * 3 * 2) * sizeof(float);
         }
         // Plus ~16 MiB scratch arena + alignment slack
@@ -228,6 +246,9 @@ struct Neutrino2Engine {
               uint64_t vram_cap_mib = 0, int dev_idx = 0, bool quiet = false) {
         max_seq = ctx_len;
         kv_mode = mode;
+        if (kv_vram_rows >= max_seq) kv_vram_rows = 0;
+        if (kv_vram_rows > 0 && (pass_kv_mode(mode, false) == KV_FP16 || prefill_chunk < 2))
+            throw std::runtime_error("KV offload needs an 8-bit or 4-bit cache and a prefill chunk above 1");
 
         // Build 48-pass schedule
         int idx = 0;
@@ -295,14 +316,30 @@ struct Neutrino2Engine {
         fn_gqa_batch1_g8      = gpu.get_fn("n2_gqa_batch_stage1_g8");
         fn_gqa_batch1_g4      = gpu.get_fn("n2_gqa_batch_stage1_g4");
         fn_gqa_batch1_g2      = gpu.get_fn("n2_gqa_batch_stage1_g2");
+        fn_gqa_splitk1_tail   = gpu.get_fn("n2_gqa_splitk_stage1_tail");
+        fn_copy_f32           = gpu.get_fn("n2_copy_f32");
 
         prefill_chunk = std::min(prefill_chunk, EMBED_RING);
+        // Weights on the GPU = the file minus the ~121 MiB embedding table that stays in host RAM.
+        std::error_code ec;
+        const uint64_t file_bytes = std::filesystem::file_size(weights_path, ec);
+        const uint64_t weight_bytes = ec ? 0 : file_bytes - std::min<uint64_t>(file_bytes, 120ULL << 20);
+        if (kv_vram_rows < 0) {
+            kv_vram_rows = 0;
+            const KvMode gm = pass_kv_mode(kv_mode, false);
+            const uint64_t need = weight_bytes + estimate_kv_and_scratch_bytes(max_seq, kv_mode) + chunk_scratch_bytes(prefill_chunk);
+            if (gpu.vram_cap_bytes > 0 && need > gpu.vram_cap_bytes && gm != KV_FP16 && prefill_chunk > 1) {
+                // A position costs its rows in 8 passes; out of VRAM it still takes 2/8 of that in the staging buffers.
+                const uint64_t freed = (uint64_t)KvTail::PASSES * 8 * 2 * ((gm == KV_Q8 ? 128 : 64) + 4) * 3 / 4;
+                const int64_t out = (int64_t)((need - gpu.vram_cap_bytes + freed - 1) / freed);
+                kv_vram_rows = (int)std::max<int64_t>(SLIDING_WINDOW, ((int64_t)max_seq - out) & ~255LL);
+                if (kv_vram_rows >= max_seq) kv_vram_rows = 0;
+                else if (!quiet) printf("[engine] Long-range K/V: first %d tokens in VRAM, later ones streamed from RAM (up to %.0f MiB)\n", kv_vram_rows,
+                                        (double)(max_seq - kv_vram_rows) * freed * 4 / 3 / 1048576.0);
+            }
+        }
         if (gpu.vram_cap_bytes > 0 && prefill_chunk > 1) {
-            // Weights on the GPU = the file minus the ~121 MiB embedding table that stays in host RAM.
-            std::error_code ec;
-            const uint64_t file_bytes = std::filesystem::file_size(weights_path, ec);
-            const uint64_t fixed = (ec ? 0 : file_bytes - std::min<uint64_t>(file_bytes, 120ULL << 20))
-                                 + estimate_kv_and_scratch_bytes(max_seq, kv_mode);
+            const uint64_t fixed = weight_bytes + estimate_kv_and_scratch_bytes(max_seq, kv_mode, kv_vram_rows);
             const int asked = prefill_chunk;
             while (prefill_chunk > 16 && fixed + chunk_scratch_bytes(prefill_chunk) > gpu.vram_cap_bytes) prefill_chunk /= 2;
             if (prefill_chunk != asked && !quiet)
@@ -310,7 +347,7 @@ struct Neutrino2Engine {
         }
 
         // Load weights while reserving exact room for KV + scratch inside the VRAM cap!
-        size_t reserve = estimate_kv_and_scratch_bytes(max_seq, kv_mode) + chunk_scratch_bytes(prefill_chunk);
+        size_t reserve = estimate_kv_and_scratch_bytes(max_seq, kv_mode, kv_vram_rows) + chunk_scratch_bytes(prefill_chunk);
         W.load(weights_path, gpu, reserve, quiet);
 
         // Allocate KV cache & short-conv states for all 48 passes
@@ -319,15 +356,15 @@ struct Neutrino2Engine {
             int l = pass_layer[p];
             auto& st = passes[p];
             st.is_sliding = W.layers[l].is_sliding;
-            st.cap = st.is_sliding ? SLIDING_WINDOW : max_seq;
-            size_t kv_sz = (kv_mode == KV_FP16) ? ((size_t)st.cap * 8 * 128 * 2)
-                         : (kv_mode == KV_Q8)   ? ((size_t)st.cap * 8 * 128)
+            st.cap = st.is_sliding ? SLIDING_WINDOW : kv_vram_rows ? kv_vram_rows : max_seq;
+            st.mode = pass_kv_mode(kv_mode, st.is_sliding);
+            size_t kv_sz = (st.mode == KV_FP16) ? ((size_t)st.cap * 8 * 128 * 2)
+                         : (st.mode == KV_Q8)   ? ((size_t)st.cap * 8 * 128)
                                                 : ((size_t)st.cap * 8 * 64);
             st.k_cache = gpu.alloc(kv_sz, "kv_k");
             st.v_cache = gpu.alloc(kv_sz, "kv_v");
-            if (kv_mode != KV_FP16) {
-                size_t sc_mult = (kv_mode == KV_Q4) ? 4 : 1;
-                size_t sc_sz = (size_t)st.cap * 8 * sc_mult * sizeof(float);
+            if (st.mode != KV_FP16) {
+                size_t sc_sz = (size_t)st.cap * 8 * 4;
                 st.k_sc = gpu.alloc(sc_sz, "kv_ksc");
                 st.v_sc = gpu.alloc(sc_sz, "kv_vsc");
             }
@@ -335,6 +372,10 @@ struct Neutrino2Engine {
             st.v_sconv   = gpu.alloc(1024 * 3 * sizeof(float), "v_sconv");
             st.o_sconv   = gpu.alloc(2304 * 3 * sizeof(float), "o_sconv");
             st.mlp_sconv = gpu.alloc(2304 * 3 * sizeof(float), "mlp_sconv");
+        }
+        if (kv_vram_rows) {
+            const KvMode m = pass_kv_mode(kv_mode, false);
+            tail.init(gpu, max_seq, kv_vram_rows, m == KV_Q8 ? 1024 : 512, 32);
         }
         kv_bytes_total = gpu.vram_allocated - before_kv;
 
@@ -406,8 +447,8 @@ struct Neutrino2Engine {
             C.moe_dn = A(8 * H, "c_moe_dn");     C.moe_sum = A(H, "c_moe_sum");
             C.k_stage = gpu.alloc(TM * 8 * 128 * 2, "c_k_stage");
             C.v_stage = gpu.alloc(TM * 8 * 128 * 2, "c_v_stage");
-            C.k_stage_sc = gpu.alloc(TM * 8 * 4 * F, "c_k_stage_sc");
-            C.v_stage_sc = gpu.alloc(TM * 8 * 4 * F, "c_v_stage_sc");
+            C.k_stage_sc = gpu.alloc(TM * 8 * 4, "c_k_stage_sc");
+            C.v_stage_sc = gpu.alloc(TM * 8 * 4, "c_v_stage_sc");
             C.n_segs = gpu.alloc(256, "c_n_segs");
             C.seg_info = gpu.alloc((size_t)moe_max_segments(prefill_chunk) * 16, "c_seg_info");
             C.seg_entries = gpu.alloc(TM * 8 * 4, "c_seg_entries");
@@ -415,14 +456,14 @@ struct Neutrino2Engine {
         }
 
         void* h_tmp = nullptr;
-        gpu.alloc_mapped_host((size_t)EMBED_RING * HIDDEN * sizeof(float) + 256, &h_tmp, "pinned_io");
+        d_embed_ring = gpu.alloc_mapped_host((size_t)EMBED_RING * HIDDEN * sizeof(float) + 256, &h_tmp, "pinned_io");
         h_embed_ring = reinterpret_cast<float*>(h_tmp);
         h_argmax_id  = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(h_tmp) + (size_t)EMBED_RING * HIDDEN * sizeof(float));
         h_argmax_val = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(h_tmp) + (size_t)EMBED_RING * HIDDEN * sizeof(float) + 64);
 
         reset_cache();
         if (!quiet) {
-            const char* kvl = (kv_mode == KV_FP16) ? "FP16" : (kv_mode == KV_Q8 ? "Q8_0 (INT8 dp4a)" : "Q4_0 (INT4 dp4a)");
+            const char* kvl = (kv_mode == KV_FP16) ? "FP16" : (kv_mode == KV_Q8 ? "Q8_0 (INT8 dp4a)" : kv_mode == KV_Q4 ? "Q4_0 (INT4 dp4a)" : "Q8 sliding + Q4 global");
             printf("[engine] Ready! VRAM allocated=%.1f MiB (weights=%.1f, KV[%s@%d]=%.1f, scratch=%.1f, prefill chunk %d=%.1f)\n",
                    gpu.vram_allocated / 1048576.0,
                    W.gpu_weight_bytes / 1048576.0, kvl, max_seq,
@@ -440,6 +481,7 @@ struct Neutrino2Engine {
 
     void reset_cache() {
         pos = 0;
+        tail.fetched = -1;
         kv_tokens.clear();
         gpu.cu.check(gpu.cu.cuMemsetD32Async(d_pos, 0, 1, gpu.stream), "zero d_pos");
         for (int p = 0; p < NUM_PASSES; ++p) {
@@ -449,6 +491,39 @@ struct Neutrino2Engine {
             gpu.cu.check(gpu.cu.cuMemsetD8Async(passes[p].mlp_sconv, 0, 2304 * 3 * sizeof(float), gpu.stream), "zero mlp_sconv");
         }
         gpu.cu.check(gpu.cu.cuStreamSynchronize(gpu.stream), "reset sync");
+    }
+
+    // Make `p` the next position. The K/V before it is taken as it is.
+    void seek(int p) {
+        pos = p;
+        tail.fetched = -1;
+        kv_tokens.assign((size_t)p, 1000);
+        gpu.cu.check(gpu.cu.cuMemsetD32Async(d_pos, (unsigned)p, 1, gpu.stream), "set d_pos");
+    }
+
+    // Run every kind of forward pass once, so that whatever the driver sets up on first use exists before the first request, then
+    // refuse further allocations: memory use, VRAM and pinned RAM alike, is final from here on. Call after init().
+    void warm_up() {
+        reset_cache();
+        for (auto& kv : passes) {       // the passes below run at positions no prompt has filled yet
+            const size_t row = kv.mode == KV_FP16 ? 2048 : kv.mode == KV_Q8 ? 1024 : 512;
+            for (CUdeviceptr d : { kv.k_cache, kv.v_cache }) gpu.cu.check(gpu.cu.cuMemsetD8Async(d, 0, (size_t)kv.cap * row, gpu.stream), "zero K/V");
+            for (CUdeviceptr d : { kv.k_sc, kv.v_sc }) if (d) gpu.cu.check(gpu.cu.cuMemsetD8Async(d, 0, (size_t)kv.cap * 32, gpu.stream), "zero K/V scales");
+        }
+        const std::vector<uint32_t> toks((size_t)std::max(1, chunk_cap), 1000);
+        for (bool head : { true, false }) forward_1tok(1000, head);       // captures the graphs
+        seek(0);
+        if (chunk_cap > 1) forward_chunk(toks.data(), std::min(chunk_cap, max_seq), true);
+        for (int start : { 0, tail.on() ? std::max(0, tail.vram_rows - 4) : 0 }) {      // the second start crosses into RAM
+            seek(start);
+            for (int n : { 8, 9, 4, 2, 1 }) {
+                if (n > chunk_cap) continue;
+                if (pos + n > max_seq) seek(max_seq - n);
+                forward_chunk(toks.data(), n, true);
+            }
+        }
+        reset_cache();
+        gpu.sealed = true;
     }
 
     // Emit the 100% static GPU kernel graph for 1 token (all 48 passes + optional LM head + argmax + d_pos++)
@@ -583,7 +658,7 @@ struct Neutrino2Engine {
             // ---- Q/REL/SINK Prep + K/V Short-Conv + KV Cache Store (reads device d_pos!) ----
             {
                 int is_sl = L.is_sliding ? 1 : 0;
-                int kvm = (int)kv_mode;
+                int kvm = (int)kv.mode;
                 CUdeviceptr qns = L.q_norm_scale, rns = L.rel_norm_scale, rpr = L.rel_proj, sw = L.sink_w;
                 CUdeviceptr kcw = L.k_sconv_w, kdw = L.k_dyn_wp, vcw = L.v_sconv_w, vdw = L.v_dyn_wp;
                 float fqc = qk_clip, frc = rel_clip, feps = eps;
@@ -601,7 +676,7 @@ struct Neutrino2Engine {
             {
                 int win = L.is_sliding ? SLIDING_WINDOW : 0;
                 int cap = kv.cap;
-                int kvm = (int)kv_mode;
+                int kvm = (int)kv.mode;
                 void* args1[] = { &d_q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc,
                                   &d_rel_bias, &d_attn_part_out, &d_attn_part_m, &d_attn_part_l,
                                   &d_pos, &win, &cap, &kvm };
@@ -792,6 +867,7 @@ struct Neutrino2Engine {
     // Run 1 token through all 48 passes (uses CUDA Graph automatically when available!)
     uint32_t forward_1tok(uint32_t tok_id, bool compute_head, float* out_logits_cpu = nullptr) {
         if (pos >= max_seq) throw std::runtime_error("Context length exceeded max_seq.");
+        if (tail.on() && pos >= tail.vram_rows) return forward_chunk(&tok_id, 1, compute_head, out_logits_cpu);
         auto& cu = gpu.cu;
         CUstream st = gpu.stream;
         const float eps = 1e-6f;
@@ -891,10 +967,12 @@ struct Neutrino2Engine {
         // Store the chunk's K/V for one pass.
         auto store_kv = [&](int p) {
             PassKvState& kv = passes[p];
-            int cap = kv.cap, kvm = (int)kv_mode, pb = pos_base, is_sl = kv.is_sliding ? 1 : 0;
+            int cap = kv.cap, kvm = (int)kv.mode, pb = pos_base, is_sl = kv.is_sliding ? 1 : 0;
+            const int in_vram = is_sl ? T : std::min(T, std::max(0, cap - pos_base));
             void* ac[] = { &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc,
                            &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc, &is_sl, &cap, &kvm, &pb };
-            cu.check(cu.cuLaunchKernel(fn_kv_commit_chunk, 8, uT, 1, 128, 1, 1, 0, st, ac, nullptr), "kv commit");
+            if (in_vram) cu.check(cu.cuLaunchKernel(fn_kv_commit_chunk, 8, (uint32_t)in_vram, 1, 128, 1, 1, 0, st, ac, nullptr), "kv commit");
+            if (in_vram < T) tail.store(p / 6, pos_base, T, { C.k_stage, C.v_stage, C.k_stage_sc, C.v_stage_sc });
         };
         int stack_len = 0;
 
@@ -922,7 +1000,13 @@ struct Neutrino2Engine {
         cu.check(cu.cuStreamSynchronize(st), "chunk embed sync");
         for (int t = 0; t < T; ++t) W.embed.lookup_normed(toks[t], h_embed_ring + (size_t)t * H, eps);
         embed_ring_idx = T;
-        cu.check(cu.cuMemcpyHtoDAsync_v2(C.hidden, h_embed_ring, (size_t)T * HB, st), "chunk embed HtoD");
+        if (tail.on()) {    // a kernel reads them: a copy would queue behind the K/V prefetch
+            int n = T * H; void* a[] = { &C.hidden, &d_embed_ring, &n };
+            cu.check(cu.cuLaunchKernel(fn_copy_f32, (uint32_t)(n + 255) / 256, 1, 1, 256, 1, 1, 0, st, a, nullptr), "chunk embed");
+            tail.prefetch(pos_base);
+        } else {
+            cu.check(cu.cuMemcpyHtoDAsync_v2(C.hidden, h_embed_ring, (size_t)T * HB, st), "chunk embed HtoD");
+        }
 
         for (int p = 0; p < NUM_PASSES; ++p) {
             int l = pass_layer[p];
@@ -1028,7 +1112,7 @@ struct Neutrino2Engine {
 
             {
                 int is_sl = L.is_sliding ? 1 : 0;
-                int kvm = (int)kv_mode;
+                int kvm = (int)kv.mode;
                 int pb = pos_base, xs = xs_attn;
                 CUdeviceptr qns = L.q_norm_scale, rns = L.rel_norm_scale, rpr = L.rel_proj, sw = L.sink_w;
                 CUdeviceptr kcw = L.k_sconv_w, kdw = L.k_dyn_wp, vcw = L.v_sconv_w, vdw = L.v_dyn_wp;
@@ -1050,21 +1134,34 @@ struct Neutrino2Engine {
             {
                 int win = L.is_sliding ? SLIDING_WINDOW : 0;
                 int cap = kv.cap;
-                int kvm = (int)kv_mode;
+                int kvm = (int)kv.mode;
                 int pb = pos_base;
                 void* a1[] = { &C.q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc,
                                &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc,
                                &C.rel_bias, &C.part_out, &C.part_m, &C.part_l, &pb, &win, &cap, &kvm };
-                if (kv_mode != KV_FP16) {
-                    int p_first = 0, q_end = 0;
+                if (kv.mode != KV_FP16) {
+                    int vram_rows = INT_MAX, p_first = 0, q_end = 0;
+                    CUdeviceptr tl[4] = { 0, 0, 0, 0 };
+                    // (one-token chunks also find the token's own K/V there, hence >= for them)
+                    const bool streamed = !L.is_sliding && tail.on() && pos_base + (small && T == 1 ? 1 : 0) > tail.vram_rows;
+                    if (streamed) {
+                        vram_rows = tail.vram_rows;
+                        for (int i = 0; i < 4; ++i) tl[i] = tail.staged(p / 6, i);
+                        tail.before_attention(p / 6, pos_base);
+                    }
                     void* ab[] = { &C.q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc,
                                    &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc,
-                                   &C.rel_bias, &C.part_out, &C.part_m, &C.part_l, &pb, &win, &cap, &kvm, &p_first, &q_end };
+                                   &C.rel_bias, &C.part_out, &C.part_m, &C.part_l, &pb, &win, &cap, &kvm, &p_first, &q_end,
+                                   &tl[0], &tl[1], &tl[2], &tl[3], &vram_rows };
                     if (small && T == 1) {      // the decode kernels; they expect the token's own K/V in place already
                         store_kv(p);
                         void* a_1[] = { &C.q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc, &C.rel_bias, &C.part_out, &C.part_m, &C.part_l,
-                                        &d_pos, &win, &cap, &kvm };
-                        launch_b(6, fn_gqa_splitk1, 8, 16, 1, 128, 1, 1, a_1);
+                                        &d_pos, &win, &cap, &kvm, &tl[0], &tl[1], &tl[2], &tl[3], &vram_rows };
+                        if (streamed) {
+                            void* ac[] = { &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc, &tl[0], &tl[1], &tl[2], &tl[3], &win, &cap, &kvm, &pb };
+                            launch_b(5, fn_kv_commit_chunk, 8, 1, 1, 128, 1, 1, ac);
+                        }
+                        launch_b(6, streamed ? fn_gqa_splitk1_tail : fn_gqa_splitk1, 8, 16, 1, 128, 1, 1, a_1);
                     } else if (!small) {
                         p_first = pos_base & ~15; q_end = pos_base + T;
                         launch_b(6, fn_gqa_batch1, 8, 16, (uint32_t)((q_end - p_first + 15) / 16), 96, 1, 1, ab);
@@ -1076,6 +1173,7 @@ struct Neutrino2Engine {
                             launch_b(6, n > 4 ? fn_gqa_batch1_g8 : n > 2 ? fn_gqa_batch1_g4 : fn_gqa_batch1_g2, 8, 16, 1, 96, 1, 1, ab);
                         }
                     }
+                    if (streamed) tail.after_attention(p / 6, pos_base);
                 } else {
                     launch_b(6, fn_gqa_chunk1, 8, 16, uT, 128, 1, 1, a1);
                 }
@@ -1083,7 +1181,7 @@ struct Neutrino2Engine {
                 CUdeviceptr oun = L.has_eora ? C.o_unrot : 0;
                 void* a2[] = { &C.part_out, &C.part_m, &C.part_l, &C.sink, &C.og_raw, &osg, &C.o_mid, &oun };
                 launch_b(6, fn_gqa_chunk2, 24, uT, 1, 128, 1, 1, a2);
-                if (!(small && T == 1 && kv_mode != KV_FP16)) store_kv(p);
+                if (!(small && T == 1 && kv.mode != KV_FP16)) store_kv(p);
             }
 
             {
@@ -1200,6 +1298,7 @@ struct Neutrino2Engine {
         pos += T;
         kv_tokens.insert(kv_tokens.end(), toks, toks + T);
         cu.check(cu.cuMemsetD32Async(d_pos, (unsigned int)pos, 1, st), "chunk set d_pos");
+        tail.prefetch(pos);
         if (!compute_head) return 0;
 
         // ---- Head for the last token only (into the single-token scratch buffers) ----

@@ -46,9 +46,7 @@ int main(int argc, char** argv) {
             if (a == "--weights" && i + 1 < argc) weights = argv[++i];
             else if (a == "--kv" && i + 1 < argc) {
                 std::string k = argv[++i];
-                if (k == "fp16") kv = KV_FP16;
-                else if (k == "q8") kv = KV_Q8;
-                else if (k == "q4") kv = KV_Q4;
+                if (!parse_kv_mode(k, kv)) throw std::runtime_error("unknown --kv " + k);
             }
             else if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
             else if (a == "--cap" && i + 1 < argc) cap_mib = strtoull(argv[++i], nullptr, 10);
