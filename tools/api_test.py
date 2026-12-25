@@ -110,6 +110,37 @@ check(status == 400, f"unknown effort -> {status}")
 status, text = post({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}]})
 check(status == 400 and "image" in text, f"image -> {status}")
 
+# ---- Replies that must follow rules ----
+SCHEMA = {"type": "object", "additionalProperties": False, "required": ["city", "continent", "rivers", "population"], "properties": {
+    "city": {"type": "string"}, "continent": {"enum": ["Africa", "Asia", "Europe"]}, "population": {"type": "integer"},
+    "rivers": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 2}}}
+paris = [{"role": "user", "content": "Tell me about Paris, France in one sentence."}]      # asks for prose on purpose
+for how in ({"reasoning_effort": "none"}, {"reasoning_effort": "low"}, {"reasoning_effort": "none", "temperature": 1, "seed": 3}):
+    r = chat(messages=paris, response_format={"type": "json_schema", "json_schema": {"name": "city", "strict": True, "schema": SCHEMA}}, max_tokens=600, **how)
+    text = r["choices"][0]["message"]["content"]
+    v = json.loads(text)
+    check(set(v) == set(SCHEMA["properties"]) and v["continent"] == "Europe" and type(v["population"]) is int and 1 <= len(v["rivers"]) <= 2
+          and r["choices"][0]["finish_reason"] == "stop", f"json_schema {how}: {text}")
+r = chat(messages=paris, response_format={"type": "json_object"}, reasoning_effort="none", max_tokens=600)
+check(type(json.loads(r["choices"][0]["message"]["content"])) is dict, f"json_object: {r['choices'][0]['message']['content'][:80]!r}")
+NEWS = {"type": "function", "function": {"name": "get_news", "parameters": {"type": "object", "properties": {"topic": {"type": "string"}}, "required": ["topic"]}}}
+for choice, effort in (("required", "low"), ("required", "none"), ({"type": "function", "function": {"name": "get_news"}}, "low")):
+    r = chat(messages=[{"role": "user", "content": "Say hello."}], tools=TOOLS + [NEWS], tool_choice=choice, reasoning_effort=effort, max_tokens=600)
+    calls = r["choices"][0]["message"].get("tool_calls") or []
+    named = {c["function"]["name"] for c in calls}
+    check(named and not r["choices"][0]["message"].get("content") and (named == {"get_news"} if choice != "required" else named <= {"get_news", "get_weather"}) and
+          all(json.loads(c["function"]["arguments"]) for c in calls), f"tool_choice {choice if type(choice) is str else 'by name'}, effort {effort}: {[c['function'] for c in calls]}")
+hi = [{"role": "user", "content": "What's the weather in Paris right now?"}]
+for choice in ("auto", "none"):
+    r = chat(messages=hi, tools=TOOLS + [NEWS], tool_choice=choice, reasoning_effort="low", max_tokens=600)
+cached, n = r["usage"]["prompt_tokens_details"]["cached_tokens"], r["usage"]["prompt_tokens"]
+check(not r["choices"][0]["message"].get("tool_calls") and r["choices"][0]["message"]["content"] and n - cached < 10,
+      f"tool_choice none: no call, {cached} of {n} prompt tokens reused: {r['choices'][0]['message']['content']!r}")
+for bad in ({"tool_choice": "required"}, {"tools": TOOLS, "tool_choice": {"type": "function", "function": {"name": "nope"}}}, {"n": 2}, {"logprobs": True},
+            {"response_format": {"type": "xml"}}, {"response_format": {"type": "json_schema", "json_schema": {"schema": {"$ref": "#/$defs/none"}}}}):
+    status, text = post({"messages": ask, **bad})
+    check(status == 400, f"{bad} -> {status}")
+
 # ---- Unusual parameters ----
 def tokens(text):
     return chat(messages=[{"role": "user", "content": text}], reasoning_effort="none", max_tokens=1)["usage"]["prompt_tokens"]

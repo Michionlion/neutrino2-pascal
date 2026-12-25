@@ -1501,7 +1501,8 @@ struct Neutrino2Engine {
 
     // Standard top-p / top-k / temperature sampler on CPU (runs only when temp > 0). top_k <= 0 means no top-k limit.
     static uint32_t sample_logits(std::vector<float>& logits, float temp, float top_p, int top_k,
-                                  std::vector<uint32_t> recent, float rep_penalty, std::mt19937& rng) {
+                                  std::vector<uint32_t> recent, float rep_penalty, std::mt19937& rng,
+                                  const std::function<bool(uint32_t)>& allowed = {}) {
         if (rep_penalty > 1.0f && !recent.empty()) {
             std::sort(recent.begin(), recent.end());        // once per distinct token, however often it occurs
             recent.erase(std::unique(recent.begin(), recent.end()), recent.end());
@@ -1511,18 +1512,32 @@ struct Neutrino2Engine {
                 }
             }
         }
-        if (temp <= 1e-4f) {
+        const bool greedy = temp <= 1e-4f;
+        if (greedy && !allowed) {
             return (uint32_t)(std::max_element(logits.begin(), logits.end()) - logits.begin());
         }
         // Partial sort top-k candidates
-        const int k = (top_k > 0 && top_k < (int)logits.size()) ? top_k : (int)logits.size();
+        int k = (top_k > 0 && top_k < (int)logits.size()) ? top_k : (int)logits.size();
+        if (allowed) k = greedy ? 64 : std::min(k, 1000);
         std::vector<std::pair<float, uint32_t>> cand(logits.size());
         for (size_t i = 0; i < logits.size(); ++i) cand[i] = { logits[i], (uint32_t)i };
         std::nth_element(cand.begin(), cand.begin() + k, cand.end(),
                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        const auto better = [](const auto& a, const auto& b) { return a.first > b.first; };
+        if (allowed) {
+            std::sort(cand.begin(), cand.begin() + k, better);
+            const auto end = std::remove_if(cand.begin(), cand.begin() + k, [&](const auto& c) { return !allowed(c.second); });
+            if (end == cand.begin()) {      // nothing the model had in mind: the best of the rest
+                std::sort(cand.begin() + k, cand.end(), better);
+                const auto it = std::find_if(cand.begin() + k, cand.end(), [&](const auto& c) { return allowed(c.second); });
+                if (it == cand.end()) throw std::runtime_error("no token can continue the reply");
+                return it->second;
+            }
+            if (greedy) return cand[0].second;
+            k = (int)(end - cand.begin());
+        }
         cand.resize(k);
-        std::sort(cand.begin(), cand.end(),
-                  [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::sort(cand.begin(), cand.end(), better);
 
         float mx = cand[0].first;
         float sum = 0.0f;
@@ -1564,6 +1579,8 @@ struct TokenDecoder {
     float rep_penalty = 1.05f;              // for tokens in `recent`; used when sampling, 1 = none
     int max_draft = 7;
     float min_conf = 0.6f;
+    std::function<bool(uint32_t)> allowed;      // rules for the reply (unset = none): may this token come next?
+    std::function<void(uint32_t)> chosen;       // told about every token, in order, before `allowed` is asked about the next one
 
     TokenDecoder(Neutrino2Engine& e, float t, float p, int k, std::mt19937& r, uint32_t stop)
         : eng(e), temp(t), top_p(p), top_k(k), rng(r), stop_tok(stop), logits(Neutrino2Engine::VOCAB) {}
@@ -1573,7 +1590,7 @@ struct TokenDecoder {
     uint32_t start(const std::vector<uint32_t>& prompt, bool reuse_prefix, size_t* reused, const ReadHooks& hooks = {}) {
         const uint32_t t = eng.prefill(prompt, sampling() ? logits.data() : nullptr, reuse_prefix, reused, hooks);
         if (t == Neutrino2Engine::CANCELLED) return t;
-        return sampling() ? Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, {}, 1.0f, rng) : t;
+        return pick(t);
     }
     // Tokens already in the KV cache but not handed out yet.
     size_t pending() const { return ahead.size() - ahead_i; }
@@ -1582,20 +1599,28 @@ struct TokenDecoder {
         if (ahead_i < ahead.size()) return ahead[ahead_i++];
         remember(cur);
         if (!eng.draft_on) {
-            const uint32_t t = eng.forward_1tok(cur, true, sampling() ? logits.data() : nullptr);
-            return sampling() ? sample() : t;
+            return pick(eng.forward_1tok(cur, true, sampling() ? logits.data() : nullptr));
         }
         uint32_t last = cur;
         ahead.clear(); ahead_i = 0;
         eng.speculate(cur, std::min(max_draft, budget - 1), min_conf, [&](int t) {
             if (t > 0) remember(last);
             eng.read_head(sampling() ? logits.data() : nullptr);
-            return last = sampling() ? sample() : *eng.h_argmax_id;
+            return last = pick(*eng.h_argmax_id);
         }, ahead, stop_tok);
         return ahead[ahead_i++];
     }
 
 private:
     void remember(uint32_t t) { recent.push_back(t); if (recent.size() > 64) recent.erase(recent.begin()); }
-    uint32_t sample() { return Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, recent, rep_penalty, rng); }
+    // The next token, from `logits` when sampling, else `best`, the model's favourite.
+    uint32_t pick(uint32_t best) {
+        if (sampling()) best = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, recent, rep_penalty, rng, allowed);
+        else if (allowed && !allowed(best)) {
+            eng.read_head(logits.data());
+            best = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, {}, 1.0f, rng, allowed);
+        }
+        if (chosen) chosen(best);
+        return best;
+    }
 };

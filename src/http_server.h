@@ -43,6 +43,7 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 
 #include "json.h"
 #include "chat_format.h"
+#include "reply_rules.h"
 #include "tool_parser.h"
 #include <ctime>
 
@@ -76,10 +77,10 @@ struct StopFilter {
     std::string push(const std::string& piece) {
         if (hit) return "";
         pending += piece;
-        size_t first = std::string::npos;
+        size_t first = std::string::npos, end = std::string::npos;      // the one that is complete first, however the text is cut into pieces
         for (const auto& st : stops) {
-            size_t at = pending.find(st);
-            if (at != std::string::npos && at < first) first = at;
+            const size_t at = pending.find(st);
+            if (at != std::string::npos && (at + st.size() < end || (at + st.size() == end && at < first))) { first = at; end = at + st.size(); }
         }
         if (first != std::string::npos) {
             hit = true;
@@ -471,7 +472,43 @@ struct HttpServer {
 
         const json::Value* tools = req.find("tools");
         if (tools && !tools->is_array()) { cs.error("400 Bad Request", "'tools' must be an array"); return; }
-        if (const json::Value* tc = req.find("tool_choice"); tc && tc->is_string() && tc->str == "none") tools = nullptr;
+        ReplyRules rules(tok);
+        std::string only;       // tool_choice names a function
+        if (const json::Value* tc = req.find("tool_choice")) {
+            const json::Value* fn = tc->get("function");
+            only = fn ? fn->get_string("name") : "";
+            if (tc->is_string() && tc->str == "none") rules.no_calls = true;      // the tools stay in the prompt, so that it still begins like the other ones
+            else if (!only.empty() || (tc->is_string() && tc->str == "required")) {
+                opts.must_call = rules.must_call = true;
+                parallel_tool_calls &= only.empty();        // a named function is called once
+            }
+            else if (!tc->is_string() || tc->str != "auto") { cs.error("400 Bad Request", "'tool_choice' must be none, auto, required, or a function"); return; }
+        }
+        if (tools && !rules.no_calls) for (const auto& t : tools->arr) {
+            const json::Value* fn = chat::function_of(t);
+            if (const std::string name = fn->get_string("name"); !name.empty() && (only.empty() || name == only)) rules.add_tool(name, fn->get("parameters"));
+        }
+        if (rules.must_call && !rules.active_tools()) {
+            cs.error("400 Bad Request", only.empty() ? "'tool_choice' needs 'tools'" : "'tool_choice' names a function that is not in 'tools': " + only);
+            return;
+        }
+        if (const json::Value* rf = req.find("response_format")) {
+            const std::string type = rf->get_string("type");
+            const json::Value* named = rf->find("json_schema");
+            const json::Value* schema = type == "json_schema" ? (named ? named->find("schema") : nullptr) : rf->find("schema");
+            if (type != "text" && type != "json_object" && !(type == "json_schema" && schema)) {
+                cs.error("400 Bad Request", "'response_format' must be text, json_object, or json_schema with a schema");
+                return;
+            }
+            try {
+                if (type != "text") rules.answer.emplace(schema);
+            } catch (const JsonGuide::SchemaError& e) {
+                cs.error("400 Bad Request", std::string("Invalid schema for response_format: ") + e.what());
+                return;
+            }
+        }
+        if (req.get_number("n", 1) != 1) { cs.error("400 Bad Request", "'n' greater than 1 is not supported"); return; }
+        if (req.get_bool("logprobs", false)) { cs.error("400 Bad Request", "'logprobs' is not supported"); return; }
 
         std::vector<std::string> stops;
         if (const json::Value* st = req.find("stop")) {
@@ -545,6 +582,7 @@ struct HttpServer {
             if (stream) send_event(chunk_head + "{\"" + field + "\":" + json::quote(piece) + "},\"finish_reason\":null}]}\n\n");
         };
         ToolCallParser parser;
+        if (prompt_ids.back() == Neutrino2Tokenizer::MESSAGE_MODEL_ID) parser.special(ToolCallParser::Special::MessageModel);
         parser.on_content = [&](const std::string& s) { emit_text("content", u8_content.push(stopper.push(s))); };
         parser.on_reasoning = [&](const std::string& s) { emit_text("reasoning_content", u8_reasoning.push(s)); };
         parser.on_tool_call = [&](const ToolCallParser::Call& c) {
@@ -579,6 +617,13 @@ struct HttpServer {
         size_t reused_toks = 0;
         TokenDecoder dec(eng, temp, top_p, top_k, rng, Neutrino2Tokenizer::EOS_ID);
         dec.rep_penalty = (float)rep_penalty;
+        if (rules.active()) {
+            rules.may_think = !chat::suppress_thinking(opts);
+            for (size_t i = prompt_ids.size() - 2; i < prompt_ids.size() && !rules.may_think; ++i)      // the reply's beginning is in the prompt
+                if (prompt_ids[i] == Neutrino2Tokenizer::MESSAGE_MODEL_ID || prompt_ids[i] == Neutrino2Tokenizer::CONTENT_TEXT_ID) rules.chosen(prompt_ids[i]);
+            dec.allowed = [&](uint32_t t) { return rules.allowed(t); };
+            dec.chosen = [&](uint32_t t) { rules.chosen(t); };
+        }
         auto last_sign = t0;
         uint32_t cur_tok = cache.start(dec, prompt_ids, system_ids, &reused_toks, [&] {
             const auto now = std::chrono::steady_clock::now();
@@ -599,7 +644,7 @@ struct HttpServer {
         const char* finish = "length";
         auto t_dec0 = std::chrono::steady_clock::now();
         while (true) {
-            if (cur_tok == Neutrino2Tokenizer::EOS_ID) { finish = "stop"; break; }
+            if (cur_tok == Neutrino2Tokenizer::EOS_ID || (rules.must_call && !calls.empty() && cur_tok == Neutrino2Tokenizer::CONTENT_TEXT_ID)) { finish = "stop"; break; }
             ++generated;
             if (cur_tok < 199998) parser.text(tok.decode_token(cur_tok));
             else parser.special(special_of(cur_tok));
@@ -620,10 +665,9 @@ struct HttpServer {
 
         double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
         double dec_tps = (dec_toks > 0 && dec_ms > 0.1) ? (dec_toks * 1000.0 / dec_ms) : 0.0;
-        if (client_gone) {
-            fprintf(stderr, "[server] client disconnected after %d tokens\n", generated);
-            return;
-        }
+        fprintf(stderr, "[server] %zu prompt tokens (%zu reused) in %.1f s, %d reply tokens at %.1f tok/s, %s\n", prompt_ids.size(), reused_toks,
+                ttft_ms / 1000, generated, dec_tps, client_gone ? "client disconnected" : finish);
+        if (client_gone) return;
 
         std::string usage = "{\"prompt_tokens\":" + std::to_string(prompt_ids.size()) +
                             ",\"completion_tokens\":" + std::to_string(generated) +
