@@ -60,6 +60,7 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
 - **Prompt Reuse (`src/n2_prefix_cache.h`):** a prompt that was read before is not read again. The logits are bit-identical to reading all of it.
   - *Rewinding:* besides the K/V, the model has short-conv states and 1,024-token attention rings that exist only for the last token. The server copies them to RAM (`--checkpoints`, 94 MiB each at `Q8_0` with the drafter) at the end of the system messages and of the last two prompts. A new chat, a retry, an edited message, or a reply that comes back changed goes on from the nearest one.
   - *On disk (`--cache-dir <dir>`, off by default):* system messages, and every conversation that is about to be overwritten or shut down, are saved with their K/V. Switching between chats and restarting the server then cost about a second. Files are checksummed, limited by `--cache-size` (old conversations go before system messages), and readable only by the user, but **not encrypted**: they contain the conversation's tokens.
+- **The CPU sleeps while the GPU works.** In a laptop both share a cooler. A CPU core that spins makes the GPU reach its temperature limit sooner, where the driver cuts the memory clock from 3.8 to 0.8 GHz.
 - **Native zero-dependency C++20 ByteLevel BPE tokenizer** (same token IDs as HuggingFace `tokenizers`).
 
 ---

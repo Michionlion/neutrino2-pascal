@@ -139,7 +139,7 @@ struct DraftHead {
         { void* a[] = { &logits, &top_part, &vocab }; run(f_top1, 256, 1, 256, a); }
         { void* a[] = { &top_part, &top }; run(f_top2, 1, 1, 32, a); }
         cu.check(cu.cuMemcpyDtoHAsync_v2(h_out, top, 8, gpu->stream), "draft top");
-        cu.check(cu.cuStreamSynchronize(gpu->stream), "draft step");
+        gpu->wait(gpu->stream, "draft step");
         return *h_out;
     }
 };

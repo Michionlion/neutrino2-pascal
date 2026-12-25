@@ -14,6 +14,8 @@
 #include <vector>
 #include <stdexcept>
 #include <algorithm>
+#include <chrono>
+#include <thread>
 
 // Minimal CUDA Driver API types (zero CUDA Toolkit headers needed at compile or runtime!)
 typedef int CUresult;
@@ -42,15 +44,14 @@ enum {
     CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE = 36,
     CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH = 37,
     CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY = 19,
-    CU_CTX_SCHED_AUTO = 0x00,
-    CU_CTX_SCHED_SPIN = 0x01,
-    CU_CTX_SCHED_YIELD = 0x02,
+    CU_CTX_SCHED_BLOCKING_SYNC = 0x04,
     CU_CTX_MAP_HOST = 0x08,
     CU_MEMHOSTALLOC_PORTABLE = 0x01,
     CU_MEMHOSTALLOC_DEVICEMAP = 0x02,
     CU_MEMHOSTALLOC_WRITECOMBINED = 0x04,
     CU_STREAM_NON_BLOCKING = 0x01,
     CU_EVENT_DEFAULT = 0x00,
+    CU_EVENT_BLOCKING_SYNC = 0x01,
     CU_EVENT_DISABLE_TIMING = 0x02,
 };
 
@@ -99,6 +100,7 @@ struct CudaDriver {
     CUresult (*cuStreamCreate)(CUstream*, unsigned int) = nullptr;
     CUresult (*cuStreamDestroy_v2)(CUstream) = nullptr;
     CUresult (*cuStreamSynchronize)(CUstream) = nullptr;
+    CUresult (*cuStreamQuery)(CUstream) = nullptr;
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int) = nullptr;
     CUresult (*cuEventCreate)(CUevent*, unsigned int) = nullptr;
     CUresult (*cuEventDestroy_v2)(CUevent) = nullptr;
@@ -189,6 +191,7 @@ struct CudaDriver {
         load_sym(cuStreamCreate, "cuStreamCreate");
         load_sym(cuStreamDestroy_v2, "cuStreamDestroy_v2");
         load_sym(cuStreamSynchronize, "cuStreamSynchronize");
+        load_sym(cuStreamQuery, "cuStreamQuery");
         load_sym(cuStreamWaitEvent, "cuStreamWaitEvent");
         load_sym(cuEventCreate, "cuEventCreate");
         load_sym(cuEventDestroy_v2, "cuEventDestroy_v2");
@@ -281,7 +284,8 @@ struct GpuContext {
             info.est_bw_gbs = (double)mem_khz * 1e3 * 2.0 * ((double)bus_bits / 8.0) / 1e9;
         }
 
-        cu.check(cu.cuCtxCreate_v2(&ctx, (getenv("N2_BLOCKING_SYNC") ? 0x04 : CU_CTX_SCHED_AUTO) | CU_CTX_MAP_HOST, dev), "cuCtxCreate");
+        // The CPU sleeps while it waits. In a laptop it shares a cooler with the GPU, and a core that spins costs the GPU its clocks.
+        cu.check(cu.cuCtxCreate_v2(&ctx, CU_CTX_SCHED_BLOCKING_SYNC | CU_CTX_MAP_HOST, dev), "cuCtxCreate");
         cu.check(cu.cuMemGetInfo_v2(&info.free_vram, &info.total_vram), "cuMemGetInfo");
         cu.check(cu.cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
 
@@ -316,6 +320,18 @@ struct GpuContext {
 
     // After some errors (an illegal access, a launch timeout) every later call in the context fails too.
     bool lost() { return cu.cuCtxSetCurrent(ctx) != CUDA_SUCCESS || cu.cuStreamSynchronize(stream) != CUDA_SUCCESS; }
+
+    // Wait until everything in the stream is done.
+    void wait(CUstream s, const char* what) {
+#ifndef _WIN32      // Short naps are over sooner after the end than the driver's sleep. On Windows they are too long.
+        static constexpr CUresult NOT_READY = 600;
+        CUresult r;
+        while ((r = cu.cuStreamQuery(s)) == NOT_READY) std::this_thread::sleep_for(std::chrono::microseconds(20));
+        cu.check(r, what);
+#else
+        cu.check(cu.cuStreamSynchronize(s), what);
+#endif
+    }
 
     CUfunction get_fn(const char* name) {
         CUfunction fn = nullptr;
