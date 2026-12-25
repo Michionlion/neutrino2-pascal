@@ -795,6 +795,7 @@ struct Neutrino2Engine {
                     h_sample_recent[n_rec++] = t;
             }
         }
+        const std::mt19937 before = rng;
         float u = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
         int vocab = VOCAB;
         CUdeviceptr d_cnt = d_sample_meta, d_max = d_sample_meta + 4, d_need = d_sample_meta + 8, d_out = d_sample_meta + 16;
@@ -810,7 +811,9 @@ struct Neutrino2Engine {
         cu.check(cu.cuMemcpyDtoHAsync_v2(h_sample_out, d_out, 8, st), "sample DtoH");
         gpu.wait(st, "sample wait");
         if (h_sample_out[1] == 0u) return h_sample_out[0];
-        // Rare overflow (>4096 candidates above max - 17.5*temp): rep_penalty was already applied in d_lg!
+        // Overflow (>4096 candidates above max - 17.5*temp). The CPU draws the same random number, so a seed gives the same reply either way.
+        // rep_penalty was already applied in d_lg!
+        rng = before;
         read_head(fallback_logits.data());
         return sampler::sample(fallback_logits, temp, top_p, top_k, {}, 1.0f, rng);
     }
