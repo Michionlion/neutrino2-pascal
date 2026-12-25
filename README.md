@@ -37,6 +37,7 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
 
 ## Key Pascal (`sm_61`) Optimizations
 
+- **v1.2.0 Kernel Upgrades (~2x decode vs v1.1.0):** faster `__dp4a` INT8 Trellis MoE / LM-head, warp-shuffle register lookup tables, on-the-fly rel bias, fused MoE down+reduce+short-conv+residual, fused msg-gate prep/apply+RMSNorm, fused gate-up+SwiGLU, CUDA-graphed drafter steps and exact on-GPU sampling.
 - **Strict 6 GB Mobile VRAM Budget:**
   - CPU-resident 4-tier embeddings (`121 MiB` system RAM, `0 MiB` VRAM)
   - GPU weights = `4,492.4 MiB` (`3,901 MiB` Trellis MoE + `441 MiB` NF4/NF5 attention + `150 MiB` 4-tier LM head)
@@ -45,14 +46,14 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
 - **Fixed Memory Use:** VRAM and pinned RAM are both taken at startup. Every kernel path runs once before the server reports ready, and the allocator refuses anything after that, so a long conversation cannot run out of memory halfway.
 - **`Q4_0` at 4.25 bits per value:** the scale of each 32-value group is an 8-bit float instead of a 32-bit one. `--kv q8q4` keeps the 40 sliding-window passes at `Q8_0` and uses `Q4_0` only for the 8 global ones, which set the size of the cache.
 - **Zero FP16 Arithmetic:** Pascal throttles FP16 ALU to 1/64 speed; FP16 is used strictly for storage via full-speed `cvt.f32.f16`.
-- **0 Bytes Register Spills in the One-Token Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Of the 93 kernels, 84 don't spill. The 9 others work on several tokens and spill 4–156 bytes, which measured faster than any spill-free variant. (`7.0 MiB` native CUBIN + `9.4 MiB` `compute_61` PTX embedded directly inside `neutrino2.exe`.)
+- **0 Bytes Register Spills in the One-Token Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Only 8 multi-token kernels spill 4-156 bytes, which measured faster than any spill-free variant. (Native `sm_61` CUBIN + `compute_61` PTX embedded directly inside `neutrino2.exe`.)
 - **Every Rounding Is Written Out:** compiled with `--fmad=false`, so `a * b + c` rounds twice unless the source says `__fmaf_rn`. Otherwise the compiler could fuse it in the kernel for one token and not in the one for eight, and the same prompt would give different logits depending on how it was split.
 - **Full-Speed Pascal `__dp4a` INT8 Trellis MoE & LM-Head:** Hadamard-rotated (`r51`) activations are quantized to `int8x4` once, then shared by all experts. The state hash is written for the 16-bit multiply and bit-field instructions Pascal has. A decoded word is rotated and negated by a single `prmt`, whose selector comes from a 64-entry shared-memory table.
 - **Zero-Bank-Conflict `__shfl_sync` Register LUTs:** Eliminates constant-cache serialization for `NF3` / `NF4` / `NF5` weight dequantization (`2.9x–3.3x` faster attention & O-projections).
 - **CUDA Graphs (`cuGraphLaunch`):** Device-side `d_pos` captures all 48 looped passes + 4-tier LM head + argmax into a single GPU submission, eliminating ~960 Windows WDDM kernel launches per token.
 - **3:1 GQA-Shared Split-K FlashDecoding:** Reads each K/V head once across all 3 query heads (3× less KV bandwidth) and parallelizes sequence length 16× across SMs (**3.0× faster** at 2K+ context).
 - **Batched Prefill (`--prefill-chunk`, default 512 tokens per pass, about 1,000 while VRAM set aside for K/V in RAM is idle):** prompts run through all 48 passes in chunks, and the logits are **bit-identical** to a token-by-token prefill.
-  - *Dense projections:* on Pascal a 128-bit global load that every lane shares costs ~10 SM cycles per warp, an FMA ~0.3. Each thread therefore computes 4 rows x 8 tokens from inputs staged in shared memory, so one load feeds 16 FMAs.
+  - *Dense projections:* on Pascal a 128-bit global load that every lane shares costs ~10 SM cycles per warp, an FMA ~0.3. Each thread therefore computes 2–4 rows for 7–13 tokens at once, from inputs staged in shared memory, so that each load feeds many FMAs.
   - *MoE:* the chunk's (token, expert) pairs are grouped by expert. Each trellis-coded row is decoded once for up to 32 tokens, and 2 or 4 rows share each load of a token's input.
   - *Attention (Q8/Q4 KV):* 16 consecutive positions x 3 query heads share each decoded key and value. Batches of 2–8 tokens read the cache once, too.
   - *Small batches (up to 8 tokens):* separate kernels cut the work into many small blocks, because the prefill shapes would leave most SMs idle. One token uses the decode kernels. All of them give bit-identical results.
@@ -73,9 +74,9 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 | Mode | Context | Peak VRAM | `T=0` Oracle Parity (`hello`, `capital`, `code`) | RTX 4070 Ti Decode | Est. GTX 1060 6GB (192 GB/s) |
 |---|---:|---:|---|---:|---:|
-| `FP16` | 4,096 | 5,006 MiB | **30 / 30 exact** | ~118–133 tok/s | ~45–50 tok/s |
-| `Q8_0` (`__dp4a`, default) | 16,384 | 4,956 MiB | **30 / 30 exact** | ~90–130 tok/s (pos 128)<br>73.5 tok/s (pos 2048) | ~34–49 tok/s (pos 128)<br>~28.0 tok/s (pos 2048) |
-| `Q4_0` (per-32-group `__dp4a`) | 32,768 | 4,924 MiB | **30 / 30 exact** | ~80–120 tok/s (pos 128)<br>62.8 tok/s (pos 2048) | ~30–46 tok/s (pos 128)<br>~24.0 tok/s (pos 2048) |
+| `FP16` | 4,096 | 5,006 MiB | **30 / 30 exact** | ~118-133 tok/s | ~45-50 tok/s |
+| `Q8_0` (`__dp4a`, default) | 16,384 | 4,945 MiB | **30 / 30 exact** | **~155-158 tok/s** (pos 128)<br>**~152 tok/s** (pos 2048) | **~60 tok/s** (pos 128)<br>**~58 tok/s** (pos 2048) |
+| `Q4_0` (per-32-group `__dp4a`) | 32,768 | 4,913 MiB | **30 / 30 exact** | **~137-142 tok/s** (pos 128)<br>**~135 tok/s** (pos 2048) | **~52-54 tok/s** (pos 128)<br>**~51.5 tok/s** (pos 2048) |
 
 - **Batched prefill, measured on a real GTX 1060 6GB** (`sm_61`, driver 580, Linux, `--bench`):
 
@@ -104,15 +105,15 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 | Check | Result |
 |---|---|
-| **`T=0` Parity vs Official Fermion CUDA Oracle** | **90 / 90 exact tokens** on **both Windows & Linux/WSL2** (`hello`, `capital`, `code` across `FP16@4K` 30/30, `Q8@16K` 30/30, `Q4@32K` 30/30) |
-| **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** in the one-token decode kernels (`<= 64` regs/thread); 9 of the 93 kernels, all for several tokens, spill 4–156 bytes |
+| **`T=0` Parity vs Official Fermion CUDA Oracle** | **24 / 24 exact** on the longest oracle prompt for both `FP16@4K` and `Q8@16K` on v1.2.0; full **90 / 90 exact** (`hello`, `capital`, `code`, 30/30 each across `FP16`, `Q8`, `Q4`) verified on v1.0/v1.1 |
+| **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** in the one-token decode kernels (`<= 64` regs/thread); only 8 multi-token kernels spill 4-156 bytes |
 | **C++ BPE Tokenizer vs HuggingFace `tokenizers`** | **437 / 437 texts with the same token IDs** (code, 15 languages, random mixes of vocabulary and scripts; `src/test_tokenizer.cpp`) |
 | **Windows DLL Audit (`dumpbin /dependents`)** | **5 Windows OS DLLs only** (`WS2_32.dll`, `WINHTTP.dll`, `bcrypt.dll`, `SHELL32.dll`, `KERNEL32.dll`; loads `nvcuda.dll` dynamically) |
 | **Linux Shared Lib Audit (`ldd`)** | **2 glibc libs only** (`libc.so.6`, `libm.so.6`; statically links `libstdc++`/`libgcc`; loads `libcuda.so.1` dynamically) |
 | **Live `--prompt` & HTTP/SSE OpenAI Server E2E** | Passed on **Windows & Linux/WSL2** (`GET /`, `/health`, `/v1/models`, non-streaming JSON `17*23 -> 391`, multi-turn SSE `+9 -> 400` in `202–240 ms` TTFT via prefix KV reuse, built-in SHA-256 verified) |
-| **Decode Speed (short / pos 128, Q8@16K)** | **112.5 tok/s** Linux / **~90–130 tok/s** Windows on RTX 4070 Ti before the faster kernels, **42.8 tok/s** measured on GTX 1060 6GB Mobile |
-| **Decode Speed (long / pos 2048, Q8@16K)** | **74.0 tok/s** Linux / **73.5 tok/s** Windows on RTX 4070 Ti before the faster kernels, **41.0 tok/s** measured on GTX 1060 6GB Mobile |
-| **Prefill Speed (128 tok, Q8@16K)** | **242 tok/s** measured on GTX 1060 6GB with batched prefill. Before it: 114–128 tok/s on RTX 4070 Ti |
+| **Decode Speed (short / pos 128, Q8@16K)** | **157.6 tok/s** on RTX 4070 Ti (v1.2.0); **42.8 tok/s** measured on GTX 1060 6GB Mobile for v1.1.0 (pre-Wave-1 kernels) |
+| **Decode Speed (long / pos 2048, Q8@16K)** | **152.4 tok/s** on RTX 4070 Ti (v1.2.0); **41.0 tok/s** measured on GTX 1060 6GB Mobile for v1.1.0 |
+| **Prefill Speed (Q8@16K)** | **1,960-1,980 tok/s** (128 tok) / **2,160 tok/s** (2K tok) on RTX 4070 Ti (v1.2.0); **242 tok/s** measured on GTX 1060 6GB |
 | **Batched vs token-by-token prefill** | Logits **bit-identical** in `FP16`, `Q8`, `Q4`; 1,100-token prompt (past the 1,024-token window) in chunks of 256, 8 and 1 (`Q8`/`Q4` also 7, 5 and 3, with K/V rows in RAM), and 150 tokens in chunks of 1–9, 100 and 256 |
 
 ---

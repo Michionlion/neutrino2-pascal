@@ -89,32 +89,42 @@ struct Neutrino2Engine {
 
     // Compiled CUDA functions
     CUfunction fn_block_attn_res[4] = {};       // for 2..5 states
+    CUfunction fn_res_rmsnorm[4] = {}, fn_res_rmsnorm_i8[4] = {};     // fused block_attn_res + rmsnorm_r51
     CUfunction fn_msg_gate_down = nullptr;
     CUfunction fn_msg_gate_down_batch = nullptr, fn_msg_gate_apply_batch = nullptr, fn_router_logits_batch = nullptr;     // for T > SMALL_T
     CUfunction fn_msg_gate_apply[3] = {};       // 1, 4, 8 tokens per block
+    CUfunction fn_msg_gate_apply_rmsnorm[2] = {}; // fused 1-tok msg_gate_apply + rmsnorm_r51(_i8)
+    CUfunction fn_msg_gate_prep[4] = {};        // fused 1-tok block_attn_res + msg_gate_down (2..5 states)
     CUfunction fn_rmsnorm_r51_2304 = nullptr, fn_rmsnorm_r51_2304_i8 = nullptr;     // _i8: quantized output for the experts
     CUfunction fn_eora_b[2] = {};               // 1, 4 tokens per block
     CUfunction fn_qkv[2][SMALL_T + 1] = {};     // [K and V in NF5][tokens], up to SMALL_T tokens
     CUfunction fn_kv_qkv_prep_1tok = nullptr;
     CUfunction fn_gqa_splitk1 = nullptr;
     CUfunction fn_gqa_reduce = nullptr;
+    CUfunction fn_gqa_reduce_h8q3 = nullptr;
     CUfunction fn_o_h8q3 = nullptr;
     CUfunction fn_oproj_sconv_resid = nullptr;
     CUfunction fn_oproj[5] = {};                // 1..4 tokens
     CUfunction fn_router_logits[2] = {};        // 1, 4 tokens per block
+    CUfunction fn_router_fused_t1 = nullptr;
     CUfunction fn_router_select = nullptr;
     CUfunction fn_moe_gu = nullptr;
+    CUfunction fn_moe_gu_swiglu = nullptr;
     CUfunction fn_swiglu_r51_dn = nullptr;
     CUfunction fn_moe_dn = nullptr;
+    CUfunction fn_moe_dn_reduce_1tok = nullptr;
     CUfunction fn_moe_reduce = nullptr;
     CUfunction fn_lm_t1[4] = {}, fn_lm_t2[4] = {}, fn_lm_t3[4] = {}, fn_lm_t0[4] = {};     // 1, 2, 4, 8 tokens
     CUfunction fn_argmax1 = nullptr;
     CUfunction fn_argmax2 = nullptr;
     CUfunction fn_inc_pos = nullptr;
+    CUfunction fn_sample_rep_init = nullptr, fn_sample_find_max = nullptr, fn_sample_compact = nullptr, fn_sample_select = nullptr;
 
     // Chunked prefill (see forward_chunk)
     CUfunction fn_kv_prep_chunk = nullptr, fn_kv_prep_prompt = nullptr;
     CUfunction fn_kv_commit_chunk = nullptr;
+    CUfunction fn_spec_commit_kv = nullptr;
+    CUfunction fn_spec_commit_sconv = nullptr;
     CUfunction fn_sconv_state_commit = nullptr;
     CUfunction fn_sconv_resid_chunk = nullptr;
     CUfunction fn_moe_wsum_chunk = nullptr;
@@ -211,8 +221,16 @@ struct Neutrino2Engine {
     DraftHead draft;
     CopyDraft copy_draft;
     bool draft_on = false;
+    struct SpecCommitDesc {
+        CUdeviceptr k_stage, v_stage, k_stage_sc, v_stage_sc;
+        CUdeviceptr k_cache, v_cache, k_cache_sc, v_cache_sc;
+        CUdeviceptr k_raw, v_raw, o_out, moe_sum;
+        CUdeviceptr k_sconv, v_sconv, o_sconv, mlp_sconv;
+        int is_sliding, kv_cap, kv_mode, pad;
+    };
     struct {                                               // K/V staging and conv inputs of every pass, kept until the
         CUdeviceptr k_stage = 0, v_stage = 0, k_sc = 0, v_sc = 0, k_raw = 0, v_raw = 0, o_out = 0, moe_sum = 0;   // accepted length is known
+        CUdeviceptr descs = 0;                             // [NUM_PASSES] SpecCommitDesc for 2-launch commit!
         HeadOut head;                                      // for SMALL_T tokens
         int row = -1;                                      // the token being verified (-1: none, see read_head)
         bool on_host = false;                              // the argmax ids have arrived in h_argmax_id
@@ -224,9 +242,10 @@ struct Neutrino2Engine {
 
     int small_t = SMALL_T;                                 // 0 turns the small-batch kernels off (benchmarks)
 
-    // CUDA Graph execs (eliminates ~800 Windows WDDM kernel launches per token!)
+    // CUDA Graph execs (eliminates ~800 Windows WDDM kernel launches per token & speculative verify round!)
     CUgraphExec graph_decode_exec = nullptr;
     CUgraphExec graph_body_exec = nullptr;
+    CUgraphExec graph_spec_exec[SMALL_T + 1] = {};         // per-width T=2..SMALL_T speculative verify graphs!
     bool use_cuda_graphs = true;
 
     // Per-pass KV & short-conv states (48 passes)
@@ -271,6 +290,14 @@ struct Neutrino2Engine {
     CUdeviceptr d_moe_dn = 0;        // [8, 2304]
     HeadOut head_out;                // for 1 token
     CUdeviceptr d_pos = 0;           // [1] int32 device-side token position (for CUDA Graphs!)
+    CUdeviceptr d_sync_cnt = 0;      // [max(256, chunk_cap)] self-resetting CTA arrival counters for fused glue kernels
+    size_t sync_cnt_bytes = 0;
+    // On-GPU exact sampler scratch (<36 KiB VRAM!)
+    CUdeviceptr d_sample_cand_val = 0, d_sample_cand_id = 0, d_sample_blk_max = 0;
+    CUdeviceptr d_sample_meta = 0;   // [0]=cand_cnt(u32), [1]=max(f32), [2]=need_max(i32), [3..4]=out(u32[2])
+    CUdeviceptr d_sample_recent = 0; // mapped-host [64] uint32_t deduplicated recent IDs
+    uint32_t* h_sample_recent = nullptr;
+    uint32_t* h_sample_out = nullptr;
 
     // Pinned host staging ring (256 slots -> zero CPU/GPU overwrite race during long prefills!)
     int embed_slots = 256;           // or more, for a larger chunk
@@ -346,7 +373,11 @@ struct Neutrino2Engine {
         }
 
         gpu.load_module(g_n2_sm61_cubin, g_n2_sm61_cubin_len, g_n2_compute61_ptx, g_n2_compute61_ptx_len);
-        for (int i = 0; i < 4; ++i) fn_block_attn_res[i] = gpu.get_fn(("n2_block_attn_res_s" + std::to_string(i + 2)).c_str());
+        for (int i = 0; i < 4; ++i) {
+            fn_block_attn_res[i] = gpu.get_fn(("n2_block_attn_res_s" + std::to_string(i + 2)).c_str());
+            fn_res_rmsnorm[i]    = gpu.get_fn(("n2_res_rmsnorm_r51_s" + std::to_string(i + 2)).c_str());
+            fn_res_rmsnorm_i8[i] = gpu.get_fn(("n2_res_rmsnorm_r51_i8_s" + std::to_string(i + 2)).c_str());
+        }
         fn_msg_gate_down      = gpu.get_fn("n2_msg_gate_down");
         fn_msg_gate_apply[0]  = gpu.get_fn("n2_msg_gate_apply_t1");
         fn_msg_gate_apply[1]  = gpu.get_fn("n2_msg_gate_apply_t4");
@@ -354,6 +385,9 @@ struct Neutrino2Engine {
         fn_msg_gate_down_batch  = gpu.get_fn("n2_msg_gate_down_batch");
         fn_msg_gate_apply_batch = gpu.get_fn("n2_msg_gate_apply_batch");
         fn_router_logits_batch  = gpu.get_fn("n2_router_logits_batch");
+        fn_msg_gate_apply_rmsnorm[0] = gpu.get_fn("n2_msg_gate_apply_rmsnorm_t1");
+        fn_msg_gate_apply_rmsnorm[1] = gpu.get_fn("n2_msg_gate_apply_rmsnorm_t1_i8");
+        for (int i = 0; i < 4; ++i) fn_msg_gate_prep[i] = gpu.get_fn(("n2_msg_gate_prep_down_s" + std::to_string(i + 2)).c_str());
         fn_rmsnorm_r51_2304   = gpu.get_fn("n2_rmsnorm_r51_2304");
         fn_rmsnorm_r51_2304_i8 = gpu.get_fn("n2_rmsnorm_r51_2304_i8");
         for (int i = 0; i < 2; ++i) {
@@ -366,12 +400,16 @@ struct Neutrino2Engine {
         fn_kv_qkv_prep_1tok   = gpu.get_fn("n2_kv_qkv_prep_1tok");
         fn_gqa_splitk1        = gpu.get_fn("n2_gqa_splitk_stage1");
         fn_gqa_reduce         = gpu.get_fn("n2_gqa_reduce");
+        fn_gqa_reduce_h8q3    = gpu.get_fn("n2_gqa_reduce_h8q3");
         fn_o_h8q3             = gpu.get_fn("n2_o_h8q3");
         fn_oproj_sconv_resid  = gpu.get_fn("n2_oproj_sconv_resid_1tok");
+        fn_router_fused_t1    = gpu.get_fn("n2_router_fused_t1");
         fn_router_select      = gpu.get_fn("n2_router_select_top8");
         fn_moe_gu             = gpu.get_fn("n2_moe_gu_trellis");
+        fn_moe_gu_swiglu      = gpu.get_fn("n2_moe_gu_swiglu_1tok");
         fn_swiglu_r51_dn      = gpu.get_fn("n2_swiglu_r51_dn");
         fn_moe_dn             = gpu.get_fn("n2_moe_dn_trellis");
+        fn_moe_dn_reduce_1tok = gpu.get_fn("n2_moe_dn_reduce_1tok");
         fn_moe_reduce         = gpu.get_fn("n2_moe_reduce_sconv_resid_1tok");
         for (int i = 0; i < 4; ++i) {
             const std::string nt = "_t" + std::to_string(1 << i);
@@ -383,9 +421,15 @@ struct Neutrino2Engine {
         fn_argmax1            = gpu.get_fn("n2_argmax_stage1");
         fn_argmax2            = gpu.get_fn("n2_argmax_stage2");
         fn_inc_pos            = gpu.get_fn("n2_inc_pos");
+        fn_sample_rep_init    = gpu.get_fn("n2_sample_rep_init");
+        fn_sample_find_max    = gpu.get_fn("n2_sample_find_max");
+        fn_sample_compact     = gpu.get_fn("n2_sample_compact");
+        fn_sample_select      = gpu.get_fn("n2_sample_select");
         fn_kv_prep_chunk      = gpu.get_fn("n2_kv_qkv_prep_chunk");
         fn_kv_prep_prompt     = gpu.get_fn("n2_kv_qkv_prep_prompt");
         fn_kv_commit_chunk    = gpu.get_fn("n2_kv_commit_chunk");
+        fn_spec_commit_kv     = gpu.get_fn("n2_spec_commit_kv_all48");
+        fn_spec_commit_sconv  = gpu.get_fn("n2_spec_commit_sconv_all48");
         fn_sconv_state_commit = gpu.get_fn("n2_sconv_state_commit");
         fn_sconv_resid_chunk  = gpu.get_fn("n2_sconv_resid_chunk");
         fn_moe_wsum_chunk     = gpu.get_fn("n2_moe_wsum_chunk");
@@ -498,7 +542,7 @@ struct Neutrino2Engine {
         d_k_raw       = gpu.alloc(1024 * sizeof(float), "k_raw");
         d_v_raw       = gpu.alloc(1024 * sizeof(float), "v_raw");
         d_q_ready     = gpu.alloc(3072 * sizeof(float), "q_ready");
-        d_rel_bias    = gpu.alloc(24 * 1024 * sizeof(float), "rel_bias");
+        d_rel_bias    = gpu.alloc(24 * 16 * sizeof(float), "rel_states");
         d_sink        = gpu.alloc(24 * sizeof(float), "sink");
         d_attn_part_out = gpu.alloc(24 * 16 * 128 * sizeof(float), "attn_part_out");
         d_attn_part_m = gpu.alloc(24 * 16 * sizeof(float), "attn_part_m");
@@ -515,6 +559,12 @@ struct Neutrino2Engine {
         d_moe_dn      = gpu.alloc(8 * 2304 * sizeof(float), "moe_dn");
         head_out      = alloc_head_out(1);
         d_pos         = gpu.alloc(sizeof(int32_t), "pos");
+        sync_cnt_bytes = (size_t)std::max(256, prefill_chunk) * sizeof(uint32_t);
+        d_sync_cnt    = gpu.alloc(sync_cnt_bytes, "sync_cnt");
+        d_sample_cand_val = gpu.alloc(4096 * sizeof(float), "samp_cval");
+        d_sample_cand_id  = gpu.alloc(4096 * sizeof(uint32_t), "samp_cid");
+        d_sample_blk_max  = gpu.alloc(128 * sizeof(float), "samp_bmax");
+        d_sample_meta     = gpu.alloc(64, "samp_meta");
         scratch_bytes_total = gpu.vram_allocated - before_scr;
 
         chunk_cap = (prefill_chunk > 1) ? prefill_chunk : 0;
@@ -531,11 +581,15 @@ struct Neutrino2Engine {
 
         void* h_tmp = nullptr;
         embed_slots = std::max({ embed_slots, chunk_cap, wide.cap });
-        d_embed_ring = gpu.alloc_mapped_host((size_t)embed_slots * HIDDEN * sizeof(float) + 256, &h_tmp, "pinned_io");
+        d_embed_ring = gpu.alloc_mapped_host((size_t)embed_slots * HIDDEN * sizeof(float) + 576, &h_tmp, "pinned_io");
         gpu.cu.check(gpu.cu.cuEventCreate(&embed_read, CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING), "embed event");
         h_embed_ring = reinterpret_cast<float*>(h_tmp);
-        h_argmax_id  = reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(h_tmp) + (size_t)embed_slots * HIDDEN * sizeof(float));
-        h_argmax_val = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(h_tmp) + (size_t)embed_slots * HIDDEN * sizeof(float) + 64);
+        uint8_t* h_tail = reinterpret_cast<uint8_t*>(h_tmp) + (size_t)embed_slots * HIDDEN * sizeof(float);
+        h_argmax_id  = reinterpret_cast<uint32_t*>(h_tail);
+        h_argmax_val = reinterpret_cast<float*>(h_tail + 64);
+        h_sample_out = reinterpret_cast<uint32_t*>(h_tail + 128);
+        h_sample_recent = reinterpret_cast<uint32_t*>(h_tail + 256);
+        d_sample_recent = d_embed_ring + (uint64_t)embed_slots * HIDDEN * sizeof(float) + 256;
 
         reset_cache();
         if (!quiet) {
@@ -552,6 +606,7 @@ struct Neutrino2Engine {
     void destroy_graphs() {
         if (graph_decode_exec) { gpu.cu.cuGraphExecDestroy(graph_decode_exec); graph_decode_exec = nullptr; }
         if (graph_body_exec)   { gpu.cu.cuGraphExecDestroy(graph_body_exec);   graph_body_exec = nullptr; }
+        for (auto& g : graph_spec_exec) if (g) { gpu.cu.cuGraphExecDestroy(g); g = nullptr; }
     }
 
     ~Neutrino2Engine() {
@@ -562,6 +617,7 @@ struct Neutrino2Engine {
     void reset_cache() {
         tail.sync();            // a request that failed may have left copies running
         seek(0);
+        if (d_sync_cnt) gpu.cu.check(gpu.cu.cuMemsetD8Async(d_sync_cnt, 0, sync_cnt_bytes, gpu.stream), "zero sync_cnt");
         for (int p = 0; p < NUM_PASSES; ++p) {
             gpu.cu.check(gpu.cu.cuMemsetD8Async(passes[p].k_sconv, 0, 1024 * 3 * sizeof(float), gpu.stream), "zero k_sconv");
             gpu.cu.check(gpu.cu.cuMemsetD8Async(passes[p].v_sconv, 0, 1024 * 3 * sizeof(float), gpu.stream), "zero v_sconv");
@@ -598,6 +654,22 @@ struct Neutrino2Engine {
         HeadOut& h = spec_buf.head;
         put(h.logits, T * VOCAB * F); put(h.blk_vals, T * 256 * F); put(h.blk_ids, T * 256 * F); put(h.id, T * F); put(h.val, T * F);
         if (at > end) throw std::logic_error("the buffers for checking drafts do not fit");
+        std::vector<SpecCommitDesc> hd(NUM_PASSES);
+        for (int p = 0; p < NUM_PASSES; ++p) {
+            const uint64_t o = (uint64_t)p * SMALL_T;
+            const auto& kv = passes[p];
+            hd[p] = {
+                spec_buf.k_stage + o * 2048, spec_buf.v_stage + o * 2048,
+                spec_buf.k_sc + o * 32, spec_buf.v_sc + o * 32,
+                kv.k_cache, kv.v_cache, kv.k_sc, kv.v_sc,
+                spec_buf.k_raw + o * 1024 * F, spec_buf.v_raw + o * 1024 * F,
+                spec_buf.o_out + o * HIDDEN * F, spec_buf.moe_sum + o * HIDDEN * F,
+                kv.k_sconv, kv.v_sconv, kv.o_sconv, kv.mlp_sconv,
+                kv.is_sliding ? 1 : 0, kv.cap, (int)kv.mode, 0
+            };
+        }
+        spec_buf.descs = gpu.alloc(NUM_PASSES * sizeof(SpecCommitDesc), "s_descs");
+        gpu.cu.check(gpu.cu.cuMemcpyHtoD_v2(spec_buf.descs, hd.data(), NUM_PASSES * sizeof(SpecCommitDesc)), "spec descs HtoD");
         draft_on = true;
         reset_cache();
         printf("[engine] Drafter ready: %.1f MiB, VRAM allocated=%.1f MiB\n", (gpu.vram_allocated - before) / 1048576.0, gpu.vram_allocated / 1048576.0);
@@ -627,9 +699,22 @@ struct Neutrino2Engine {
                 std::vector<uint32_t> out;
                 // 2000 is not in the text yet: nothing to copy, so the drafter runs.
                 speculate(2000, SMALL_T - 1, 0.0f, [&](int) { return read_head(nullptr); }, out);
+                if (start == 0) {
+                    // Pre-capture all per-width speculative verify graphs (T = 2..SMALL_T) before sealing VRAM!
+                    for (int tw = 2; tw <= SMALL_T && pos + tw <= max_seq; ++tw) {
+                        struct Pick { std::function<uint32_t(int)>& p; int& row; ~Pick() { p = nullptr; row = -1; } } cp{ spec_pick, spec_buf.row };
+                        spec_pick = [&](int) { return read_head(nullptr); };
+                        forward_chunk(toks.data(), tw, false);
+                    }
+                }
             }
         }
         spec_stats = {};
+        {
+            std::mt19937 wrng(1);
+            std::vector<float> wlg(VOCAB);
+            sample_head_gpu(0.6f, 0.95f, 64, {}, 1.0f, wrng, wlg);
+        }
         reset_cache();
         gpu.sealed = true;
     }
@@ -644,11 +729,8 @@ struct Neutrino2Engine {
         const auto now = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
         const double t0 = now();
         max_k = std::min({ max_k, SMALL_T - 1, max_seq - pos - 1 });
-        auto head = [&](CUdeviceptr x, CUdeviceptr nw, CUdeviceptr xn, CUdeviceptr xr, CUdeviceptr lg) {
-            int xs = HIDDEN, os = HIDDEN; float eps = 1e-6f;
-            void* a[] = { &x, &nw, &nw, &nw, &W.head_sg, &W.head_Q, &xn, &xr, &xs, &os, &eps };
-            launch_b(2, fn_rmsnorm_r51_2304, 1, 1, 1, 256, 1, 1, a);
-            lm_head(xn, xr, 1, { lg }, 0, true);
+        auto head = [&](CUdeviceptr xn, CUdeviceptr xr, CUdeviceptr lg) {
+            lm_head(xn, xr, 1, { lg }, 0, true, true);
         };
         for (uint32_t t : copy_draft.suggest(kv_tokens, cur, max_k)) {
             if (t == stop_tok) break;
@@ -656,7 +738,7 @@ struct Neutrino2Engine {
         }
         for (int k = 0; k < max_k && pos > 0 && T == k + 1; ++k) {
             W.embed.lookup_normed(toks[k], draft.h_emb, 1e-6f);
-            const DraftHead::Out o = draft.step(k, pos - 1, head);
+            const DraftHead::Out o = draft.step(k, pos - 1, W.head_sg, W.head_Q, W.head_inv_perm, head, use_cuda_graphs && !prof);
             spec_stats.drafted++;
             conf *= o.p;
             if (conf < min_conf || (uint32_t)o.id == stop_tok) break;   // never commit an end token: the caller stops at it
@@ -693,6 +775,46 @@ struct Neutrino2Engine {
         return (uint32_t)(std::max_element(out, out + VOCAB) - out);
     }
 
+    // On-GPU exact top-k/top-p/temperature/rep-penalty sampler for unconstrained decoding (!allowed).
+    // Avoids 800 KB/tok (and up to 6.4 MB/spec-round) PCIe DtoH copies + CPU 200K scans!
+    uint32_t sample_head_gpu(float temp, float top_p, int top_k, const std::vector<uint32_t>& recent, float rep_penalty,
+                             std::mt19937& rng, std::vector<float>& fallback_logits) {
+        auto& cu = gpu.cu;
+        CUstream st = gpu.stream;
+        const bool spec = spec_buf.row >= 0;
+        const uint64_t row = spec ? (uint64_t)spec_buf.row : 0ULL;
+        CUdeviceptr d_lg  = (spec ? spec_buf.head.logits : head_out.logits) + row * VOCAB * sizeof(float);
+        CUdeviceptr d_aid = (spec ? spec_buf.head.id     : head_out.id)     + row * sizeof(uint32_t);
+        CUdeviceptr d_avl = (spec ? spec_buf.head.val    : head_out.val)    + row * sizeof(float);
+
+        int n_rec = 0;
+        if (rep_penalty > 1.0f) {
+            for (size_t i = 0; i < recent.size() && n_rec < 64; ++i) {
+                const uint32_t t = recent[i];
+                if (t < (uint32_t)VOCAB && std::find(recent.begin(), recent.begin() + i, t) == recent.begin() + i)
+                    h_sample_recent[n_rec++] = t;
+            }
+        }
+        float u = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+        int vocab = VOCAB;
+        CUdeviceptr d_cnt = d_sample_meta, d_max = d_sample_meta + 4, d_need = d_sample_meta + 8, d_out = d_sample_meta + 16;
+
+        void* a1[] = { &d_lg, &d_sample_recent, &n_rec, &rep_penalty, &vocab, &d_aid, &d_avl, &d_cnt, &d_max, &d_need };
+        cu.check(cu.cuLaunchKernel(fn_sample_rep_init, 1, 1, 1, 64, 1, 1, 0, st, a1, nullptr), "sample rep");
+        void* a2[] = { &d_lg, &vocab, &d_need, &d_sample_blk_max };
+        cu.check(cu.cuLaunchKernel(fn_sample_find_max, 128, 1, 1, 256, 1, 1, 0, st, a2, nullptr), "sample max");
+        void* a3[] = { &d_lg, &vocab, &temp, &d_need, &d_max, &d_sample_blk_max, &d_cnt, &d_sample_cand_val, &d_sample_cand_id };
+        cu.check(cu.cuLaunchKernel(fn_sample_compact, 128, 1, 1, 256, 1, 1, 0, st, a3, nullptr), "sample compact");
+        void* a4[] = { &d_cnt, &d_sample_cand_val, &d_sample_cand_id, &temp, &top_p, &top_k, &u, &d_out };
+        cu.check(cu.cuLaunchKernel(fn_sample_select, 1, 1, 1, 256, 1, 1, 0, st, a4, nullptr), "sample select");
+        cu.check(cu.cuMemcpyDtoHAsync_v2(h_sample_out, d_out, 8, st), "sample DtoH");
+        gpu.wait(st, "sample wait");
+        if (h_sample_out[1] == 0u) return h_sample_out[0];
+        // Rare overflow (>4096 candidates above max - 17.5*temp): rep_penalty was already applied in d_lg!
+        read_head(fallback_logits.data());
+        return sampler::sample(fallback_logits, temp, top_p, top_k, {}, 1.0f, rng);
+    }
+
     // Start a kernel: grid g, block b. bucket: where a StageProfile counts its time.
     void launch_b(int bucket, CUfunction fn, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz, void** args) {
         auto& cu = gpu.cu;
@@ -721,10 +843,15 @@ struct Neutrino2Engine {
     }
     void router(const LayerWeights& L, CUdeviceptr x_norm, CUdeviceptr scores, CUdeviceptr biased, CUdeviceptr ids, CUdeviceptr wts, uint32_t T) {
         CUdeviceptr rw = L.router_w, rb = L.router_bias;
+        if (T == 1) {
+            void* a[] = { &x_norm, &rw, &rb, &scores, &biased, &ids, &wts, &d_sync_cnt };
+            launch_b(8, fn_router_fused_t1, 32, 1, 1, 128, 1, 1, a);
+            return;
+        }
         int iT = (int)T;
         void* a_l[] = { &x_norm, &rw, &rb, &scores, &biased, &iT };
         if (T > SMALL_T) launch_b(8, fn_router_logits_batch, 2, (T + F16_NT - 1) / F16_NT, 1, 256, 1, 1, a_l);
-        else             launch_b(8, fn_router_logits[T > 1], 32, T > 1 ? (T + 3) / 4 : 1, 1, 128, 1, 1, a_l);
+        else             launch_b(8, fn_router_logits[1], 32, (T + 3) / 4, 1, 128, 1, 1, a_l);
         void* a_s[] = { &scores, &biased, &ids, &wts };
         launch_b(8, fn_router_select, 1, T, 1, 32, 1, 1, a_s);
     }
@@ -760,6 +887,36 @@ struct Neutrino2Engine {
         launch_b(1, fn_block_attn_res[n_stack - 1], (uint32_t)n_q, T, 1, 256, 1, 1, args);
     }
 
+    // Fused block_attn_res + rmsnorm_r51_2304(_i8): avoids writing/reading attn_mix in global memory and saves 1 launch.
+    void res_rmsnorm(CUdeviceptr stack, int stride, int n_stack, CUdeviceptr cur, CUdeviceptr queries,
+                     CUdeviceptr nw0, CUdeviceptr nw1, CUdeviceptr nw2, CUdeviceptr sg, CUdeviceptr q9,
+                     CUdeviceptr x_norm, CUdeviceptr x_rot, int n_q, int out_stride, uint32_t T, bool is_i8) {
+        float eps = 1e-6f;
+        if (n_stack < 1 || n_stack > 4) throw std::runtime_error("res_rmsnorm: bad stack");
+        void* args[] = { &stack, &cur, &queries, &nw0, &nw1, &nw2, &sg, &q9, &x_norm, &x_rot, &stride, &out_stride, &eps };
+        launch_b(2, (is_i8 ? fn_res_rmsnorm_i8 : fn_res_rmsnorm)[n_stack - 1], (uint32_t)n_q, T, 1, 256, 1, 1, args);
+    }
+
+    // Fused 1-token block_attn_res (x + message) + msg_gate_down + msg_gate_apply + rmsnorm_r51(_i8).
+    // Saves 72 launches/tok vs separate block_attn_res + msg_gate_down + apply.
+    void msg_gate_prep_rmsnorm_1tok(const LayerWeights& L, int first, int n,
+                                    CUdeviceptr x_stack, int stack_len, CUdeviceptr x_cur, CUdeviceptr x_queries,
+                                    int x_is_3stream, int x_mix, CUdeviceptr bank, CUdeviceptr msg_queries,
+                                    CUdeviceptr g, CUdeviceptr gated_out, CUdeviceptr nw0, CUdeviceptr nw1, CUdeviceptr nw2,
+                                    CUdeviceptr sg, CUdeviceptr q9, CUdeviceptr x_norm, CUdeviceptr x_rot, bool is_i8) {
+        CUdeviceptr d[3], f[3], w[3];
+        for (int i = 0; i < 3; ++i) { const int m = first + std::min(i, n - 1); d[i] = L.mg_down[m]; f[i] = L.mg_forget[m]; w[i] = L.mg_gain[m]; }
+        float eps = 1e-6f; const uint32_t ng = (uint32_t)n; int os = n * HIDDEN;
+        int i3 = x_is_3stream, ix = x_mix;
+        if (stack_len < 1 || stack_len > 4) throw std::runtime_error("msg_gate_prep: bad stack");
+        void* a[] = { &x_stack, &x_cur, &x_queries, &bank, &msg_queries, &d[0], &d[1], &d[2],
+                      &g, &d_attn_mix, &d_msgs, &i3, &first, &ix, &eps };
+        launch_b(1, fn_msg_gate_prep[stack_len - 1], 4, ng, 1, 256, 1, 1, a);
+        void* b[] = { &d_attn_mix, &d_msgs, &g, &f[0], &f[1], &f[2], &w[0], &w[1], &w[2], &gated_out, &i3, &first,
+                      &nw0, &nw1, &nw2, &sg, &q9, &x_norm, &x_rot, &os, &eps, &d_sync_cnt };
+        launch_b(1, fn_msg_gate_apply_rmsnorm[is_i8 ? 1 : 0], 9, ng, 1, 256, 1, 1, b);
+    }
+
     // Blend the loop messages into x: gates first .. first + n - 1 (0..2 = Q, K, V; 3 = FFN). x has one stream, or one per gate.
     void msg_gate(const LayerWeights& L, int first, int n, CUdeviceptr x, int x_per_gate, CUdeviceptr msgs, CUdeviceptr g, CUdeviceptr out, uint32_t T) {
         CUdeviceptr d[3], f[3], w[3];
@@ -776,11 +933,10 @@ struct Neutrino2Engine {
     }
 
     // Final mix, norm and rotation of T tokens: what the head reads.
-    void head_input(CUdeviceptr stack, int stride, int n_stack, CUdeviceptr hidden, CUdeviceptr mix, CUdeviceptr x_norm, CUdeviceptr x_rot, uint32_t T) {
-        block_attn_res(stack, stride, n_stack, hidden, W.final_res_q, 1, mix, T);
-        int xs = HIDDEN, os = HIDDEN; float eps = 1e-6f;
-        void* args[] = { &mix, &W.final_norm_w, &W.final_norm_w, &W.final_norm_w, &W.head_sg, &W.head_Q, &x_norm, &x_rot, &xs, &os, &eps };
-        launch_b(2, fn_rmsnorm_r51_2304, 1, T, 1, 256, 1, 1, args);
+    void head_input(CUdeviceptr stack, int stride, int n_stack, CUdeviceptr hidden, CUdeviceptr /*mix*/, CUdeviceptr x_norm, CUdeviceptr x_rot, uint32_t T) {
+        res_rmsnorm(stack, stride, n_stack, hidden, W.final_res_q,
+                    W.final_norm_w, W.final_norm_w, W.final_norm_w, W.head_sg, W.head_Q,
+                    x_norm, x_rot, 1, HIDDEN, T, false);
     }
 
     HeadOut alloc_head_out(size_t T) {
@@ -791,13 +947,15 @@ struct Neutrino2Engine {
 
     // 4-tier LM head + argmax for T <= 8 tokens, whose x_norm and x_rot are HIDDEN floats apart. The kernels come for 1, 2, 4 and 8
     // tokens, so the buffers need that many rows. pos_inc: a position to count up, or 0. frequent_only: tiers 1 and 0, no argmax.
-    void lm_head(CUdeviceptr x_norm, CUdeviceptr x_rot, uint32_t T, HeadOut o, CUdeviceptr pos_inc = 0, bool frequent_only = false) {
+    // compact_draft: write tiers 1 & 0 contiguously into 32,826 floats (inv_perm = nullptr) for 6.1x faster draft top-1!
+    void lm_head(CUdeviceptr x_norm, CUdeviceptr x_rot, uint32_t T, HeadOut o, CUdeviceptr pos_inc = 0, bool frequent_only = false, bool compact_draft = false) {
         const int v = T == 1 ? 0 : T == 2 ? 1 : T <= 4 ? 2 : 3;
-        int vocab = VOCAB, n3 = 101696, nblks = 256;
+        int vocab = compact_draft ? DraftHead::DRAFT_VOCAB : VOCAB, n3 = 101696, nblks = 256;
         float sc = 30.0f;
-        void* a1[] = { &W.head_t1_pay, &W.head_t1_sc, &x_rot, &W.head_inv_perm, &o.logits, &vocab, &sc };
+        CUdeviceptr perm = compact_draft ? 0 : W.head_inv_perm;
+        void* a1[] = { &W.head_t1_pay, &W.head_t1_sc, &x_rot, &perm, &o.logits, &vocab, &sc };
         launch_b(12, fn_lm_t1[v], 1024, 1, 1, 192, 1, 1, a1);
-        void* a0[] = { &W.head_t0_w, &x_norm, &W.head_inv_perm, &o.logits, &vocab, &sc };
+        void* a0[] = { &W.head_t0_w, &x_norm, &perm, &o.logits, &vocab, &sc };
         launch_b(12, fn_lm_t0[v], 58, 1, 1, 128, 1, 1, a0);
         if (frequent_only) return;
         void* a2[] = { &W.head_t2_pay, &W.head_t2_sc, &x_rot, &W.head_inv_perm, &o.logits, &vocab, &sc };
@@ -837,37 +995,33 @@ struct Neutrino2Engine {
             }
 
             bool has_msg = (l >= 6 && l <= 17 && lp > 0);
-            if (has_msg) {
-                const CUdeviceptr queries = W.msg_input_query + (uint64_t)(l - 6) * 4ULL * HIDDEN * sizeof(float);
-                block_attn_res(d_bank, HIDDEN, 1, d_bank + (uint64_t)HIDDEN * sizeof(float), queries, 4, d_msgs, 1);
-            }
+            const CUdeviceptr msg_queries = has_msg
+                ? (W.msg_input_query + (uint64_t)(l - 6) * 4ULL * HIDDEN * sizeof(float)) : 0;
 
-            // ---- Attention Block-AttnRes Mix ----
-            CUdeviceptr attn_src = d_hidden;
+            // ---- Attention Block-AttnRes Mix + Message Gates + RMSNorm/r51 ----
             int n_attn_streams = 1;
-            if (L.has_attn_res) {
-                n_attn_streams = L.is_sliding ? 1 : 3;
-                block_attn_res(d_stack, HIDDEN, stack_len, d_hidden, L.attn_res_q, n_attn_streams, d_attn_mix, 1);
-                attn_src = d_attn_mix;
-            }
-
-            // ---- Message Gates for Q, K, V ----
-            if (has_msg) {
-                msg_gate(L, 0, 3, attn_src, n_attn_streams == 3, d_msgs, d_mg_g, d_gated, 1);
-                attn_src = d_gated;
-                n_attn_streams = 3;
-            }
-
-            // ---- RMSNorm + r51 Rotation ----
             {
                 CUdeviceptr nw0 = L.is_sliding ? L.in_norm : L.q_in_norm;
                 CUdeviceptr nw1 = L.is_sliding ? L.in_norm : L.k_in_norm;
                 CUdeviceptr nw2 = L.is_sliding ? L.in_norm : L.v_in_norm;
                 CUdeviceptr sg = L.sg_attn_in, q9 = L.Q_attn_in;
-                int xs = n_attn_streams * HIDDEN, os = n_attn_streams * HIDDEN;
-                float feps = eps;
-                void* args[] = { &attn_src, &nw0, &nw1, &nw2, &sg, &q9, &d_x_norm, &d_x_rot, &xs, &os, &feps };
-                launch_b(2, fn_rmsnorm_r51_2304, (uint32_t)n_attn_streams, 1, 1, 256, 1, 1, args);
+                if (L.has_attn_res && !has_msg) {
+                    n_attn_streams = L.is_sliding ? 1 : 3;
+                    res_rmsnorm(d_stack, HIDDEN, stack_len, d_hidden, L.attn_res_q,
+                                nw0, nw1, nw2, sg, q9, d_x_norm, d_x_rot,
+                                n_attn_streams, n_attn_streams * HIDDEN, 1, false);
+                } else if (has_msg) {
+                    n_attn_streams = L.is_sliding ? 1 : 3;
+                    msg_gate_prep_rmsnorm_1tok(L, 0, 3, d_stack, stack_len, d_hidden, L.attn_res_q,
+                                               n_attn_streams == 3, 1, d_bank, msg_queries,
+                                               d_mg_g, d_gated, nw0, nw1, nw2, sg, q9, d_x_norm, d_x_rot, false);
+                    n_attn_streams = 3;
+                } else {
+                    int xs = HIDDEN, os = HIDDEN;
+                    float feps = eps;
+                    void* args[] = { &d_hidden, &nw0, &nw1, &nw2, &sg, &q9, &d_x_norm, &d_x_rot, &xs, &os, &feps };
+                    launch_b(2, fn_rmsnorm_r51_2304, 1, 1, 1, 256, 1, 1, args);
+                }
             }
 
             // ---- Q EoRA B ----
@@ -910,28 +1064,21 @@ struct Neutrino2Engine {
                 launch_b(5, fn_kv_qkv_prep_1tok, 40, 1, 1, 128, 1, 1, args);
             }
 
-            // ---- 3:1 GQA-Shared Split-K FlashDecoding Attention + Output Gate + O-Signs + FWHT-128 ----
+            // ---- 3:1 GQA-Shared Split-K FlashDecoding Attention + Fused Reduce/OGate/FWHT128/H8Q3 ----
             {
                 int win = L.is_sliding ? SLIDING_WINDOW : 0;
                 int cap = kv.cap;
                 int kvm = (int)kv.mode;
+                CUdeviceptr rpr = L.rel_proj;
+                CUdeviceptr osg = L.sg_o_in, q3 = L.Q_o_in;
+                CUdeviceptr oun = L.has_eora ? d_o_unrot : 0;
                 void* args1[] = { &d_q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc,
-                                  &d_rel_bias, &d_attn_part_out, &d_attn_part_m, &d_attn_part_l,
+                                  &d_rel_bias, &rpr, &d_attn_part_out, &d_attn_part_m, &d_attn_part_l,
                                   &d_pos, &win, &cap, &kvm };
                 launch_b(6, fn_gqa_splitk1, 8, 16, 1, 128, 1, 1, args1);
-
-                CUdeviceptr osg = L.sg_o_in;
-                CUdeviceptr oun = L.has_eora ? d_o_unrot : 0;
                 void* args2[] = { &d_attn_part_out, &d_attn_part_m, &d_attn_part_l,
-                                  &d_sink, &d_og_raw, &osg, &d_o_mid, &oun };
-                launch_b(6, fn_gqa_reduce, 24, 1, 1, 128, 1, 1, args2);
-            }
-
-            // ---- O-Proj H8 + Q3 Rotation ----
-            {
-                CUdeviceptr q3 = L.Q_o_in;
-                void* args[] = { &d_o_mid, &q3, &d_o_rot };
-                launch_b(7, fn_o_h8q3, 1, 1, 1, 128, 1, 1, args);
+                                  &d_sink, &d_og_raw, &osg, &q3, &d_o_mid, &oun, &d_o_rot, &d_sync_cnt };
+                launch_b(6, fn_gqa_reduce_h8q3, 24, 1, 1, 128, 1, 1, args2);
             }
 
             // ---- O EoRA B ----
@@ -954,21 +1101,16 @@ struct Neutrino2Engine {
                 if (rep) stack_len++;
             }
 
-            // ---- FFN Block-AttnRes Mix + Message Gate (loop passes 1 & 2) ----
-            CUdeviceptr ffn_in = d_attn_mix;
-            block_attn_res(d_stack, HIDDEN, stack_len, d_resid, L.ffn_res_q, 1, d_attn_mix, 1);
-            if (has_msg) {
-                msg_gate(L, 3, 1, d_attn_mix, 0, d_msgs, d_mg_g, d_gated, 1);
-                ffn_in = d_gated;
-            }
-
-            // ---- Post-Attn RMSNorm + r51_gu Rotation ----
-            {
-                CUdeviceptr nw = L.post_attn_norm, sg = L.sg_gu, q9 = L.Q_gu;
-                int xs = HIDDEN, os = HIDDEN;
-                float feps = eps;
-                void* args[] = { &ffn_in, &nw, &nw, &nw, &sg, &q9, &d_x_norm, &d_x_rot, &xs, &os, &feps };
-                launch_b(2, fn_rmsnorm_r51_2304_i8, 1, 1, 1, 256, 1, 1, args);
+            // ---- FFN Block-AttnRes Mix + Optional Message Gate + Post-Attn RMSNorm + r51_gu_i8 ----
+            if (!has_msg) {
+                res_rmsnorm(d_stack, HIDDEN, stack_len, d_resid, L.ffn_res_q,
+                            L.post_attn_norm, L.post_attn_norm, L.post_attn_norm, L.sg_gu, L.Q_gu,
+                            d_x_norm, d_x_rot, 1, HIDDEN, 1, true);
+            } else {
+                msg_gate_prep_rmsnorm_1tok(L, 3, 1, d_stack, stack_len, d_resid, L.ffn_res_q,
+                                           0, 1, d_bank, msg_queries,
+                                           d_mg_g, d_gated, L.post_attn_norm, L.post_attn_norm, L.post_attn_norm,
+                                           L.sg_gu, L.Q_gu, d_x_norm, d_x_rot, true);
             }
 
             // ---- Parallel MoE Router Top-8 (16 blocks x 8 warps = 128 experts across all SMs!) ----
@@ -976,32 +1118,21 @@ struct Neutrino2Engine {
                 router(L, d_x_norm, d_router_scores, d_router_biased, d_top8_ids, d_top8_wts, 1);
             }
 
-            // ---- MoE Gate-Up Trellis (2 tiles/block -> Grid 36 x 8, 4 KB smem max occupancy!) ----
+            // ---- MoE Gate-Up Trellis + Last-CTA SwiGLU + r51_dn Rotation (fused) ----
             {
                 CUdeviceptr gup = L.moe_gu_pay, gua = L.moe_gu_al, meta = L.moe_meta;
-                void* args[] = { &gup, &gua, &meta, &d_top8_ids, &d_x_rot, &W.exp_lut_i8, &d_moe_gu };
-                launch_b(9, fn_moe_gu, 36, 8, 1, 128, 1, 1, args);
-            }
-
-            // ---- SwiGLU + r51_dn Rotation ----
-            {
                 CUdeviceptr dsg = L.sg_dn, dq9 = L.Q_dn;
-                void* args[] = { &d_moe_gu, &dsg, &dq9, &d_moe_dn_rot };
-                launch_b(10, fn_swiglu_r51_dn, 8, 1, 1, 128, 1, 1, args);
+                void* args[] = { &gup, &gua, &meta, &d_top8_ids, &d_x_rot, &W.exp_lut_i8,
+                                 &d_moe_gu, &dsg, &dq9, &d_moe_dn_rot, &d_sync_cnt };
+                launch_b(9, fn_moe_gu_swiglu, 36, 8, 1, 128, 1, 1, args);
             }
 
-            // ---- MoE Down Trellis (2 tiles in parallel per block -> Grid 36 x 8, 128 threads!) ----
+            // ---- Fused MoE Down Trellis + Reduce + Post-MLP Short-Conv + Residual ----
             {
-                CUdeviceptr dnp = L.moe_dn_pay, dna = L.moe_dn_al, meta = L.moe_meta;
-                void* args[] = { &dnp, &dna, &meta, &d_top8_ids, &d_moe_dn_rot, &W.exp_lut_i8, &d_moe_dn };
-                launch_b(11, fn_moe_dn, 36, 8, 1, 128, 1, 1, args);
-            }
-
-            // ---- MoE Reduce + Post-MLP Short-Conv + Residual ----
-            {
-                CUdeviceptr pmc = L.post_mlp_conv;
-                void* args[] = { &d_moe_dn, &d_top8_wts, &pmc, &kv.mlp_sconv, &d_resid, &d_hidden };
-                launch_b(11, fn_moe_reduce, 9, 1, 1, 256, 1, 1, args);
+                CUdeviceptr dnp = L.moe_dn_pay, dna = L.moe_dn_al, meta = L.moe_meta, pmc = L.post_mlp_conv;
+                void* args[] = { &dnp, &dna, &meta, &d_top8_ids, &d_top8_wts, &d_moe_dn_rot, &W.exp_lut_i8,
+                                 &d_moe_dn, &pmc, &kv.mlp_sconv, &d_resid, &d_hidden, &d_sync_cnt };
+                launch_b(11, fn_moe_dn_reduce_1tok, 36, 8, 1, 128, 1, 1, args);
             }
         }
 
@@ -1043,7 +1174,7 @@ struct Neutrino2Engine {
     }
 
     // Run 1 token through all 48 passes (uses CUDA Graph automatically when available!)
-    uint32_t forward_1tok(uint32_t tok_id, bool compute_head, float* out_logits_cpu = nullptr) {
+    uint32_t forward_1tok(uint32_t tok_id, bool compute_head, float* out_logits_cpu = nullptr, bool sync_head = true) {
         if (pos >= max_seq) throw std::runtime_error("Context length exceeded max_seq.");
         if (tail.on() && pos >= tail.vram_rows) return forward_chunk(&tok_id, 1, compute_head, out_logits_cpu);
         auto& cu = gpu.cu;
@@ -1082,6 +1213,7 @@ struct Neutrino2Engine {
         if (!compute_head) return 0;
 
         if (out_logits_cpu) return read_logits(out_logits_cpu);
+        if (!sync_head) { if (prof) prof->steps++; return 0; }
         const uint32_t best = read_head(nullptr);
         if (prof) prof->steps++;
         return best;
@@ -1153,7 +1285,7 @@ struct Neutrino2Engine {
         struct RestoreC { decltype(C)& c; const decltype(C)& saved; ~RestoreC() { c = saved; } } restore_c{ C, C0 };    // spec_ptrs() redirects some of C
         if (T > chunk_cap) { tail.lend(); C = wide; }
         const int stack_stride = C.cap * HIDDEN;        // floats between stack slots
-        // Store the K/V of the chunk's first n tokens for one pass, and (commit_pass) the last three conv inputs.
+        // Store the K/V of the chunk's first n tokens for one pass.
         auto store_kv = [&](int p, int n, int from = 0) {       // from: first token, only in FP16 (nothing is out of VRAM then)
             PassKvState& kv = passes[p];
             int cap = kv.cap, kvm = (int)kv.mode, pb = pos_base + from, is_sl = kv.is_sliding ? 1 : 0;
@@ -1164,16 +1296,6 @@ struct Neutrino2Engine {
             if (in_vram) cu.check(cu.cuLaunchKernel(fn_kv_commit_chunk, 8, (uint32_t)in_vram, 1, 128, 1, 1, 0, st, ac, nullptr), "kv commit");
             if (in_vram < n) tail.store(p / 6, pos_base, n, { C.k_stage, C.v_stage, C.k_stage_sc, C.v_stage_sc });
         };
-        auto commit_pass = [&](int p, int n) {
-            PassKvState& kv = passes[p];
-            store_kv(p, n);
-            auto conv = [&](CUdeviceptr& x, CUdeviceptr& s, int c) {
-                int stride = c; void* a[] = { &x, &stride, &s, &c, &n };
-                cu.check(cu.cuLaunchKernel(fn_sconv_state_commit, (uint32_t)(c / 256), 1, 1, 256, 1, 1, 0, st, a, nullptr), "conv commit");
-            };
-            conv(C.k_raw, kv.k_sconv, 1024); conv(C.v_raw, kv.v_sconv, 1024);
-            conv(C.o_out, kv.o_sconv, HIDDEN); conv(C.moe_sum, kv.mlp_sconv, HIDDEN);
-        };
         auto spec_ptrs = [&](int p) {
             const uint64_t o = (uint64_t)p * SMALL_T, F = sizeof(float);
             C.k_stage = spec_buf.k_stage + o * 2048; C.v_stage = spec_buf.v_stage + o * 2048;
@@ -1181,7 +1303,6 @@ struct Neutrino2Engine {
             C.k_raw = spec_buf.k_raw + o * 1024 * F; C.v_raw = spec_buf.v_raw + o * 1024 * F;
             C.o_out = spec_buf.o_out + o * HIDDEN * F; C.moe_sum = spec_buf.moe_sum + o * HIDDEN * F;
         };
-        int stack_len = 0;
         const int pace_step = std::max(1, 240 / (26 + 8 * ((T + attn_batch - 1) / attn_batch)));      // a pass has about 26 launches and 8 per part of the attention
 
         auto d2d = [&](CUdeviceptr dst, CUdeviceptr src, size_t bytes, const char* what) {
@@ -1191,24 +1312,36 @@ struct Neutrino2Engine {
         auto tap = [&](int i) { return C.taps + (uint64_t)i * C.cap * HB; };
         auto at = [](CUdeviceptr p, int tok, int words) { return p + (uint64_t)tok * words * sizeof(float); };      // row tok of a [T, words] buffer
 
-        // 1. Embeddings for all T tokens -> one HtoD copy. The GPU has fetched those before at the start of the last chunk and may still work on it.
-        wait_embed();
-        for (int t = 0; t < T; ++t) W.embed.lookup_normed(toks[t], h_embed_ring + (size_t)t * H, eps);
-        embed_ring_idx = T;
+        // 1. Embeddings for all T tokens -> one HtoD copy, from a ring. When it wraps, wait until the GPU has fetched what is in it. It does that at the
+        // start of a chunk, so it may still work on the last one.
+        if (embed_ring_idx + T > embed_slots) {
+            wait_embed();
+            embed_ring_idx = 0;
+        }
+        float* h_emb = h_embed_ring + (size_t)embed_ring_idx * H;
+        CUdeviceptr d_emb = d_embed_ring + (uint64_t)embed_ring_idx * HB;
+        embed_ring_idx += T;
+        for (int t = 0; t < T; ++t) W.embed.lookup_normed(toks[t], h_emb + (size_t)t * H, eps);
         if (tail.on()) {    // a kernel reads them: a copy would queue behind the K/V prefetch
-            int n = T * H; void* a[] = { &C.hidden, &d_embed_ring, &n };
+            int n = T * H; void* a[] = { &C.hidden, &d_emb, &n };
             cu.check(cu.cuLaunchKernel(fn_copy_f32, (uint32_t)(n + 255) / 256, 1, 1, 256, 1, 1, 0, st, a, nullptr), "chunk embed");
         } else {
-            cu.check(cu.cuMemcpyHtoDAsync_v2(C.hidden, h_embed_ring, (size_t)T * HB, st), "chunk embed HtoD");
+            cu.check(cu.cuMemcpyHtoDAsync_v2(C.hidden, h_emb, (size_t)T * HB, st), "chunk embed HtoD");
         }
         cu.check(cu.cuEventRecord(embed_read, st), "embed event");
         last_start = pos;
         tail.prefetch(pos_base);
 
+        const bool can_graph_spec = spec && small && T >= 2 && use_cuda_graphs && cu.has_graphs && !prof &&
+                                    kv_mode != KV_FP16 && (!tail.on() || pos_base + T <= tail.vram_rows);
+
+        auto emit_chunk_body = [&](bool use_dpos) {
+        int stack_len = 0;
+        CUdeviceptr dp_arg = use_dpos ? d_pos : 0;
         for (int p = 0; p < NUM_PASSES; ++p) {
             // Stay at most 2 * pace_step passes ahead of the GPU, about 480 launches. When its queue is full, the driver spins until there is room, and
             // a busy core shares the cooler with the GPU, which then loses its memory clock sooner.
-            if (!small && p % pace_step == 0) {
+            if (!small && !use_dpos && p % pace_step == 0) {
                 CUevent& e = pace[p / pace_step % 2];
                 if (!e) cu.check(cu.cuEventCreate(&e, CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING), "pace event");
                 cu.check(cu.cuEventSynchronize(e), "pace");
@@ -1239,30 +1372,37 @@ struct Neutrino2Engine {
                 block_attn_res(C.bank0, stack_stride, 1, tap(lp - 1), queries, 4, C.msgs, uT);
             }
 
-            CUdeviceptr attn_src = C.hidden;
             int n_attn_streams = 1;
-            if (L.has_attn_res) {
-                n_attn_streams = L.is_sliding ? 1 : 3;
-                attn_src = has_msg ? C.x_rot : C.gated;     // whichever the next step does not write to
-                block_attn_res(C.stack, stack_stride, stack_len, C.hidden, L.attn_res_q, n_attn_streams, attn_src, uT);
-            }
-
-            if (has_msg) {
-                msg_gate(L, 0, 3, attn_src, n_attn_streams == 3, C.msgs, C.mg_g, C.gated, uT);
-                attn_src = C.gated;
-                n_attn_streams = 3;
-            }
-
-            const int xs_attn = n_attn_streams * HIDDEN;
+            int xs_attn = HIDDEN;
             {
                 CUdeviceptr nw0 = L.is_sliding ? L.in_norm : L.q_in_norm;
                 CUdeviceptr nw1 = L.is_sliding ? L.in_norm : L.k_in_norm;
                 CUdeviceptr nw2 = L.is_sliding ? L.in_norm : L.v_in_norm;
                 CUdeviceptr sg = L.sg_attn_in, q9 = L.Q_attn_in;
-                int xs = xs_attn, os = xs_attn;
-                float feps = eps;
-                void* args[] = { &attn_src, &nw0, &nw1, &nw2, &sg, &q9, &C.x_norm, &C.x_rot, &xs, &os, &feps };
-                launch_b(2, fn_rmsnorm_r51_2304, (uint32_t)n_attn_streams, uT, 1, 256, 1, 1, args);
+                if (L.has_attn_res && !has_msg) {
+                    n_attn_streams = L.is_sliding ? 1 : 3;
+                    xs_attn = n_attn_streams * HIDDEN;
+                    res_rmsnorm(C.stack, stack_stride, stack_len, C.hidden, L.attn_res_q,
+                                nw0, nw1, nw2, sg, q9, C.x_norm, C.x_rot,
+                                n_attn_streams, xs_attn, uT, false);
+                } else {
+                    CUdeviceptr attn_src = C.hidden;
+                    if (L.has_attn_res) {
+                        n_attn_streams = L.is_sliding ? 1 : 3;
+                        attn_src = C.x_rot;         // msg_gate() writes to C.gated
+                        block_attn_res(C.stack, stack_stride, stack_len, C.hidden, L.attn_res_q, n_attn_streams, attn_src, uT);
+                    }
+                    if (has_msg) {
+                        msg_gate(L, 0, 3, attn_src, n_attn_streams == 3, C.msgs, C.mg_g, C.gated, uT);
+                        attn_src = C.gated;
+                        n_attn_streams = 3;
+                    }
+                    xs_attn = n_attn_streams * HIDDEN;
+                    int xs = xs_attn, os = xs_attn;
+                    float feps = eps;
+                    void* args[] = { &attn_src, &nw0, &nw1, &nw2, &sg, &q9, &C.x_norm, &C.x_rot, &xs, &os, &feps };
+                    launch_b(2, fn_rmsnorm_r51_2304, (uint32_t)n_attn_streams, uT, 1, 256, 1, 1, args);
+                }
             }
 
             if (L.has_eora) eora_b(L.q_eora_B, at(C.x_norm, q0, xs_attn), at(C.eora_u, q0, 32), HIDDEN, xs_attn, uT - q0);
@@ -1318,7 +1458,7 @@ struct Neutrino2Engine {
                                      &kv.k_sconv, &kv.v_sconv,
                                      &C.q_ready, &C.rel_bias, &C.sink,
                                      &ks, &vs, &kss, &vss,
-                                     &is_sl, (void*)&kvm, &pb, &xs, &fqc, &frc, &feps };
+                                     &is_sl, (void*)&kvm, &pb, &xs, &fqc, &frc, &feps, &dp_arg };
                     launch_b(5, packed ? fn_kv_prep_prompt : fn_kv_prep_chunk, packed ? 19 : 40, un, 1, 128, 1, 1, args);
                     int c1024 = 1024, stride = 1024;
                     void* a_k[] = { &k_raw, &stride, &kv.k_sconv, &c1024, &n };
@@ -1334,6 +1474,7 @@ struct Neutrino2Engine {
                 int win = L.is_sliding ? SLIDING_WINDOW : 0;
                 int cap = kv.cap;
                 int pb = pos_base;
+                CUdeviceptr rpr = L.rel_proj;
                 if (kv.mode != KV_FP16) {
                     int vram_rows = streamed ? tail.vram_rows : INT_MAX, p_first = 0, q_end = 0;
                     CUdeviceptr tl[4] = { 0, 0, 0, 0 };
@@ -1343,11 +1484,11 @@ struct Neutrino2Engine {
                     CUdeviceptr po = at(C.part_out, -o, 24 * 16 * 128), pm = at(C.part_m, -o, 24 * 16), pl = at(C.part_l, -o, 24 * 16);
                     void* ab[] = { &q, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc,
                                    &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc,
-                                   &rb, &po, &pm, &pl, &pb, &win, &cap, (void*)&kvm, &p_first, &q_end,
-                                   &tl[0], &tl[1], &tl[2], &tl[3], &vram_rows };
+                                   &rb, &rpr, &po, &pm, &pl, &pb, &win, &cap, (void*)&kvm, &p_first, &q_end,
+                                   &tl[0], &tl[1], &tl[2], &tl[3], &vram_rows, &dp_arg };
                     if (small && T == 1) {      // the decode kernels; they expect the token's own K/V in place already
                         store_kv(p, 1);
-                        void* a_1[] = { &C.q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc, &C.rel_bias, &C.part_out, &C.part_m, &C.part_l,
+                        void* a_1[] = { &C.q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc, &C.rel_bias, &rpr, &C.part_out, &C.part_m, &C.part_l,
                                         &d_pos, &win, &cap, (void*)&kvm, &tl[0], &tl[1], &tl[2], &tl[3], &vram_rows };
                         if (streamed) {
                             void* ac[] = { &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc, &tl[0], &tl[1], &tl[2], &tl[3], &win, &cap, (void*)&kvm, &pb };
@@ -1359,22 +1500,21 @@ struct Neutrino2Engine {
                         CUfunction fn = win ? fn_gqa_batch1_window : kv.mode == KV_Q4 ? fn_gqa_batch1_q4 : fn_gqa_batch1;
                         launch_b(6, fn, 8, 16, (uint32_t)((q_end - p_first + 15) / 16), 128, 1, 1, ab);
                     } else {
-                        p_first = pos_base; q_end = pos_base + T;
+                        pb = use_dpos ? 0 : pos_base;
+                        p_first = pb; q_end = pb + T;
                         launch_b(6, T > 4 ? fn_gqa_batch1_g8 : T > 2 ? fn_gqa_batch1_g4 : fn_gqa_batch1_g2, 8, 16, 1, 96, 1, 1, ab);
                     }
                 } else {        // this kernel takes the part for a chunk of its own
                     pb += o;
                     void* a1[] = { &C.q_ready, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc, &ks, &vs, &kss, &vss,
-                                   &C.rel_bias, &C.part_out, &C.part_m, &C.part_l, &pb, &win, &cap, (void*)&kvm };
+                                   &C.rel_bias, &rpr, &C.part_out, &C.part_m, &C.part_l, &pb, &win, &cap, (void*)&kvm };
                     launch_b(6, fn_gqa_chunk1, 8, 16, un, 128, 1, 1, a1);
                     if (!spec) store_kv(p, n, o);
                 }
                 CUdeviceptr osg = L.sg_o_in, q3 = L.Q_o_in, og = at(C.og_raw, o, 3072), rot = at(C.o_rot, o, 3072);
                 CUdeviceptr oun = L.has_eora ? C.o_unrot : 0;
-                void* a2[] = { &C.part_out, &C.part_m, &C.part_l, &C.sink, &og, &osg, &C.o_mid, &oun };
-                launch_b(6, fn_gqa_reduce, 24, un, 1, 128, 1, 1, a2);
-                void* a3[] = { &C.o_mid, &q3, &rot };
-                launch_b(7, fn_o_h8q3, 1, un, 1, 128, 1, 1, a3);
+                void* a2[] = { &C.part_out, &C.part_m, &C.part_l, &C.sink, &og, &osg, &q3, &C.o_mid, &oun, &rot, &d_sync_cnt };
+                launch_b(6, fn_gqa_reduce_h8q3, 24, un, 1, 128, 1, 1, a2);
                 if (L.has_eora) eora_b(L.o_eora_B, C.o_unrot, at(C.eora_u, o, 32), 3072, 3072, un);
             }
             if (streamed) tail.after_attention(p / 6, pos_base);
@@ -1412,17 +1552,18 @@ struct Neutrino2Engine {
             const int Te = T - e0;
             const uint32_t uTe = (uint32_t)Te;
             const bool few = Te <= small_t;
-            CUdeviceptr ffn_in = C.ffn_mix;
-            block_attn_res(at(C.stack, e0, H), stack_stride, stack_len, at(C.hidden, e0, H), L.ffn_res_q, 1, C.ffn_mix, uTe);
-            if (has_msg) {
+            const CUdeviceptr stack = at(C.stack, e0, H), resid = at(C.hidden, e0, H);
+            if (!has_msg) {
+                res_rmsnorm(stack, stack_stride, stack_len, resid, L.ffn_res_q,
+                            L.post_attn_norm, L.post_attn_norm, L.post_attn_norm, L.sg_gu, L.Q_gu,
+                            C.ffn_norm, C.ffn_rot, 1, HIDDEN, uTe, true);
+            } else {
+                block_attn_res(stack, stack_stride, stack_len, resid, L.ffn_res_q, 1, C.ffn_mix, uTe);
                 msg_gate(L, 3, 1, C.ffn_mix, 0, C.msgs, C.mg_g, C.ffn_gated, uTe);
-                ffn_in = C.ffn_gated;
-            }
-            {
                 CUdeviceptr nw = L.post_attn_norm, sg = L.sg_gu, q9 = L.Q_gu;
                 int xs = HIDDEN, os = HIDDEN;
                 float feps = eps;
-                void* args[] = { &ffn_in, &nw, &nw, &nw, &sg, &q9, &C.ffn_norm, &C.ffn_rot, &xs, &os, &feps };
+                void* args[] = { &C.ffn_gated, &nw, &nw, &nw, &sg, &q9, &C.ffn_norm, &C.ffn_rot, &xs, &os, &feps };
                 launch_b(2, fn_rmsnorm_r51_2304_i8, 1, uTe, 1, 256, 1, 1, args);
             }
             router(L, C.ffn_norm, C.router_scores, C.router_biased, C.top8_ids, C.top8_wts, uTe);
@@ -1459,6 +1600,41 @@ struct Neutrino2Engine {
         if (first_out < T)
             head_input(at(C.stack, first_out, H), stack_stride, stack_len, at(C.hidden, first_out, H), C.ffn_mix, at(x_norm, first_out, H), at(C.x_rot, first_out, H), (uint32_t)(T - first_out));
         if (!spec && compute_head) lm_head(at(x_norm, T - 1, H), at(C.x_rot, T - 1, H), 1, head_out);       // before the drafter uses x_rot's memory
+        if (spec) {
+            lm_head(x_norm, C.x_rot, uT, spec_buf.head);
+            cu.check(cu.cuMemcpyDtoHAsync_v2(h_argmax_id, spec_buf.head.id, T * sizeof(uint32_t), st), "argmax DtoH");
+        }
+        };
+
+        if (can_graph_spec) {
+            CUgraphExec& exec = graph_spec_exec[T];
+            if (!exec) {
+                cu.check(cu.cuStreamSynchronize(st), "pre-spec-capture sync");
+                CUresult rc = cu.cuStreamBeginCapture_v2(st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+                if (rc == CUDA_SUCCESS) {
+                    CUgraph g = nullptr;
+                    try {
+                        emit_chunk_body(true);
+                    } catch (...) {
+                        cu.cuStreamEndCapture(st, &g);
+                        if (g) cu.cuGraphDestroy(g);
+                        throw;
+                    }
+                    rc = cu.cuStreamEndCapture(st, &g);
+                    if (rc == CUDA_SUCCESS && g) {
+                        if (cu.cuGraphInstantiateWithFlags) rc = cu.cuGraphInstantiateWithFlags(&exec, g, 0ULL);
+                        else rc = cu.cuGraphInstantiate_v2(&exec, g, nullptr, nullptr, 0);
+                        cu.cuGraphDestroy(g);
+                    }
+                }
+                C = C0;
+            }
+            if (exec) cu.check(cu.cuGraphLaunch(exec, st), "spec graph launch");
+            else emit_chunk_body(false);
+        } else {
+            emit_chunk_body(false);
+        }
+
         auto finish = [&](int n) {      // the first n tokens are final
             for (int o = 0; o < n && first_tap < n; o += chunk_cap)     // the drafter's buffers have room for chunk_cap tokens
                 draft.commit(at(C.taps, o, H), C.cap, std::min(chunk_cap, n - o), pos_base + o, std::max(until, pos_base + n));
@@ -1471,8 +1647,6 @@ struct Neutrino2Engine {
         if (!spec && !compute_head) return 0;
 
         if (spec) {
-            lm_head(x_norm, C.x_rot, uT, spec_buf.head);
-            cu.check(cu.cuMemcpyDtoHAsync_v2(h_argmax_id, spec_buf.head.id, T * sizeof(uint32_t), st), "argmax DtoH");
             spec_buf.on_host = false;
             int n = 0;
             do {
@@ -1480,8 +1654,20 @@ struct Neutrino2Engine {
                 spec_next = spec_pick(n);
                 ++n;
             } while (n < T && toks[n] == spec_next);
-            for (int p = 0; p < NUM_PASSES; ++p) { spec_ptrs(p); commit_pass(p, n); }
             C = C0;
+            // Fused 2-launch commit for all 48 passes (replaces 48 x 5 = 240 individual kernel launches!)
+            int pb = pos_base;
+            void* a_kv[] = { &spec_buf.descs, &pb, &n };
+            cu.check(cu.cuLaunchKernel(fn_spec_commit_kv, 8, (uint32_t)n, NUM_PASSES, 128, 1, 1, 0, st, a_kv, nullptr), "spec commit kv");
+            if (tail.on() && pos_base + n > tail.vram_rows) {
+                for (int p = 0; p < NUM_PASSES; ++p) if (!passes[p].is_sliding) {
+                    spec_ptrs(p);
+                    tail.store(p / 6, pos_base, n, { C.k_stage, C.v_stage, C.k_stage_sc, C.v_stage_sc });
+                }
+                C = C0;
+            }
+            void* a_sc[] = { &spec_buf.descs, &n };
+            cu.check(cu.cuLaunchKernel(fn_spec_commit_sconv, 26, NUM_PASSES, 1, 256, 1, 1, 0, st, a_sc, nullptr), "spec commit sconv");
             spec_accepted = n;
             finish(n);
             return spec_next;
@@ -1513,9 +1699,10 @@ struct TokenDecoder {
         : eng(e), temp(t), top_p(p), top_k(k), rng(r), stop_tok(stop), logits(Neutrino2Engine::VOCAB) {}
 
     bool sampling() const { return temp > 1e-4f; }
+    bool gpu_sampling() const { return sampling() && !allowed; }
     // Reads the prompt and returns the first token (or CANCELLED, see prefill()).
     uint32_t start(const std::vector<uint32_t>& prompt, bool reuse_prefix, size_t* reused, const ReadHooks& hooks = {}) {
-        const uint32_t t = eng.prefill(prompt, sampling() ? logits.data() : nullptr, reuse_prefix, reused, hooks);
+        const uint32_t t = eng.prefill(prompt, (sampling() && allowed) ? logits.data() : nullptr, reuse_prefix, reused, hooks);
         if (t == Neutrino2Engine::CANCELLED) return t;
         return pick(t);
     }
@@ -1532,12 +1719,17 @@ struct TokenDecoder {
         if (ahead_i < ahead.size()) return ahead[ahead_i++];
         remember(cur);
         if (!eng.draft_on) {
-            return pick(eng.forward_1tok(cur, true, sampling() ? logits.data() : nullptr));
+            return pick(eng.forward_1tok(cur, true, (sampling() && allowed) ? logits.data() : nullptr, !gpu_sampling()));
         }
         uint32_t last = cur;
         ahead.clear(); ahead_i = 0;
         eng.speculate(cur, std::min(max_draft, budget - 1), min_conf, [&](int t) {
             if (t > 0) remember(last);
+            if (gpu_sampling()) {
+                last = eng.sample_head_gpu(temp, top_p, top_k, recent, rep_penalty, rng, logits);
+                if (chosen) chosen(last);
+                return last;
+            }
             return last = pick(eng.read_head(sampling() ? logits.data() : nullptr));
         }, ahead, stop_tok);
         return ahead[ahead_i++];
@@ -1554,7 +1746,8 @@ private:
     void remember(uint32_t t) { recent.push_back(t); if (recent.size() > 64) recent.erase(recent.begin()); }
     // The next token, from `logits` when sampling, else `best`, the model's favourite.
     uint32_t pick(uint32_t best) {
-        if (sampling()) best = sampler::sample(logits, temp, top_p, top_k, recent, rep_penalty, rng, allowed);
+        if (gpu_sampling()) best = eng.sample_head_gpu(temp, top_p, top_k, recent, rep_penalty, rng, logits);
+        else if (sampling()) best = sampler::sample(logits, temp, top_p, top_k, recent, rep_penalty, rng, allowed);
         else if (allowed && !allowed(best)) {
             eng.read_head(logits.data());
             best = sampler::sample(logits, temp, top_p, top_k, {}, 1.0f, rng, allowed);

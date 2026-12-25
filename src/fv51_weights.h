@@ -362,7 +362,8 @@ struct Neutrino2Weights {
 
         // Helper to upload a tensor to GPU (or mapped pinned host RAM if allow_host_spill && over budget!)
         // tile_rows: rows of 8 x 16 bytes are stored the way n2_msg_gate_apply reads them, in tiles of 32 rows, column by column.
-        auto upload_gpu = [&](const std::string& name, bool allow_spill = false, bool tile_rows = false) -> CUdeviceptr {
+        // transpose_16x1024: transpose [16, 1024] fp32 -> [1024, 16] fp32 for on-the-fly L2-resident relative position bias.
+        auto upload_gpu = [&](const std::string& name, bool allow_spill = false, bool tile_rows = false, bool transpose_16x1024 = false) -> CUdeviceptr {
             auto it = entries.find(name);
             if (it == entries.end()) throw std::runtime_error("Missing tensor: " + name);
             size_t nb = (size_t)it->second.nbytes;
@@ -375,6 +376,14 @@ struct Neutrino2Weights {
                     memcpy(&tiled[((row / 32 * 8 + col) * 32 + row % 32) * 16], &io_buf[i * 16], 16);
                 }
                 io_buf.swap(tiled);
+            } else if (transpose_16x1024 && nb == 16 * 1024 * sizeof(float)) {
+                std::vector<uint8_t> tr(nb);
+                const float* src = reinterpret_cast<const float*>(io_buf.data());
+                float* dst = reinterpret_cast<float*>(tr.data());
+                for (int r = 0; r < 16; ++r)
+                    for (int d = 0; d < 1024; ++d)
+                        dst[d * 16 + r] = src[r * 1024 + d];
+                io_buf.swap(tr);
             }
 
             if (allow_spill && gpu.vram_cap_bytes > 0 &&
@@ -471,7 +480,7 @@ struct Neutrino2Weights {
 
             L.q_norm_scale   = upload_gpu(S + "self_attn.q_proj.norm.scale");
             L.rel_norm_scale = upload_gpu(S + "self_attn.relative_position_bias.norm.scale");
-            L.rel_proj       = upload_gpu(S + "self_attn.relative_position_bias.proj");
+            L.rel_proj       = upload_gpu(S + "self_attn.relative_position_bias.proj", false, false, true);
             L.sink_w         = upload_gpu(S + "self_attn.sink_proj.weight");
             if (L.is_sliding) {
                 L.k_sconv_w = upload_gpu(S + "self_attn.k_proj.sconv.conv1d.weight");
