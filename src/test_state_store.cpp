@@ -1,18 +1,29 @@
 // Unit tests for StateStore (src/state_store.h).
 // g++ -std=c++20 -O2 -Wall -Wextra -Isrc src/test_state_store.cpp -o build/test_state_store
+// cl /std:c++20 /O2 /EHsc /W3 /wd4996 /Isrc src\test_state_store.cpp /Fe:build\test_state_store.exe
+// File modes and the write error of a full disk (RLIMIT_FSIZE) are only checked on POSIX systems.
 #include "state_store.h"
 #include <chrono>
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <random>
+#include <thread>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#else
+#include <csignal>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -37,10 +48,18 @@ static void flip_byte(const std::string& path, uint64_t off) {
 }
 
 static std::string make_tmp_dir() {
-    std::string tmpl = (fs::temp_directory_path() / "n2_state_test_XXXXXX").string();
-    char* p = mkdtemp(tmpl.data());
-    if (!p) { perror("mkdtemp"); exit(2); }
-    return p;
+    std::random_device rd;
+    for (;;) {
+        const fs::path p = fs::temp_directory_path() / ("n2_state_test_" + std::to_string(rd()));
+        if (fs::create_directory(p)) return p.string();
+    }
+}
+
+static void check_mode([[maybe_unused]] const std::string& path, [[maybe_unused]] unsigned mode, [[maybe_unused]] const std::string& what) {
+#ifndef _WIN32
+    struct stat st{};
+    check(::stat(path.c_str(), &st) == 0 && (st.st_mode & 0777) == mode, what);
+#endif
 }
 
 static void set_mtime_offset(const std::string& path, std::chrono::seconds delta) {
@@ -48,10 +67,52 @@ static void set_mtime_offset(const std::string& path, std::chrono::seconds delta
     fs::last_write_time(path, fs::file_time_type::clock::now() + delta, ec);
 }
 
-int main() {
+// Replaces the only entry of a store by a longer one, but fails after a new block of rows has been published:
+// with an exception, or because the process is killed.
+static void failing_replacement(StateStore& s, bool kill) {
+    const auto v = make_data(512, 9);
+    const auto prev = s.entries.front();
+    auto secs = s.shared_rows({ 7, 8 });
+    secs.push_back({ StateStore::ROWS, 2, v.size() });
+    secs.push_back({ 1, 2, v.size() });
+    s.save({ 7, 8 }, secs, [&](size_t i, const StateStore::Put& put) {
+        if (i == 2) {
+            if (!kill) throw std::runtime_error("GPU error");
+#ifdef _WIN32
+            TerminateProcess(GetCurrentProcess(), 9);
+#else
+            raise(SIGKILL);
+#endif
+        }
+        put(v.data(), v.size());
+    }, prev, true);
+}
+
+// The same in another process. Windows has no fork(), so the test starts itself again with --crash.
+static bool killed_replacement([[maybe_unused]] StateStore& s, [[maybe_unused]] const std::string& dir) {
+#ifdef _WIN32
+    char exe[MAX_PATH];
+    const DWORD n = GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    if (!n || n == MAX_PATH) return false;
+    const std::string quoted_exe = '"' + std::string(exe) + '"', quoted_dir = '"' + dir + '"';
+    return _spawnl(_P_WAIT, exe, quoted_exe.c_str(), "--crash", quoted_dir.c_str(), nullptr) == 9;
+#else
+    const pid_t pid = fork();
+    if (!pid) { failing_replacement(s, true); _exit(1); }
+    int status = 0;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+#endif
+}
+
+int main(int argc, char** argv) {
+    const uint64_t FP = 0x123456789ABCDEF0ULL;
+    if (argc == 3 && std::string(argv[1]) == "--crash") {
+        StateStore s(argv[2], FP, 1u << 20);
+        if (!s.entries.empty()) failing_replacement(s, true);
+        return 1;     // it should have been killed
+    }
     const std::string root = make_tmp_dir();
     const auto cleanup = [&]() { std::error_code ec; fs::remove_all(root, ec); };
-    const uint64_t FP = 0x123456789ABCDEF0ULL;
 
     // 1. Round trip with odd section sizes and varied put() splits, plus reopen.
     {
@@ -74,9 +135,8 @@ int main() {
         check(store.entries.size() == 1 && store.entries[0] == e, "saved entry placed first");
 
         // File mode 0600 and directory mode 0700.
-        struct stat st{};
-        check(::stat(d.c_str(), &st) == 0 && (st.st_mode & 0777) == 0700, "directory mode is 0700");
-        check(::stat(e->path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600, "state file mode is 0600");
+        check_mode(d, 0700, "directory mode is 0700");
+        check_mode(e->path, 0600, "state file mode is 0600");
 
         // Section offsets aligned to 4096.
         bool aligned = true;
@@ -270,9 +330,8 @@ int main() {
         };
         auto first = s.save({ 1, 2, 3, 4 }, { { R, 4, block.size() }, { 1, 4, state.size() } }, put);
         const std::string path = s.row_path(first->sections[0].offset);
-        struct stat st{};
-        check(::stat(path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600 && s.total_bytes() == 16384,
-              "row files are private and counted");
+        check_mode(path, 0600, "row file mode is 0600");
+        check(fs::exists(path) && s.total_bytes() == 16384, "row files are counted");
         const std::vector<uint32_t> fork = { 1, 2, 5 };
         auto secs = s.shared_rows(fork);
         check(secs.size() == 1 && secs[0].index == 2 && secs[0].offset == first->sections[0].offset,
@@ -343,27 +402,17 @@ int main() {
         auto secs = s.shared_rows({ 7, 8 });
         secs.push_back({ StateStore::ROWS, 2, v.size() });
         secs.push_back({ 1, 2, v.size() });
-        auto attempt = [&](bool kill) {
-            s.save({ 7, 8 }, secs, [&](size_t i, const StateStore::Put& put) {
-                if (i == 2) {
-                    if (kill) raise(SIGKILL);
-                    throw std::runtime_error("GPU error");
-                }
-                write(i, put);
-            }, prev, true);
-        };
-        try { attempt(false); } catch (const std::runtime_error&) {}
-        check(s.total_bytes() == before && s.entries.size() == 1 && fs::exists(prev->path), "a failed replacement rolls back new rows");
-        const pid_t pid = fork();
-        if (!pid) { attempt(true); _exit(1); }
-        int status = 0;
-        if (pid > 0) waitpid(pid, &status, 0);
+        bool caught = false;
+        try { failing_replacement(s, false); } catch (const std::runtime_error&) { caught = true; }
+        check(caught && s.total_bytes() == before && s.entries.size() == 1 && fs::exists(prev->path), "a failed replacement rolls back new rows");
+        const bool killed = killed_replacement(s, d);
+        const auto files = std::distance(fs::directory_iterator(d), {});
         StateStore again(d, FP, 1u << 20);
-        check(pid > 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && again.entries.size() == 1 &&
+        check(killed && files > 2 && again.entries.size() == 1 &&
               again.entries[0]->tokens == prev->tokens && again.total_bytes() == before && std::distance(fs::directory_iterator(d), {}) == 2,
-              "SIGKILL leaves the old state, no abandoned rows or partial files after open");
+              "a killed process leaves the old state, no abandoned rows or partial files after open");
         auto now = again.save({ 7, 8 }, secs, write, again.entries.front(), true);
-        check(now && now->path == prev->path && again.entries.size() == 1 && now->unfinished(), "atomic replacement leaves only one unfinished reply");
+        check(now && fs::path(now->path) == fs::path(prev->path) && again.entries.size() == 1 && now->unfinished(), "atomic replacement leaves only one unfinished reply");
         check(again.consume(now) && !again.consume(now) && !StateStore(d, FP, 1u << 20).entries.front()->unfinished(),
               "claiming a reply is permanent before replay starts");
         const std::string path = again.row_path(now->sections[1].offset);
@@ -390,6 +439,7 @@ int main() {
         check(s.save({}, {}, [](size_t, const auto&) {}) && !fs::exists(path), "legacy states age out");
     }
 
+#ifndef _WIN32
     // 7. Write error mid-save (RLIMIT_FSIZE) returns nullptr and leaves no files behind.
     {
         const std::string d = root + "/fsize";
@@ -408,6 +458,7 @@ int main() {
         for (const auto& de : fs::directory_iterator(d)) { (void)de; clean = false; }
         check(e == nullptr && clean, "RLIMIT_FSIZE write failure returns nullptr and cleans up");
     }
+#endif
 
     // 8. Hash speed benchmark (informational only).
     {
