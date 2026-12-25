@@ -26,7 +26,8 @@ struct DraftHead {
     int batch = 0;
     uint64_t bytes = 0;
 
-    void load(GpuContext& g_, const std::string& path, int max_batch, int vocab) {
+    // scratch: 11 * 1024 floats per token of a batch, only in use while a call of commit() or step() runs on the GPU
+    void load(GpuContext& g_, const std::string& path, int max_batch, int vocab, CUdeviceptr scratch) {
         gpu = &g_; batch = max_batch; auto& cu = gpu->cu;
         const uint64_t before = gpu->vram_allocated;
         std::ifstream f(path, std::ios::binary);
@@ -62,7 +63,7 @@ struct DraftHead {
             r.out = out; r.tiles = rows / 32; return r;
         };
         auto F = [&](size_t floats, const char* tag) { return gpu->alloc(floats * 4, tag); };
-        fused = F((size_t)4 * batch * H, "d_fused"); k_raw = F((size_t)batch * 1024, "d_k"); v_raw = F((size_t)batch * 1024, "d_v");
+        fused = scratch; k_raw = fused + (uint64_t)4 * batch * H * 4; v_raw = k_raw + (uint64_t)batch * 1024 * 4;
         x = F(H, "d_x"); h = F(H, "d_h"); fin = F(H, "d_fin"); q_raw = F(3072, "d_qraw"); q = F(3072, "d_q");
         part = F(24 * 8 * 128, "d_part"); part_ml = F(24 * 8 * 2, "d_ml"); o_in = F(3072, "d_oin"); o_out = F(H, "d_o");
         g = F(9216, "d_g"); u = F(9216, "d_u"); dn = F(H, "d_dn"); x_norm = F(H, "d_xn"); x_rot = F(H, "d_xr");
@@ -101,16 +102,23 @@ struct DraftHead {
         int gpw = groups / warps; void* p[] = { &a, &b, &c, &in, &stride, &groups, &gpw };
         run(f_gemv, (unsigned)(a.tiles + b.tiles + c.tiles) / 2, (unsigned)T, (unsigned)warps * 32, p);
     }
-    // Add T <= batch tokens at positions pos.. that the target has accepted. taps: [4][tap_stride][2304].
-    void commit(CUdeviceptr taps, int tap_stride, int T, int pos) {
+    // First of the T tokens at positions pos.. that a draft can look at once the text has reached `until`.
+    static int first_needed(int pos, int T, int until, int win = std::max({ WIN[0], WIN[1], WIN[2] })) { return std::clamp(until - win - pos, 0, T); }
+    // Add T <= batch tokens at positions pos.. that the target has accepted. taps: [4][tap_stride][2304]. until: see first_needed().
+    void commit(CUdeviceptr taps, int tap_stride, int T, int pos, int until) {
+        const int t0 = first_needed(pos, T, until);
+        if (t0 == T) return;
+        taps += (uint64_t)t0 * H * 4;
         void* a[] = { &taps, &tap_stride, &tap_norm, &fuse_w, &fuse_out_norm, &fused, &batch };
-        run(f_fuse, 4, (unsigned)T, 256, a);
+        run(f_fuse, 4, (unsigned)(T - t0), 256, a);
         for (int i = 0; i < 3; ++i) {
-            gemv(L[i].kc, L[i].vc, Mat{}, fused + (uint64_t)i * batch * H * 4, H, 18, 6, T);
-            void* s[] = { &k_raw, &v_raw, &L[i].k_norm_ctx, &L[i].k_ring, &L[i].v_ring, &L[i].cap, &pos };
-            run(f_ctx, 8, (unsigned)T, 128, s);
+            const int t = first_needed(pos, T, until, WIN[i]); int at = pos + t;
+            if (t == T) continue;
+            gemv(L[i].kc, L[i].vc, Mat{}, fused + ((uint64_t)i * batch + t - t0) * H * 4, H, 18, 6, T - t);
+            void* s[] = { &k_raw, &v_raw, &L[i].k_norm_ctx, &L[i].k_ring, &L[i].v_ring, &L[i].cap, &at };
+            run(f_ctx, 8, (unsigned)(T - t), 128, s);
         }
-        gpu->cu.check(gpu->cu.cuMemcpyDtoDAsync_v2(fin, fused + ((uint64_t)3 * batch + T - 1) * H * 4, H * 4, gpu->stream), "draft fin");
+        gpu->cu.check(gpu->cu.cuMemcpyDtoDAsync_v2(fin, fused + ((uint64_t)3 * batch + T - 1 - t0) * H * 4, H * 4, gpu->stream), "draft fin");
     }
     // Draft step k (0-based) after the token embedded in h_emb; anchor = last committed position. head(x, norm_w, x_norm, x_rot, logits)
     // runs the target's output head for the draft vocabulary (tiers 0 and 1).

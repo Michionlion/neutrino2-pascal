@@ -23,15 +23,21 @@ struct KvTail {
 
     static size_t staging_bytes(int max_seq, int vram_rows, size_t row, size_t sc) { return (size_t)(max_seq - vram_rows) * 2 * (row + sc) * 2; }
 
-    void init(GpuContext& g, int max_seq, int rows, size_t row_bytes, size_t sc_bytes) {
+    // staging: staging_bytes() of VRAM
+    void init(GpuContext& g, int max_seq, int rows, size_t row_bytes, size_t sc_bytes, CUdeviceptr staging) {
         gpu = &g; vram_rows = rows; row = row_bytes; sc = sc_bytes; tail_cap = (size_t)(max_seq - rows);
-        for (auto& b : buf) b = g.alloc(tail_cap * 2 * (row + sc), "kv_tail");
+        buf[0] = staging; buf[1] = staging + tail_cap * 2 * (row + sc);
         void* h = nullptr; g.alloc_mapped_host(host_bytes(), &h, "K/V that does not fit in VRAM (a smaller --ctx needs less)");
         host = static_cast<uint8_t*>(h);
         g.cu.check(g.cu.cuStreamCreate(&copy, 1 /* non-blocking */), "tail stream");
         for (CUevent* e : { &ready[0], &ready[1], &used[0], &used[1], &stored }) g.cu.check(g.cu.cuEventCreate(e, 2 /* no timing */), "tail event");
     }
     bool on() const { return gpu != nullptr; }
+    // From the next kernel on, the compute stream uses the staging buffers for something else.
+    void lend() {
+        for (CUevent e : ready) gpu->cu.check(gpu->cu.cuStreamWaitEvent(gpu->stream, e, 0), "tail lend");
+        fetched = -1;
+    }
     void sync() { if (on()) gpu->cu.check(gpu->cu.cuStreamSynchronize(copy), "tail sync"); }
     ~KvTail() {
         if (!copy) return;

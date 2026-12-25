@@ -25,14 +25,17 @@ struct PrefixCache {
     struct Checkpoint { size_t pos = 0; bool shared = false; uint64_t age = 0; double work = 0; std::vector<uint8_t> data; };   // pos 0 = unused
     std::vector<Checkpoint> points;
     uint64_t clock = 0;
+    CUstream copy = nullptr;                        // reads K/V while the engine's own stream is busy
     size_t prompt_end = 0;                          // tokens of the live conversation that came from a prompt, not from the model
     double interval = 25, work = 0;                 // seconds, leaving room for a last chunk and the save itself
     uint64_t reply_key = 0;
     StateStore::EntryPtr unfinished;
 
     PrefixCache(Neutrino2Engine& e, int n_points) : eng(e), points((size_t)n_points) {
+        eng.gpu.cu.check(eng.gpu.cu.cuStreamCreate(&copy, CU_STREAM_NON_BLOCKING), "cache stream");
         for (auto& c : points) c.data.assign(bytes(state()), 1);        // touched now, so that RAM use does not grow later
     }
+    ~PrefixCache() { if (copy) { eng.gpu.cu.cuStreamSynchronize(copy); eng.gpu.cu.cuStreamDestroy_v2(copy); } }
     // Keep states in files too. `weights` identifies the model.
     void open(const std::string& dir, uint64_t max_bytes, const std::string& weights, const std::string& drafter = {}) {
         uint64_t id = 2 /* layout or arithmetic changed: raise it */ * 1000 + (uint64_t)eng.kv_mode * 10 + (eng.draft_on ? 1 : 0);
@@ -176,10 +179,10 @@ private:
         return s;
     }
 
-    void sync() { eng.gpu.cu.check(eng.gpu.cu.cuStreamSynchronize(eng.gpu.stream), "checkpoint"); }
-    void read(const Span& s, size_t at, void* to, size_t n) {
+    void sync(CUstream s = nullptr) { eng.gpu.cu.check(eng.gpu.cu.cuStreamSynchronize(s ? s : eng.gpu.stream), "checkpoint"); }
+    void read(const Span& s, size_t at, void* to, size_t n, CUstream stream = nullptr) {
         if (s.host) memcpy(to, s.host + at, n);
-        else eng.gpu.cu.check(eng.gpu.cu.cuMemcpyDtoHAsync_v2(to, s.dev + at, n, eng.gpu.stream), "checkpoint read");
+        else eng.gpu.cu.check(eng.gpu.cu.cuMemcpyDtoHAsync_v2(to, s.dev + at, n, stream ? stream : eng.gpu.stream), "checkpoint read");
     }
     void write(const Span& s, size_t at, const void* from, size_t n) {
         if (s.host) memcpy(s.host + at, from, n);
@@ -227,6 +230,15 @@ private:
             secs.push_back({ k, (uint32_t)index, bytes(s) });
             from.push_back(std::move(s));
         };
+        // K/V first: up to the start of the last chunk it is final, so it can be written while the GPU still works on that chunk.
+        uint64_t added = 0;
+        size_t settled = secs.size();               // sections before this one are
+        for (size_t a = shared; a < pos; a += BLOCK) {
+            const size_t b = std::min(pos, a + BLOCK);
+            add(StateStore::ROWS, b, rows(a, b));
+            added += secs.back().bytes;
+            if (b <= (size_t)eng.last_start) settled = secs.size();
+        }
         StateStore::EntryPtr replace;
         if (kind == REPLY) {
             replace = unfinished;
@@ -242,20 +254,17 @@ private:
         if (last) add(STATE, last->pos, { { 0, last->data.data(), last->data.size() } });
         add(STATE, pos, state());
         if (eng.draft_on) add(DRAFT, 0, draft_ring());
-        uint64_t added = 0;
-        for (size_t a = shared; a < pos; a += BLOCK) {
-            const size_t b = std::min(pos, a + BLOCK);
-            add(StateStore::ROWS, b, rows(a, b));
-            added += secs.back().bytes;
-        }
         work = 0;      // don't try on every token when the disk is full
+        eng.wait_embed();                           // the last chunk has begun, so those before it are done
         const auto now = store->save(toks, secs, [&](size_t i, const StateStore::Put& put) {
+            const CUstream stream = i < settled ? copy : eng.gpu.stream;
+            if (i == settled) sync();
             if (from[i].size() == 1 && from[i][0].host) return put(from[i][0].host, from[i][0].n);
             size_t used = 0;
-            auto flush = [&] { sync(); put(buf.data(), used); used = 0; };
+            auto flush = [&] { sync(stream); put(buf.data(), used); used = 0; };
             for (const auto& s : from[i]) for (size_t at = 0; at < s.n;) {
                 const size_t n = std::min(s.n - at, buf.size() - used);
-                read(s, at, buf.data() + used, n); at += n; used += n;
+                read(s, at, buf.data() + used, n, stream); at += n; used += n;
                 if (used == buf.size()) flush();
             }
             if (used) flush();

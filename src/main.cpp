@@ -89,7 +89,8 @@ static void print_help() {
         "                         (default: as many as fit; 0 = all). Shorter contexts run at full speed.\n"
         "  --draft <path>         Speculative decoding with Neutrino-2-Draft (neutrino-2-draft-mac-v4.weights).\n"
         "                         Same output, faster; takes ~200 MiB of VRAM\n"
-        "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-256 (default: 256, less if VRAM is tight)\n"
+        "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 512, less if VRAM is tight,\n"
+        "                         up to 1024 while buffers for K/V in RAM are idle)\n"
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
         "  --device <idx>         CUDA GPU index (default: 0)\n"
         "  --no-graph             Disable CUDA Graph capture\n\n"
@@ -237,7 +238,7 @@ int main(int argc, char** argv) {
         std::string kv_str = "q8", draft_path;
         std::string effort = "medium";
         int ctx = 0;
-        int prefill_chunk = 256, kv_vram_rows = -1;
+        int prefill_chunk = 512, max_chunk = Neutrino2Engine::MAX_CHUNK, kv_vram_rows = -1;
         uint64_t vram_cap_mib = 0;
         int dev_idx = 0;
         int port = 8080;
@@ -266,7 +267,7 @@ int main(int argc, char** argv) {
             else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
             else if (a == "--ctx" && i + 1 < argc) ctx = int_arg(a, argv[++i]);
             else if (a == "--kv-vram-ctx" && i + 1 < argc) kv_vram_rows = int_arg(a, argv[++i]);
-            else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(1, int_arg(a, argv[++i]));
+            else if (a == "--prefill-chunk" && i + 1 < argc) max_chunk = prefill_chunk = std::max(1, int_arg(a, argv[++i]));
             else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = (uint64_t)std::max(0, int_arg(a, argv[++i]));
             else if (a == "--device" && i + 1 < argc) dev_idx = int_arg(a, argv[++i]);
             else if (a == "--port" && i + 1 < argc) port = int_arg(a, argv[++i]);
@@ -378,7 +379,7 @@ int main(int argc, char** argv) {
 
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
-        eng.prefill_chunk = prefill_chunk;
+        eng.prefill_chunk = prefill_chunk; eng.max_chunk = max_chunk;
         eng.kv_vram_rows = kv_vram_rows;
         if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();

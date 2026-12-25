@@ -18,7 +18,7 @@ int main(int argc, char** argv) {
         const std::string drafter = argc > 4 ? argv[4] : "";
         Neutrino2Engine e;
         e.kv_vram_rows = argc > 3 ? atoi(argv[3]) : 0;
-        if (!drafter.empty()) e.extra_reserve = Neutrino2Engine::draft_reserve(256);
+        if (!drafter.empty()) e.extra_reserve = Neutrino2Engine::draft_reserve(e.prefill_chunk);
         e.init(argv[1], 4096, kv, 0, 0, true);
         if (!drafter.empty()) e.load_drafter(drafter);
         e.warm_up();
@@ -94,7 +94,8 @@ int main(int argc, char** argv) {
         cache->open((dir / "progress").string(), 1ull << 30, argv[1], drafter);
         // Force a save at each chunk boundary, then fail after the first chunk beyond the system prompt.
         cache->interval = 0;
-        const size_t at = sys.size() + e.prefill_chunk;
+        e.prefill_chunk = std::min(e.prefill_chunk, 256);
+        const size_t at = sys.size() + Neutrino2Engine::next_chunk(sys.size(), chat1b.size() - sys.size(), e.prefill_chunk);
         bool threw = false;
         try {
             TokenDecoder dec(e, 0, 1, 0, rng, none);

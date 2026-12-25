@@ -2185,8 +2185,9 @@ __device__ __forceinline__ float sconv_hist(const float* __restrict__ x, size_t 
     return (i >= 0) ? x[(size_t)i * tok_stride + ch] : st[ch * 3 + (3 + i)];
 }
 
-// The batch kernel would quantize each query in all 16 splits. Pack it here once, using the start of
-// q_ready for [T, 24, 128] bytes followed by [T, 24] float scales. Eight heads share each rel_proj load.
+// The batch kernel would quantize each query in all 16 splits. Pack it here once: q_ready gets [24, 128] bytes and
+// [24] float scales per token. Eight heads share each rel_proj load.
+#define N2_Q_PACK (24 * 32 + 24)       // words per token (engine: Q_PACK)
 __device__ __forceinline__ void prep_prompt_queries(
     const float* q_raw, const float* rel_raw, const float* xn, const float* q_scale, const float* rel_scale,
     const float* rel_proj, const float* sink_w, float* q_ready, float* rel_bias_out, float* sink_out,
@@ -2225,8 +2226,9 @@ __device__ __forceinline__ void prep_prompt_queries(
         // f is nonnegative and common to all dimensions. Scaling the maximum gives the same rounded maximum.
         const float am = fmaxf(fmaxf(mx[i][0], mx[i][1]), fmaxf(mx[i][2], mx[i][3])) * f;
         const float inv = am > 1e-12f ? 127.0f / am : 0.0f;
-        reinterpret_cast<int8_t*>(q_ready)[(row0 + i) * 128 + tid] = (int8_t)max(-127, min(127, __float2int_rn(q * inv)));
-        if (tid == 0) q_ready[gridDim.y * 24 * 32 + row0 + i] = am > 1e-12f ? am * (1.0f / 127.0f) : 1.0f;
+        float* pack = q_ready + tok * N2_Q_PACK;
+        reinterpret_cast<int8_t*>(pack)[(h0 + i) * 128 + tid] = (int8_t)max(-127, min(127, __float2int_rn(q * inv)));
+        if (tid == 0) pack[24 * 32 + h0 + i] = am > 1e-12f ? am * (1.0f / 127.0f) : 1.0f;
     }
     #pragma unroll 1
     for (int col = tid; col < 512; col += 128) {
@@ -3644,16 +3646,15 @@ __device__ __forceinline__ void gqa_batch_stage1(
     __shared__ const uint8_t* s_vrow[N2_GKEYS];
 
     if constexpr (N2_GQ == 16) {
-        const int first = (p0 - pos_base) * 24 + kh * 3;
+        const float* pack = q_ready + (long long)(p0 - pos_base) * N2_Q_PACK;
         #pragma unroll
         for (int i = tid; i < N2_GQH * 8; i += 128) {
-            const int qh = i / 8, h = first + (qh / 3) * 24 + qh % 3;
-            s_q[qh][i % 8] = N2_GVALID(qh / 3) ? __ldg(reinterpret_cast<const int4*>(q_ready) + h * 8 + i % 8)
+            const int qh = i / 8;
+            s_q[qh][i % 8] = N2_GVALID(qh / 3) ? __ldg(reinterpret_cast<const int4*>(pack + (qh / 3) * N2_Q_PACK) + (kh * 3 + qh % 3) * 8 + i % 8)
                                               : make_int4(0, 0, 0, 0);
         }
         if (tid < N2_GQH) {
-            const int h = first + (tid / 3) * 24 + tid % 3;
-            s_qsc[tid] = N2_GVALID(tid / 3) ? __ldg(q_ready + (q_end - pos_base) * 24 * 32 + h) : 0.0f;
+            s_qsc[tid] = N2_GVALID(tid / 3) ? __ldg(pack + (tid / 3) * N2_Q_PACK + 24 * 32 + kh * 3 + tid % 3) : 0.0f;
             s_m[tid] = -1e30f; s_l[tid] = 0.0f;
         }
     } else {
