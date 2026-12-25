@@ -82,6 +82,7 @@ def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin
         b"--gpu-architecture=compute_61",
         b"-std=c++17",
         b"--use_fast_math",
+        b"--fmad=false",    # a * b + c stays two roundings unless written as __fmaf_rn: kernels for 1 and for many tokens must round alike
         b"-lineinfo",
         f"-I{cuda_inc}".encode(),
     ]
