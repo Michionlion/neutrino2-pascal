@@ -133,6 +133,42 @@ __device__ __forceinline__ void f16_row_dot(const uint16_t* __restrict__ w, cons
     }
 }
 
+// The same for prompt chunks: a warp multiplies R rows with NT tokens, so every load of weights and inputs is used several times. A block walks
+// through the columns in steps of 256 and keeps the inputs of one step in shared memory: s_x[t][h * 32 + lane] = columns lane * 8 + h * 4 .. + 3,
+// so that a warp reads 512 bytes in a row. Load the weights of a step before staging its inputs: the two waits overlap.
+// Every sum adds up in the order of f16_row_dot.
+#define N2_F16_NT 4         // tokens per block (engine: F16_NT)
+#define N2_F16_R 8          // rows per warp
+__device__ __forceinline__ void f16_stage(const float* __restrict__ x, size_t stride, int c, int nt, const float* s_scale, float4 (*s_x)[64]) {
+    for (int i = threadIdx.x; i < N2_F16_NT * 64; i += blockDim.x) {
+        const int t = i >> 6, j = i & 63;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (t < nt) v = __ldg(reinterpret_cast<const float4*>(x + (size_t)t * stride + c) + (j & 31) * 2 + (j >> 5));
+        if (s_scale) { const float s = s_scale[t]; v.x *= s; v.y *= s; v.z *= s; v.w *= s; }
+        s_x[t][j] = v;
+    }
+}
+__device__ __forceinline__ void f16_load(const uint16_t* __restrict__ w, int row_stride, int lane, uint4* p) {
+    #pragma unroll
+    for (int r = 0; r < N2_F16_R; ++r) p[r] = __ldg(reinterpret_cast<const uint4*>(w + r * row_stride) + lane);
+}
+__device__ __forceinline__ void f16_mul(const uint4* p, const float4 (*s_x)[64], int lane, float (*acc)[N2_F16_NT]) {
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        float4 x[N2_F16_NT];
+        #pragma unroll
+        for (int t = 0; t < N2_F16_NT; ++t) x[t] = s_x[t][h * 32 + lane];
+        #pragma unroll
+        for (int r = 0; r < N2_F16_R; ++r) {
+            const uint32_t a = h ? p[r].z : p[r].x, b = h ? p[r].w : p[r].y;
+            const float f0 = h2f(a & 0xFFFFu), f1 = h2f(a >> 16), f2 = h2f(b & 0xFFFFu), f3 = h2f(b >> 16);
+            #pragma unroll
+            for (int t = 0; t < N2_F16_NT; ++t)
+                acc[r][t] = __fmaf_rn(f3, x[t].w, __fmaf_rn(f2, x[t].z, __fmaf_rn(f1, x[t].y, __fmaf_rn(f0, x[t].x, acc[r][t]))));
+        }
+    }
+}
+
 __device__ __forceinline__ uint32_t fshl32(uint32_t hi, uint32_t lo, int shift) {
     return (hi << shift) | (lo >> (32 - shift));
 }
@@ -255,6 +291,7 @@ N2_BLOCK_ATTN_RES(5)
 // 2. Loop Message Gate (passes 1 & 2, layers 6..17), n_gates = 3 (Q, K, V in 1 launch!) or 1 (FFN)
 //    Stage A: n2_msg_gate_down: Grid (4, n_gates, n_tok), Block (256) -> norms x & msg, 64 rows (2 per warp)
 //    Stage B: n2_msg_gate_apply_t1/t4/t8 -> fused forget/gain tanh + blend, for 1/4/8 tokens per block
+//    Prompt chunks: n2_msg_gate_down_batch, n2_msg_gate_apply_batch
 // ============================================================================
 extern "C" __global__ void n2_msg_gate_down(
     const float* __restrict__ x_in,
@@ -395,6 +432,122 @@ extern "C" __global__ void n2_msg_gate_apply_t##NT( \
 N2_MSG_GATE_APPLY(1, 256)
 N2_MSG_GATE_APPLY(4, 256)
 N2_MSG_GATE_APPLY(8, 128)
+
+// Prompt chunks. In both kernels grid z is the gate, so that the blocks of one gate, which share its weights, run together: the weights of three
+// gates do not fit in the L2 cache.
+// Stage A, same sums as n2_msg_gate_down. Grid: (1, ceil(n_tok / NT), n_gates), Block: (256, 1, 1)
+extern "C" __global__ void __launch_bounds__(256, 2) n2_msg_gate_down_batch(
+    const float* __restrict__ x_in, const float* __restrict__ msg_in,
+    const uint16_t* __restrict__ down_w0, const uint16_t* __restrict__ down_w1, const uint16_t* __restrict__ down_w2,
+    float* __restrict__ g_out, int x_is_3stream, int msg_base_idx, float eps, int n_tok
+) {
+    constexpr int NT = N2_F16_NT, R = N2_F16_R;
+    __shared__ float4 s_x[2][NT][64];                       // x and message
+    __shared__ float s_red[2][NT][8], s_inv[2][NT];
+    const int g = blockIdx.z, tok0 = blockIdx.y * NT, nt = min(NT, n_tok - tok0);
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const size_t xs = x_is_3stream ? 6912 : 2304;
+    const float* in[2] = { x_in + (size_t)tok0 * xs + (size_t)(x_is_3stream ? g : 0) * 2304,
+                           msg_in + ((size_t)tok0 * 4 + (msg_base_idx + g)) * 2304 };
+    #pragma unroll 2
+    for (int k = 0; k < 2 * NT; ++k) {
+        if (k >= 2 * nt) break;
+        const float* p = in[k & 1] + (size_t)(k >> 1) * ((k & 1) ? 9216 : xs) + tid;
+        float sq = 0.0f;
+        #pragma unroll
+        for (int b = 0; b < 9; ++b) { const float v = __ldg(p + (b << 8)); sq = __fmaf_rn(v, v, sq); }
+        sq = warp_sum(sq);
+        if (lane == 0) s_red[k & 1][k >> 1][wid] = sq;
+    }
+    __syncthreads();
+    if (tid < 2 * nt) {
+        const float* r = s_red[tid & 1][tid >> 1];
+        s_inv[tid & 1][tid >> 1] = rsqrtf(__fmaf_rn(r[0] + r[1] + r[2] + r[3] + r[4] + r[5] + r[6] + r[7], 1.0f / 2304.0f, eps));
+    }
+    const uint16_t* w = ((g == 0) ? down_w0 : ((g == 1) ? down_w1 : down_w2)) + (size_t)(wid * R) * 4608;
+    float acc[R][NT];
+    #pragma unroll
+    for (int i = 0; i < R * NT; ++i) acc[i / NT][i % NT] = 0.0f;
+    #pragma unroll 1
+    for (int c = 0; c < 2304; c += 256) {
+        uint4 p[R];
+        f16_load(w + c, 4608, lane, p);
+        __syncthreads();
+        f16_stage(in[0], xs, c, nt, s_inv[0], s_x[0]);
+        f16_stage(in[1], 9216, c, nt, s_inv[1], s_x[1]);
+        __syncthreads();
+        f16_mul(p, s_x[0], lane, acc);
+        f16_load(w + 2304 + c, 4608, lane, p);
+        f16_mul(p, s_x[1], lane, acc);
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float sum = warp_sum(acc[r][t]);
+            if (lane == 0 && t < nt) g_out[((size_t)(tok0 + t) * gridDim.z + g) * 64 + wid * R + r] = sum;
+        }
+}
+
+// Stage B, same arithmetic as msg_gate_apply, 8 tokens per block. Grid: (18, ceil(n_tok / 8), n_gates), Block: (128, 1, 1)
+extern "C" __global__ void __launch_bounds__(128, 4) n2_msg_gate_apply_batch(
+    const float* __restrict__ x_in, const float* __restrict__ msg_in, const float* __restrict__ g_in,
+    const uint16_t* __restrict__ fw0, const uint16_t* __restrict__ fw1, const uint16_t* __restrict__ fw2,
+    const uint16_t* __restrict__ gw0, const uint16_t* __restrict__ gw1, const uint16_t* __restrict__ gw2,
+    float* __restrict__ out_buf, int x_is_3stream, int msg_base_idx, int n_tok
+) {
+    constexpr int NT = 8;
+    __shared__ float4 s_g[NT][16];
+    const int tid = threadIdx.x, lane = tid & 31, row = blockIdx.x * 128 + tid;
+    const int g = blockIdx.z, tok0 = blockIdx.y * NT, nt = min(NT, n_tok - tok0);
+    const size_t w0 = (size_t)(row >> 5) * 256 + lane;
+    const uint4* wp[2] = { reinterpret_cast<const uint4*>((g == 0) ? fw0 : ((g == 1) ? fw1 : fw2)) + w0,
+                           reinterpret_cast<const uint4*>((g == 0) ? gw0 : ((g == 1) ? gw1 : gw2)) + w0 };
+    uint4 next[2] = { __ldg(wp[0]), __ldg(wp[1]) };         // the weights of a group of 8 columns are loaded while the one before is in use
+    for (int i = tid; i < nt * 16; i += 128)
+        s_g[i >> 4][i & 15] = __ldg(reinterpret_cast<const float4*>(g_in + ((size_t)(tok0 + (i >> 4)) * gridDim.z + g) * 64) + (i & 15));
+    __syncthreads();
+    float d[2][NT];                                         // forget, gain
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) d[0][t] = d[1][t] = 0.0f;
+    #pragma unroll 1
+    for (int gr = 0; gr < 8; ++gr) {
+        const uint4 u[2] = { next[0], next[1] };
+        if (gr < 7) { next[0] = __ldg(wp[0] + (gr + 1) * 32); next[1] = __ldg(wp[1] + (gr + 1) * 32); }
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float f[2][4];
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const uint32_t a = h ? u[k].z : u[k].x, b = h ? u[k].w : u[k].y;
+                f[k][0] = h2f(a & 0xFFFFu); f[k][1] = h2f(a >> 16); f[k][2] = h2f(b & 0xFFFFu); f[k][3] = h2f(b >> 16);
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4 x = s_g[t][gr * 2 + h];
+                #pragma unroll
+                for (int k = 0; k < 2; ++k)
+                    d[k][t] = __fmaf_rn(f[k][3], x.w, __fmaf_rn(f[k][2], x.z, __fmaf_rn(f[k][1], x.y, __fmaf_rn(f[k][0], x.x, d[k][t]))));
+            }
+        }
+    }
+    #pragma unroll
+    for (int t0 = 0; t0 < NT; t0 += 4) {                    // four tokens' loads at a time
+        if (t0 >= nt) break;
+        float xv[4], mv[4];
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const size_t tok = tok0 + min(t0 + t, nt - 1);
+            xv[t] = __ldg(x_in + tok * (x_is_3stream ? 6912 : 2304) + (size_t)(x_is_3stream ? g : 0) * 2304 + row);
+            mv[t] = __ldg(msg_in + (tok * 4 + (msg_base_idx + g)) * 2304 + row);
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; ++t)
+            if (t0 + t < nt)
+                out_buf[((size_t)(tok0 + t0 + t) * gridDim.z + g) * 2304 + row] =
+                    __fmaf_rn(1.0f - tanhf(d[0][t0 + t]), xv[t], __fmul_rn(tanhf(d[1][t0 + t]), mv[t]));
+    }
+}
 
 // ============================================================================
 // 3. Fused RMSNorm + r51 Rotation (dim 2304 = 9 x 256: signs -> Q9 -> FWHT256)
@@ -1167,7 +1320,7 @@ extern "C" __global__ void n2_o_h8q3(
 
 // ============================================================================
 // 11. Parallel MoE Router + Top-8 Selection
-//     Stage A: n2_router_logits: Grid (32, ceil(T / NT), 1), Block (128, 1, 1) -> one expert per warp
+//     Stage A: n2_router_logits: Grid (32, ceil(T / NT), 1), Block (128, 1, 1) -> one expert per warp; prompt chunks: n2_router_logits_batch
 //     Stage B: n2_router_select_top8: Grid (1, T, 1), Block (32, 1, 1): each thread holds 4 experts
 // ============================================================================
 template <int NT>
@@ -1201,6 +1354,39 @@ extern "C" __global__ void n2_router_logits_t##NT(const float* x_norm, const uin
 }
 N2_ROUTER_LOGITS(1)
 N2_ROUTER_LOGITS(4)
+
+// Prompt chunks. Grid: (2, ceil(T / N2_F16_NT), 1), Block: (256, 1, 1) -> N2_F16_R experts per warp
+extern "C" __global__ void __launch_bounds__(256, 2) n2_router_logits_batch(
+    const float* __restrict__ x_norm, const uint16_t* __restrict__ gate_w, const float* __restrict__ router_bias,
+    float* __restrict__ scores_out, float* __restrict__ biased_out, int T
+) {
+    constexpr int NT = N2_F16_NT, R = N2_F16_R;
+    __shared__ float4 s_x[NT][64];
+    const int lane = threadIdx.x & 31, e0 = (blockIdx.x * 8 + (threadIdx.x >> 5)) * R, tok0 = blockIdx.y * NT, nt = min(NT, T - tok0);
+    float acc[R][NT];
+    #pragma unroll
+    for (int i = 0; i < R * NT; ++i) acc[i / NT][i % NT] = 0.0f;
+    #pragma unroll 1
+    for (int c = 0; c < 2304; c += 256) {
+        uint4 p[R];
+        f16_load(gate_w + (size_t)e0 * 2304 + c, 2304, lane, p);
+        __syncthreads();
+        f16_stage(x_norm + (size_t)tok0 * 2304, 2304, c, nt, nullptr, s_x);
+        __syncthreads();
+        f16_mul(p, s_x, lane, acc);
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float logit = warp_sum(acc[r][t]);
+            if (lane == 0 && t < nt) {
+                const float sc = 1.0f / (1.0f + expf(-logit));
+                scores_out[(size_t)(tok0 + t) * 128 + e0 + r] = sc;
+                biased_out[(size_t)(tok0 + t) * 128 + e0 + r] = sc + router_bias[e0 + r];
+            }
+        }
+}
 
 extern "C" __global__ void n2_router_select_top8(
     const float* __restrict__ scores_in,   // [T, 128]

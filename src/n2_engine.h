@@ -65,6 +65,7 @@ struct Neutrino2Engine {
     static constexpr int NUM_PASSES = 48;
     static constexpr int SLIDING_WINDOW = 1024;
     static constexpr int DENSE_NT = 8;  // tokens per block in the batched dense projections (N2_DENSE_NT)
+    static constexpr int F16_NT = 4;    // the same in the message gates and the router (N2_F16_NT)
     static constexpr int SMALL_T = 8;   // chunks up to this size use the small-batch kernels
     static constexpr int STACK_SLOTS = 4;   // earlier states kept for the residual mix
     static constexpr int DN_ROT = 8 * 2 * 4 * 37;   // words per token in moe_dn_rot: 8 experts x 2 sub-blocks x N2_XQ int4
@@ -84,6 +85,7 @@ struct Neutrino2Engine {
     // Compiled CUDA functions
     CUfunction fn_block_attn_res[4] = {};       // for 2..5 states
     CUfunction fn_msg_gate_down = nullptr;
+    CUfunction fn_msg_gate_down_batch = nullptr, fn_msg_gate_apply_batch = nullptr, fn_router_logits_batch = nullptr;     // for T > SMALL_T
     CUfunction fn_msg_gate_apply[3] = {};       // 1, 4, 8 tokens per block
     CUfunction fn_rmsnorm_r51_2304 = nullptr, fn_rmsnorm_r51_2304_i8 = nullptr;     // _i8: quantized output for the experts
     CUfunction fn_eora_b[2] = {};               // 1, 4 tokens per block
@@ -313,6 +315,9 @@ struct Neutrino2Engine {
         fn_msg_gate_apply[0]  = gpu.get_fn("n2_msg_gate_apply_t1");
         fn_msg_gate_apply[1]  = gpu.get_fn("n2_msg_gate_apply_t4");
         fn_msg_gate_apply[2]  = gpu.get_fn("n2_msg_gate_apply_t8");
+        fn_msg_gate_down_batch  = gpu.get_fn("n2_msg_gate_down_batch");
+        fn_msg_gate_apply_batch = gpu.get_fn("n2_msg_gate_apply_batch");
+        fn_router_logits_batch  = gpu.get_fn("n2_router_logits_batch");
         fn_rmsnorm_r51_2304   = gpu.get_fn("n2_rmsnorm_r51_2304");
         fn_rmsnorm_r51_2304_i8 = gpu.get_fn("n2_rmsnorm_r51_2304_i8");
         for (int i = 0; i < 2; ++i) {
@@ -656,7 +661,8 @@ struct Neutrino2Engine {
         CUdeviceptr rw = L.router_w, rb = L.router_bias;
         int iT = (int)T;
         void* a_l[] = { &x_norm, &rw, &rb, &scores, &biased, &iT };
-        launch_b(8, fn_router_logits[T > 1], 32, T > 1 ? (T + 3) / 4 : 1, 1, 128, 1, 1, a_l);
+        if (T > SMALL_T) launch_b(8, fn_router_logits_batch, 2, (T + F16_NT - 1) / F16_NT, 1, 256, 1, 1, a_l);
+        else             launch_b(8, fn_router_logits[T > 1], 32, T > 1 ? (T + 3) / 4 : 1, 1, 128, 1, 1, a_l);
         void* a_s[] = { &scores, &biased, &ids, &wts };
         launch_b(8, fn_router_select, 1, T, 1, 32, 1, 1, a_s);
     }
@@ -674,12 +680,14 @@ struct Neutrino2Engine {
         CUdeviceptr d[3], f[3], w[3];
         for (int i = 0; i < 3; ++i) { const int m = first + std::min(i, n - 1); d[i] = L.mg_down[m]; f[i] = L.mg_forget[m]; w[i] = L.mg_gain[m]; }
         float eps = 1e-6f; int iT = (int)T; const uint32_t ng = (uint32_t)n;
-        void* a[] = { &x, &msgs, &d[0], &d[1], &d[2], &g, &x_per_gate, &first, &eps };
-        launch_b(1, fn_msg_gate_down, 4, ng, T, 256, 1, 1, a);
+        void* a[] = { &x, &msgs, &d[0], &d[1], &d[2], &g, &x_per_gate, &first, &eps, &iT };     // iT: only for _batch
+        if (T > SMALL_T) launch_b(1, fn_msg_gate_down_batch, 1, (T + F16_NT - 1) / F16_NT, ng, 256, 1, 1, a);
+        else             launch_b(1, fn_msg_gate_down, 4, ng, T, 256, 1, 1, a);
         void* b[] = { &x, &msgs, &g, &f[0], &f[1], &f[2], &w[0], &w[1], &w[2], &out, &x_per_gate, &first, &iT };
-        if (T == 1)      launch_b(1, fn_msg_gate_apply[0], 9, ng, 1, 256, 1, 1, b);
-        else if (T <= 4) launch_b(1, fn_msg_gate_apply[1], 9, ng, 1, 256, 1, 1, b);
-        else             launch_b(1, fn_msg_gate_apply[2], 18, ng, (T + 7) / 8, 128, 1, 1, b);
+        if (T == 1)            launch_b(1, fn_msg_gate_apply[0], 9, ng, 1, 256, 1, 1, b);
+        else if (T <= 4)       launch_b(1, fn_msg_gate_apply[1], 9, ng, 1, 256, 1, 1, b);
+        else if (T <= SMALL_T) launch_b(1, fn_msg_gate_apply[2], 18, ng, 1, 128, 1, 1, b);
+        else                   launch_b(1, fn_msg_gate_apply_batch, 18, (T + 7) / 8, ng, 128, 1, 1, b);
     }
 
     // Final mix, norm and rotation of T tokens: what the head reads.
