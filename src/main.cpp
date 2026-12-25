@@ -66,11 +66,15 @@ static void print_help() {
         "  --download             Download neutrino-2-mac.weights (4.51 GiB) and exit\n"
         "  --encode \"<text>\"      Encode text with tokenizer and print token IDs\n\n"
         "Hardware & Memory Options:\n"
-        "  --kv <fp16|q8|q4>      KV cache precision (default: q8 = 16K ctx in 4.95 GiB!)\n"
+        "  --kv <fp16|q8|q8q4|q4> KV cache precision (default: q8 = 16K ctx in 4.95 GiB!)\n"
+        "                         q8q4 = q8 for the sliding-window layers, q4 for the global ones: long\n"
+        "                         contexts at nearly q4 size, with far less drift\n"
         "                         q4 supports 32K ctx in 4.97 GiB; fp16 for <=4K-8K\n"
         "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4, 4096 for fp16)\n"
+        "  --kv-vram-ctx <N>      Keep the long-range KV cache of the first N tokens in VRAM and stream the rest from RAM\n"
+        "                         (default: as many as fit; 0 = all). Shorter contexts run at full speed.\n"
         "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-256 (default: 256, less if VRAM is tight)\n"
-        "  --vram-cap <MiB>       Hard VRAM cap in MiB (0 = auto-detect safe 6GB floor)\n"
+        "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
         "  --device <idx>         CUDA GPU index (default: 0)\n"
         "  --no-graph             Disable CUDA Graph capture\n\n"
         "Generation & Server Options:\n"
@@ -225,7 +229,7 @@ int main(int argc, char** argv) {
         std::string kv_str = "q8";
         std::string effort = "medium";
         int ctx = 0;
-        int prefill_chunk = 256;
+        int prefill_chunk = 256, kv_vram_rows = -1;
         uint64_t vram_cap_mib = 0;
         int dev_idx = 0;
         int port = 8080;
@@ -250,6 +254,7 @@ int main(int argc, char** argv) {
             else if (a == "--tokenizer" && i + 1 < argc) tok_path = argv[++i];
             else if (a == "--kv" && i + 1 < argc) kv_str = argv[++i];
             else if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
+            else if (a == "--kv-vram-ctx" && i + 1 < argc) kv_vram_rows = atoi(argv[++i]);
             else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(1, atoi(argv[++i]));
             else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = strtoull(argv[++i], nullptr, 10);
             else if (a == "--device" && i + 1 < argc) dev_idx = atoi(argv[++i]);
@@ -341,22 +346,27 @@ int main(int argc, char** argv) {
 
         // Resolve KV mode & sensible default context length for GTX 1060 6GB
         KvMode kv = KV_Q8;
-        if (kv_str == "fp16") kv = KV_FP16;
-        else if (kv_str == "q4") kv = KV_Q4;
-        else kv = KV_Q8;
+        if (!parse_kv_mode(kv_str, kv)) throw std::runtime_error("unknown --kv '" + kv_str + "' (use fp16, q8, q8q4 or q4)");
         if (ctx <= 0) {
-            ctx = (kv == KV_Q4) ? 32768 : (kv == KV_Q8 ? 16384 : 4096);
+            ctx = (kv == KV_Q4 || kv == KV_Q8Q4) ? 32768 : (kv == KV_Q8 ? 16384 : 4096);
         }
 
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
         eng.prefill_chunk = prefill_chunk;
+        eng.kv_vram_rows = kv_vram_rows;
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, CUDA Graphs %s)\n",
                load_s, eng.gpu.vram_peak / 1048576.0,
                (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "ON" : "OFF");
+
+        eng.warm_up();
+        size_t free_vram = 0, total_vram = 0;
+        eng.gpu.cu.check(eng.gpu.cu.cuMemGetInfo_v2(&free_vram, &total_vram), "cuMemGetInfo");
+        printf("[startup] Warmed up. Memory use is final: %.0f MiB of VRAM (%.0f MiB left free), %.0f MiB of pinned RAM\n",
+               eng.gpu.vram_allocated / 1048576.0, free_vram / 1048576.0, eng.gpu.host_pinned_allocated / 1048576.0);
 
         if (mode == "bench") {
             run_bench(eng);

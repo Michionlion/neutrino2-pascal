@@ -71,6 +71,7 @@ struct CudaDriver {
     CUresult (*cuCtxCreate_v2)(CUcontext*, unsigned int, CUdevice) = nullptr;
     CUresult (*cuCtxDestroy_v2)(CUcontext) = nullptr;
     CUresult (*cuCtxSynchronize)() = nullptr;
+    CUresult (*cuCtxSetCurrent)(CUcontext) = nullptr;
     CUresult (*cuMemGetInfo_v2)(size_t*, size_t*) = nullptr;
     CUresult (*cuMemAlloc_v2)(CUdeviceptr*, size_t) = nullptr;
     CUresult (*cuMemFree_v2)(CUdeviceptr) = nullptr;
@@ -98,6 +99,7 @@ struct CudaDriver {
     CUresult (*cuStreamCreate)(CUstream*, unsigned int) = nullptr;
     CUresult (*cuStreamDestroy_v2)(CUstream) = nullptr;
     CUresult (*cuStreamSynchronize)(CUstream) = nullptr;
+    CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int) = nullptr;
     CUresult (*cuEventCreate)(CUevent*, unsigned int) = nullptr;
     CUresult (*cuEventDestroy_v2)(CUevent) = nullptr;
     CUresult (*cuEventRecord)(CUevent, CUstream) = nullptr;
@@ -162,6 +164,7 @@ struct CudaDriver {
         load_sym(cuCtxCreate_v2, "cuCtxCreate_v2");
         load_sym(cuCtxDestroy_v2, "cuCtxDestroy_v2");
         load_sym(cuCtxSynchronize, "cuCtxSynchronize");
+        load_sym(cuCtxSetCurrent, "cuCtxSetCurrent");
         load_sym(cuMemGetInfo_v2, "cuMemGetInfo_v2");
         load_sym(cuMemAlloc_v2, "cuMemAlloc_v2");
         load_sym(cuMemFree_v2, "cuMemFree_v2");
@@ -186,6 +189,7 @@ struct CudaDriver {
         load_sym(cuStreamCreate, "cuStreamCreate");
         load_sym(cuStreamDestroy_v2, "cuStreamDestroy_v2");
         load_sym(cuStreamSynchronize, "cuStreamSynchronize");
+        load_sym(cuStreamWaitEvent, "cuStreamWaitEvent");
         load_sym(cuEventCreate, "cuEventCreate");
         load_sym(cuEventDestroy_v2, "cuEventDestroy_v2");
         load_sym(cuEventRecord, "cuEventRecord");
@@ -240,12 +244,14 @@ struct GpuContext {
 
     // Strict VRAM budget enforcement (for GTX 1060 6GB mobile guarantee & 4070 Ti simulation!)
     uint64_t vram_cap_bytes = 0;       // 0 = unlimited
+    static constexpr uint64_t VRAM_HEADROOM_MIB = 176;
     uint64_t vram_allocated = 0;
     uint64_t vram_peak = 0;
     uint64_t host_pinned_allocated = 0;
 
     struct AllocRec { CUdeviceptr ptr; size_t sz; std::string tag; };
     struct HostRec { void* host; CUdeviceptr dev; size_t sz; std::string tag; };
+    bool sealed = false;               // startup is over: any further allocation is a bug (see Neutrino2Engine::warm_up)
     std::vector<AllocRec> allocs;
     std::vector<HostRec> host_allocs;
 
@@ -274,16 +280,15 @@ struct GpuContext {
             info.est_bw_gbs = (double)mem_khz * 1e3 * 2.0 * ((double)bus_bits / 8.0) / 1e9;
         }
 
-        cu.check(cu.cuCtxCreate_v2(&ctx, CU_CTX_SCHED_AUTO | CU_CTX_MAP_HOST, dev), "cuCtxCreate");
+        cu.check(cu.cuCtxCreate_v2(&ctx, (getenv("N2_BLOCKING_SYNC") ? 0x04 : CU_CTX_SCHED_AUTO) | CU_CTX_MAP_HOST, dev), "cuCtxCreate");
         cu.check(cu.cuMemGetInfo_v2(&info.free_vram, &info.total_vram), "cuMemGetInfo");
         cu.check(cu.cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
 
         if (cap_mib > 0) {
             vram_cap_bytes = cap_mib * 1024ULL * 1024ULL;
         } else if (info.total_vram <= 6500ULL * 1024ULL * 1024ULL) {
-            // Auto-enforce safe 6GB mobile floor: leave ~350 MiB headroom below currently free VRAM
-            size_t safe = info.free_vram > (350ULL << 20) ? (info.free_vram - (350ULL << 20)) : (5200ULL << 20);
-            vram_cap_bytes = std::min<uint64_t>(safe, 5450ULL << 20);
+            // Use what is free now, minus room for the kernels' code and the driver's own allocations
+            vram_cap_bytes = info.free_vram > (1024ULL << 20) ? info.free_vram - (VRAM_HEADROOM_MIB << 20) : info.free_vram;
         }
     }
 
@@ -305,6 +310,9 @@ struct GpuContext {
         throw std::runtime_error("Failed to load embedded CUDA sm_61 module.");
     }
 
+    // Needed once on every other thread that uses the engine: allocations act on the calling thread's context.
+    void make_current() { cu.check(cu.cuCtxSetCurrent(ctx), "cuCtxSetCurrent"); }
+
     CUfunction get_fn(const char* name) {
         CUfunction fn = nullptr;
         cu.check(cu.cuModuleGetFunction(&fn, mod, name), name);
@@ -316,7 +324,10 @@ struct GpuContext {
         return (vram_allocated + bytes) <= vram_cap_bytes;
     }
 
+    void check_open(const char* tag) const { if (sealed) throw std::runtime_error(std::string("allocation after startup: ") + tag); }
+
     CUdeviceptr alloc(size_t bytes, const char* tag = "buf") {
+        check_open(tag);
         if (bytes == 0) bytes = 256;
         // Align to 256 bytes
         bytes = (bytes + 255ULL) & ~255ULL;
@@ -338,6 +349,7 @@ struct GpuContext {
 
     // Zero-copy pinned host memory mapped into GPU address space (for graceful overflow on cluttered 6GB laptops!)
     CUdeviceptr alloc_mapped_host(size_t bytes, void** out_host, const char* tag = "host_map") {
+        check_open(tag);
         if (bytes == 0) bytes = 256;
         bytes = (bytes + 255ULL) & ~255ULL;
         void* hptr = nullptr;
