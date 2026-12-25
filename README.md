@@ -46,7 +46,7 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
 - **Fixed Memory Use:** VRAM and pinned RAM are both taken at startup. Every kernel path runs once before the server reports ready, and the allocator refuses anything after that, so a long conversation cannot run out of memory halfway.
 - **`Q4_0` at 4.25 bits per value:** the scale of each 32-value group is an 8-bit float instead of a 32-bit one. `--kv q8q4` keeps the 40 sliding-window passes at `Q8_0` and uses `Q4_0` only for the 8 global ones, which set the size of the cache.
 - **Zero FP16 Arithmetic:** Pascal throttles FP16 ALU to 1/64 speed; FP16 is used strictly for storage via full-speed `cvt.f32.f16`.
-- **0 Bytes Register Spills in the One-Token Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Only 8 multi-token kernels spill 4-156 bytes, which measured faster than any spill-free variant. (Native `sm_61` CUBIN + `compute_61` PTX embedded directly inside `neutrino2.exe`.)
+- **0 Bytes Register Spills in the One-Token Decode Kernels:** Compiled with `ptxas -arch=sm_61 -O3 --maxrregcount=64`. Only 10 multi-token kernels spill, 4–24 bytes each. (Native `sm_61` CUBIN + `compute_61` PTX embedded directly inside `neutrino2.exe`.)
 - **Every Rounding Is Written Out:** compiled with `--fmad=false`, so `a * b + c` rounds twice unless the source says `__fmaf_rn`. Otherwise the compiler could fuse it in the kernel for one token and not in the one for eight, and the same prompt would give different logits depending on how it was split.
 - **Full-Speed Pascal `__dp4a` INT8 Trellis MoE & LM-Head:** Hadamard-rotated (`r51`) activations are quantized to `int8x4` once, then shared by all experts. The state hash is written for the 16-bit multiply and bit-field instructions Pascal has. A decoded word is rotated and negated by a single `prmt`, whose selector comes from a 64-entry shared-memory table.
 - **Zero-Bank-Conflict `__shfl_sync` Register LUTs:** Eliminates constant-cache serialization for `NF3` / `NF4` / `NF5` weight dequantization (`2.9x–3.3x` faster attention & O-projections).
@@ -106,7 +106,7 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 | Check | Result |
 |---|---|
 | **`T=0` Parity vs Official Fermion CUDA Oracle** | **24 / 24 exact** on the longest oracle prompt for both `FP16@4K` and `Q8@16K` on v1.2.0; full **90 / 90 exact** (`hello`, `capital`, `code`, 30/30 each across `FP16`, `Q8`, `Q4`) verified on v1.0/v1.1 |
-| **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** in the one-token decode kernels (`<= 64` regs/thread); only 8 multi-token kernels spill 4-156 bytes |
+| **Pascal `sm_61` Register & Spill Audit** | **0 bytes register spills** in the one-token decode kernels (`<= 64` regs/thread); only 10 multi-token kernels spill, 4–24 bytes each |
 | **C++ BPE Tokenizer vs HuggingFace `tokenizers`** | **437 / 437 texts with the same token IDs** (code, 15 languages, random mixes of vocabulary and scripts; `src/test_tokenizer.cpp`) |
 | **Windows DLL Audit (`dumpbin /dependents`)** | **5 Windows OS DLLs only** (`WS2_32.dll`, `WINHTTP.dll`, `bcrypt.dll`, `SHELL32.dll`, `KERNEL32.dll`; loads `nvcuda.dll` dynamically) |
 | **Linux Shared Lib Audit (`ldd`)** | **2 glibc libs only** (`libc.so.6`, `libm.so.6`; statically links `libstdc++`/`libgcc`; loads `libcuda.so.1` dynamically) |

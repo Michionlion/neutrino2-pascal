@@ -2200,22 +2200,14 @@ __device__ __forceinline__ void stage_trellis_lut(uint32_t* s_lut, const uint32_
     for (int i = tid; i < 1024; i += N) s_lut[i] = __ldg(codebook + (i ^ (i >> 9))) ^ 0x80808080u;
     if (tid < 32) s_lut[1024 + tid] = trellis_selector(2 * tid) | (trellis_selector(2 * tid + 1) << 16);
 }
-// 32-bit shared-memory base address (eliminates 64-bit cvt.u64 + add.s64 on every trellis_decode lookup!)
-__device__ __forceinline__ uint32_t smem_u32(const void* p) {
-    uint64_t addr;
-    asm("cvta.to.shared.u64 %0, %1;" : "=l"(addr) : "l"(p));
-    return (uint32_t)addr;
-}
 // h = state ^ (state >> 8) from a TrellisReader. Returns the 4 weights + 128.
-__device__ __forceinline__ uint32_t trellis_decode(uint32_t h, uint32_t s_lut_sh) {
+__device__ __forceinline__ uint32_t trellis_decode(uint32_t h, const uint32_t* __restrict__ s_lut) {
     h = mulw16<34997>(h);
     h ^= bfe32<7, 9>(h);
     h = mulw16<56109>(h);
     const uint32_t top = (h >> 9) & 0x7Eu;      // bits 10..15, times 2
-    uint32_t w, sel;
-    asm("ld.shared.u32 %0, [%1];" : "=r"(w) : "r"(s_lut_sh + bfi32<2, 10>(h ^ top, 0u)));
-    asm("ld.shared.u16 %0, [%1];" : "=r"(sel) : "r"(s_lut_sh + 4096u + top));
-    return prmt32(w, 0x01010100u - w, sel);
+    const uint32_t w = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(s_lut) + bfi32<2, 10>(h ^ top, 0u));
+    return prmt32(w, 0x01010100u - w, *reinterpret_cast<const uint16_t*>(reinterpret_cast<const char*>(s_lut + 1024) + top));
 }
 __device__ __forceinline__ int32_t dp4a_u8s8(uint32_t a, int32_t b, int32_t c) {
     int32_t d; asm("dp4a.u32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c)); return d;
@@ -2291,7 +2283,7 @@ struct TrellisReader {
 // Dot product of a 576-weight sub-block with one token, for one lane, + 128 * sum(x).
 // Uses vectorized 128-bit shared loads for x_sub and 4 independent dp4a chains (exact integer associativity -> bit-identical!).
 template <int RATE>
-__device__ __forceinline__ int32_t trellis_subblock_dot(const uint8_t* __restrict__ sub_ptr, const int4* __restrict__ x_v4, uint32_t s_lut_sh, int lane) {
+__device__ __forceinline__ int32_t trellis_subblock_dot(const uint8_t* __restrict__ sub_ptr, const int4* __restrict__ x_v4, const uint32_t* __restrict__ s_lut, int lane) {
     TrellisReader<RATE> reader(sub_ptr, lane);
     int32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
     #pragma unroll 1
@@ -2301,10 +2293,10 @@ __device__ __forceinline__ int32_t trellis_subblock_dot(const uint8_t* __restric
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             const int4 xv = x_v4[k * 4 + q];
-            a0 = dp4a_u8s8(trellis_decode(h[q * 4 + 0], s_lut_sh), xv.x, a0);
-            a1 = dp4a_u8s8(trellis_decode(h[q * 4 + 1], s_lut_sh), xv.y, a1);
-            a2 = dp4a_u8s8(trellis_decode(h[q * 4 + 2], s_lut_sh), xv.z, a2);
-            a3 = dp4a_u8s8(trellis_decode(h[q * 4 + 3], s_lut_sh), xv.w, a3);
+            a0 = dp4a_u8s8(trellis_decode(h[q * 4 + 0], s_lut), xv.x, a0);
+            a1 = dp4a_u8s8(trellis_decode(h[q * 4 + 1], s_lut), xv.y, a1);
+            a2 = dp4a_u8s8(trellis_decode(h[q * 4 + 2], s_lut), xv.z, a2);
+            a3 = dp4a_u8s8(trellis_decode(h[q * 4 + 3], s_lut), xv.w, a3);
         }
     }
     return (a0 + a1) + (a2 + a3);
@@ -2312,14 +2304,13 @@ __device__ __forceinline__ int32_t trellis_subblock_dot(const uint8_t* __restric
 __device__ __forceinline__ float trellis_subblock_rate1(
     const uint8_t* __restrict__ sub_ptr, const int4* __restrict__ s_xq, int4 xe, const uint32_t* __restrict__ s_lut, int lane, int rate
 ) {     // xe: what load_xq returned
-    const uint32_t s_lut_sh = smem_u32(s_lut);
     int32_t acc;
     switch (rate) {
-        case 4:  acc = trellis_subblock_dot<4>(sub_ptr, s_xq, s_lut_sh, lane); break;
-        case 5:  acc = trellis_subblock_dot<5>(sub_ptr, s_xq, s_lut_sh, lane); break;
-        case 6:  acc = trellis_subblock_dot<6>(sub_ptr, s_xq, s_lut_sh, lane); break;
-        case 7:  acc = trellis_subblock_dot<7>(sub_ptr, s_xq, s_lut_sh, lane); break;
-        default: acc = trellis_subblock_dot<8>(sub_ptr, s_xq, s_lut_sh, lane); break;
+        case 4:  acc = trellis_subblock_dot<4>(sub_ptr, s_xq, s_lut, lane); break;
+        case 5:  acc = trellis_subblock_dot<5>(sub_ptr, s_xq, s_lut, lane); break;
+        case 6:  acc = trellis_subblock_dot<6>(sub_ptr, s_xq, s_lut, lane); break;
+        case 7:  acc = trellis_subblock_dot<7>(sub_ptr, s_xq, s_lut, lane); break;
+        default: acc = trellis_subblock_dot<8>(sub_ptr, s_xq, s_lut, lane); break;
     }
     return (float)(acc - xe.y) * __int_as_float(xe.x);
 }
@@ -2885,7 +2876,6 @@ __device__ __forceinline__ void lmhead_t3_trellis_r8(
     __shared__ int32_t s_x128[4][NT];
     __shared__ float s_red[128];      // one token at a time: more shared memory would mean fewer blocks at once
     stage_trellis_lut<128>(s_lut, vocab_lut_i8);
-    const uint32_t s_lut_sh = smem_u32(s_lut);
     float x_sc[NT];
     #pragma unroll
     for (int t = 0; t < NT; ++t) {
@@ -2911,7 +2901,7 @@ __device__ __forceinline__ void lmhead_t3_trellis_r8(
             for (int q = 0; q < 4; ++q) {
                 uint32_t w[4];
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) w[j] = trellis_decode(h[q * 4 + j], s_lut_sh);
+                for (int j = 0; j < 4; ++j) w[j] = trellis_decode(h[q * 4 + j], s_lut);
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     const int4 x = s_xq[sub][t][k * 4 + q];
@@ -4485,7 +4475,7 @@ __device__ __forceinline__ void moe_restore_rows(int32_t* v, int lane) {
 template <int RATE, int NT>
 __device__ __forceinline__ void trellis_subblock_tokens(
     const uint8_t* __restrict__ sub_ptr, const int4 (*s_xq)[36], const int32_t* __restrict__ s_x128, int cnt,
-    uint32_t s_lut_sh, int lane, int32_t* iacc
+    const uint32_t* __restrict__ s_lut, int lane, int32_t* iacc
 ) {
     // Each of the R lane groups handles every R-th token, reusing its input for R rows. A lane still decodes just one row.
     constexpr int R = NT <= 8 ? 1 : NT == N2_MOE_NT ? 4 : 2;
@@ -4503,7 +4493,7 @@ __device__ __forceinline__ void trellis_subblock_tokens(
         for (int q = 0; q < 4; ++q) {
             uint32_t w[R][4];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) w[0][j] = trellis_decode(h[q * 4 + j], s_lut_sh);
+            for (int j = 0; j < 4; ++j) w[0][j] = trellis_decode(h[q * 4 + j], s_lut);
             #pragma unroll
             for (int r = 1; r < R; ++r) {
                 #pragma unroll
@@ -4535,14 +4525,14 @@ __device__ __forceinline__ void trellis_subblock_tokens(
 template <int NT>
 __device__ __forceinline__ void trellis_subblock_rate(
     int rate, const uint8_t* __restrict__ sp, const int4 (*s_xq)[36], const int32_t* __restrict__ s_x128, int cnt,
-    uint32_t s_lut_sh, int lane, int32_t* iacc
+    const uint32_t* __restrict__ s_lut, int lane, int32_t* iacc
 ) {
     switch (rate) {
-        case 4:  trellis_subblock_tokens<4, NT>(sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc); break;
-        case 5:  trellis_subblock_tokens<5, NT>(sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc); break;
-        case 6:  trellis_subblock_tokens<6, NT>(sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc); break;
-        case 7:  trellis_subblock_tokens<7, NT>(sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc); break;
-        default: trellis_subblock_tokens<8, NT>(sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc); break;
+        case 4:  trellis_subblock_tokens<4, NT>(sp, s_xq, s_x128, cnt, s_lut, lane, iacc); break;
+        case 5:  trellis_subblock_tokens<5, NT>(sp, s_xq, s_x128, cnt, s_lut, lane, iacc); break;
+        case 6:  trellis_subblock_tokens<6, NT>(sp, s_xq, s_x128, cnt, s_lut, lane, iacc); break;
+        case 7:  trellis_subblock_tokens<7, NT>(sp, s_xq, s_x128, cnt, s_lut, lane, iacc); break;
+        default: trellis_subblock_tokens<8, NT>(sp, s_xq, s_x128, cnt, s_lut, lane, iacc); break;
     }
 }
 
@@ -4565,7 +4555,6 @@ __device__ __forceinline__ void moe_grouped(
     __shared__ int32_t s_x128[NT];
     __shared__ int s_ent[NT];
     stage_trellis_lut<NW * 32>(s_lut, exp_lut_i8);
-    const uint32_t s_lut_sh = smem_u32(s_lut);
     // A fixed-size loop avoids a branch per four tokens on the longest segments. Fill its unused slots from
     // entry 0, and round the variable-size loop to the four tokens it processes together.
     const int nload = NT == N2_MOE_NT ? NT : NT > 8 ? (cnt + 3) & ~3 : cnt;
@@ -4591,13 +4580,13 @@ __device__ __forceinline__ void moe_grouped(
         __syncthreads();
         int32_t iacc[NT];
         const uint8_t* sp = tile_ptr + sub * sub_bytes;
-        if (NT > 8)        trellis_subblock_rate<NT>(rate, sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc);
-        else if (cnt == 1) trellis_subblock_rate<1>(rate, sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc);
-        else if (cnt == 2) trellis_subblock_rate<2>(rate, sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc);
-        else if (cnt == 3) trellis_subblock_rate<3>(rate, sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc);
-        else if (cnt == 4) trellis_subblock_rate<4>(rate, sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc);
-        else if (cnt <= 6) trellis_subblock_rate<6>(rate, sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc);
-        else               trellis_subblock_rate<8>(rate, sp, s_xq, s_x128, cnt, s_lut_sh, lane, iacc);
+        if (NT > 8)        trellis_subblock_rate<NT>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
+        else if (cnt == 1) trellis_subblock_rate<1>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
+        else if (cnt == 2) trellis_subblock_rate<2>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
+        else if (cnt == 3) trellis_subblock_rate<3>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
+        else if (cnt == 4) trellis_subblock_rate<4>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
+        else if (cnt <= 6) trellis_subblock_rate<6>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
+        else               trellis_subblock_rate<8>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const float part = __fmul_rn((float)iacc[t], s_xsc[t]);  // no FMA: the per-token kernels round it first
