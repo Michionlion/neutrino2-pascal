@@ -20,7 +20,6 @@ typedef int int32_t;
 typedef unsigned int uint32_t;
 typedef long long int64_t;
 typedef unsigned long long uint64_t;
-typedef unsigned long long size_t;
 
 // Fast full-speed Pascal conversion intrinsics (NO fp16 arithmetic!)
 __device__ __forceinline__ float h2f(uint16_t h) {
