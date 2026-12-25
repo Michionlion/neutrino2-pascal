@@ -1,8 +1,8 @@
 // state_store.h - On-disk cache for large engine states (tokens + opaque binary sections).
 //
-// Files are written to a random <16 hex>.n2state.tmp with mode 0600, checksummed as they stream out,
-// header-patched with section hashes, and atomically renamed into place. Little-endian layout:
-//   "N2STATE1"(8) | fingerprint(8) | file_size(8) | n_tok(4) | n_sec(4) | tokens | section table | hdr_hash(8) | 4K-aligned data
+// "N2STATE2"(8) | fingerprint(8) | file_size(8) | n_tok(4) | n_sec(4) | tokens | section table | hdr_hash(8) | 4K-aligned data
+// A ROWS section lives in a separate immutable file. Its offset is the file id, its index the end of the part we use.
+// Publish the state last, by rename. A crash can leave unreferenced rows, never a half-written state.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -17,6 +17,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #ifndef _WIN32
 #include <cerrno>
@@ -26,10 +27,11 @@
 #endif
 
 struct StateStore {
-    struct Section { uint32_t kind = 0, index = 0; uint64_t bytes = 0, offset = 0, hash = 0; };   // the caller sets kind, index, bytes
+    static constexpr uint32_t ROWS = ~0u;
+    struct Section { uint32_t kind = 0, index = 0; uint64_t bytes = 0, offset = 0, hash = 0; };
     struct Entry {
         std::string path;
-        uint64_t bytes = 0;                       // file size
+        uint64_t bytes = 0;                       // size of the state file alone
         std::vector<uint32_t> tokens;
         std::vector<Section> sections;
         std::filesystem::file_time_type used;     // file mtime = last use
@@ -37,6 +39,7 @@ struct StateStore {
             for (const auto& s : sections) if (s.kind == kind && s.index == index) return &s;
             return nullptr;
         }
+        bool unfinished() const { return path.ends_with(".reply.n2state"); }
     };
     using EntryPtr = std::shared_ptr<Entry>;
     using Put = std::function<void(const void* data, size_t n)>;
@@ -46,8 +49,9 @@ struct StateStore {
     static constexpr auto FAVOUR = std::chrono::hours(72);
     EntryPtr in_use;                              // about to be loaded: never deleted to make room
 
-    StateStore(const std::string& dir, uint64_t fingerprint, uint64_t max_bytes)
-        : dir_(dir), fp_(fingerprint), max_bytes_(max_bytes) {
+    StateStore(const std::string& dir, uint64_t fingerprint, uint64_t max_bytes,
+               std::function<bool(const Entry&)> prefer = {})
+        : favoured(std::move(prefer)), dir_(dir), fp_(fingerprint), max_bytes_(max_bytes) {
         namespace fs = std::filesystem;
         std::error_code ec;
         const bool existed = fs::exists(dir_, ec);
@@ -59,20 +63,26 @@ struct StateStore {
         if (!existed) ::chmod(dir_.c_str(), 0700);
 #endif
         // Probe writability with a temp file rather than access() so ACLs/readonly mounts are caught too.
-        const std::string probe = dir_ + "/.probe_" + rand_hex() + ".tmp";
+        const std::string probe = dir_ + "/.probe_" + hex(random_id()) + ".tmp";
         if (File f; !f.open_write(probe)) throw std::runtime_error("cache directory is not writable: " + dir_);
         fs::remove(probe, ec);
 
         const auto stale = fs::file_time_type::clock::now() - std::chrono::hours(1);
+        std::vector<std::string> rows;
         for (const auto& de : fs::directory_iterator(dir_, ec)) {
-            if (!de.is_regular_file(ec)) continue;
+            if (de.is_symlink(ec) || !de.is_regular_file(ec)) continue;
             const std::string name = de.path().filename().string();
             const std::string full = de.path().string();
+            if (name.ends_with(".n2state.part") || name.ends_with(".n2rows.part")) {
+                fs::remove(full, ec);             // interrupted before rename
+                continue;
+            }
             if (name.ends_with(".n2state.tmp")) {
                 const auto mt = de.last_write_time(ec);
                 if (!ec && mt < stale) fs::remove(full, ec);
                 continue;
             }
+            if (name.ends_with(".n2rows")) { rows.push_back(name); continue; }
             if (!name.ends_with(".n2state")) continue;
             const uint64_t fsz = de.file_size(ec);
             if (ec) continue;
@@ -80,93 +90,134 @@ struct StateStore {
             if (ec) continue;
             EntryPtr e = std::make_shared<Entry>();
             e->path = full; e->bytes = fsz; e->used = mt;
-            uint64_t fp = 0;
-            if (!read_header(*e, fp)) {
+            uint64_t fp = 0; bool old = false;
+            if (!read_header(*e, fp, old)) {
                 fprintf(stderr, "[cache] removed invalid state file %s\n", full.c_str());
                 fs::remove(full, ec);
                 continue;
             }
-            if (fp == fp_) entries.push_back(std::move(e));
-            else others_.push_back({ full, fsz, mt });
+            if (old) e->sections.clear();         // N2STATE1 had all its data in the file
+            for (const auto& s : e->sections) if (s.kind == ROWS) ++refs_[s.offset];
+            if (!old && fp == fp_) entries.push_back(std::move(e));
+            else { std::vector<uint32_t>().swap(e->tokens); others_.push_back(std::move(e)); }
+        }
+        for (const auto& name : rows) {
+            unsigned long long id = 0;
+            if (sscanf(name.c_str(), "%16llx", &id) == 1 && name == hex(id) + ".n2rows" && !refs_.count(id))
+                fs::remove(dir_ + "/" + name, ec);
         }
         std::sort(entries.begin(), entries.end(), [](const EntryPtr& a, const EntryPtr& b) { return a->used > b->used; });
+        make_room(0, nullptr);
     }
 
+    std::string row_path(uint64_t id) const { return dir_ + "/" + hex(id) + ".n2rows"; }
+
+    // The headers already contain the exact tokens. Even a fork in the middle of a block can share its beginning.
+    std::vector<Section> shared_rows(const std::vector<uint32_t>& tokens) const {
+        std::vector<Section> out;
+        size_t best = 0;
+        for (const auto& e : entries) {
+            const size_t n = std::mismatch(tokens.begin(), tokens.end(), e->tokens.begin(), e->tokens.end()).first - tokens.begin();
+            if (n <= best) continue;
+            std::error_code ec;
+            std::vector<Section> rows;
+            for (auto s : e->sections) if (s.kind == ROWS) {
+                if (std::filesystem::file_size(row_path(s.offset), ec) != s.bytes || ec) break;
+                s.index = (uint32_t)std::min<size_t>(s.index, n);
+                rows.push_back(s);
+                if (s.index == n) break;
+            }
+            if (!rows.empty() && rows.back().index > best) { best = rows.back().index; out = std::move(rows); }
+            if (best == tokens.size()) break;
+        }
+        return out;
+    }
+
+    // Pass the sections from shared_rows() through unchanged. fill() is called only for new sections.
     EntryPtr save(const std::vector<uint32_t>& tokens, std::vector<Section> sections,
-                  const std::function<void(size_t i, const Put& put)>& fill) {
+                  const std::function<void(size_t i, const Put& put)>& fill, EntryPtr replace = {}, bool unfinished = false) {
         namespace fs = std::filesystem;
+        if (replace && (replace == in_use || replace->unfinished() != unfinished)) return nullptr;
         const uint64_t hdr_size = 40ULL + 4ULL * tokens.size() + 32ULL * sections.size();
-        uint64_t pos = align4k(hdr_size);
+        uint64_t size = hdr_size, added = 0;
         for (auto& s : sections) {
-            if (pos > UINT64_MAX - s.bytes) { fprintf(stderr, "[cache] state size overflow\n"); return nullptr; }
-            s.offset = pos;
-            const uint64_t end = pos + s.bytes;
-            pos = (&s == &sections.back()) ? end : align4k(end);
-            if (pos < end) { fprintf(stderr, "[cache] state size overflow\n"); return nullptr; }
+            if (s.kind == ROWS) {
+                if (s.offset) continue;
+                if (s.bytes > UINT64_MAX - added) return nullptr;
+                added += s.bytes;
+            } else {
+                s.offset = align4k(size);
+                if (s.offset < size || s.bytes > UINT64_MAX - s.offset) return nullptr;
+                size = s.offset + s.bytes;
+            }
         }
-        const uint64_t total_size = sections.empty() ? hdr_size : pos;
-        if (!make_room(total_size)) return nullptr;
+        if (size > UINT64_MAX - added) return nullptr;
 
-        std::string final_path, tmp_path;
-        std::error_code ec;
-        for (int tries = 0; tries < 16; ++tries) {
-            const std::string base = dir_ + "/" + rand_hex() + ".n2state";
-            if (!fs::exists(base, ec) && !fs::exists(base + ".tmp", ec)) { final_path = base; tmp_path = base + ".tmp"; break; }
-        }
-        if (tmp_path.empty()) { fprintf(stderr, "[cache] failed to pick unique filename in %s\n", dir_.c_str()); return nullptr; }
-
-        File f;
-        if (!f.open_write(tmp_path)) { fprintf(stderr, "[cache] cannot create %s\n", tmp_path.c_str()); return nullptr; }
-        bool committed = false;
+        // Pin shared rows before eviction. On any failure (including an exception from the GPU) undo the new references.
+        for (const auto& s : sections) if (s.kind == ROWS && s.offset) ++refs_[s.offset];
         struct Guard {
-            File& f; std::string& p; bool& ok;
-            ~Guard() { if (!ok) { f.close(); std::error_code e; std::filesystem::remove(p, e); } }
-        } guard{ f, tmp_path, committed };
-
-        auto fail_io = [&](const char* why) -> EntryPtr {
-            fprintf(stderr, "[cache] write failed for %s: %s\n", tmp_path.c_str(), why);
+            StateStore& store; std::vector<Section>& sections;
+            ~Guard() { store.release(sections); }
+        } guard{ *this, sections };
+        if (!make_room(size + added, replace)) return nullptr;
+        std::error_code ec;
+        const std::string path = replace ? replace->path : dir_ + "/" + hex(random_id()) + (unfinished ? ".reply.n2state" : ".n2state");
+        if (!replace && fs::exists(path, ec)) return nullptr;
+        auto fail = [&](const char* why) -> EntryPtr {
+            fprintf(stderr, "[cache] write failed for %s: %s\n", path.c_str(), why);
             return nullptr;
         };
-        if (!f.write_zeros(hdr_size)) return fail_io("header reserve");
+        File f;
+        if (!f.create(path) || !f.write_zeros(hdr_size)) return fail("header reserve");
         uint64_t cur = hdr_size;
         for (size_t i = 0; i < sections.size(); ++i) {
-            if (sections[i].offset > cur && !f.write_zeros(sections[i].offset - cur)) return fail_io("padding");
-            cur = sections[i].offset;
+            auto& s = sections[i];
+            File row;
+            uint64_t id = 0;
+            if (s.kind == ROWS) {
+                if (s.offset) continue;
+                id = random_id();
+                if (refs_.count(id) || fs::exists(row_path(id), ec) || !row.create(row_path(id))) return fail("create rows");
+            } else {
+                if (!f.write_zeros(s.offset - cur)) return fail("padding");
+                cur = s.offset + s.bytes;
+            }
             Hash h;
             uint64_t written = 0;
             bool io_ok = true;
-            Put put = [&](const void* data, size_t n) {
+            fill(i, [&](const void* data, size_t n) {
                 if (!n || !io_ok) return;
-                written += n;
-                if (written > sections[i].bytes) return;
+                if (n > s.bytes - written) throw std::logic_error("too many bytes in state section");
                 h.update(data, n);
-                if (!f.write_all(data, n)) io_ok = false;
-            };
-            fill(i, put);
-            if (written != sections[i].bytes)
-                throw std::logic_error("section " + std::to_string(i) + " wrote " + std::to_string(written) + " bytes, expected " + std::to_string(sections[i].bytes));
-            if (!io_ok) return fail_io("section data");
-            sections[i].hash = h.finish();
-            cur += written;
+                io_ok = (id ? row : f).write_all(data, n);
+                written += n;
+            });
+            if (!io_ok) return fail("section data");
+            if (written != s.bytes) throw std::logic_error("incomplete state section " + std::to_string(i));
+            s.hash = h.finish();
+            if (id) {
+                if (!row.commit(row_path(id))) return fail("commit rows");
+                ++refs_[id];
+                s.offset = id;
+            }
         }
-        std::vector<uint8_t> hdr = build_header(fp_, total_size, tokens, sections);
-        if (!f.seek(0) || !f.write_all(hdr.data(), hdr.size()) || !f.close()) return fail_io("header commit");
-        fs::rename(tmp_path, final_path, ec);
-        if (ec) { fprintf(stderr, "[cache] rename failed for %s: %s\n", final_path.c_str(), ec.message().c_str()); return nullptr; }
-        committed = true;
-
+        const auto hdr = build_header(fp_, size, tokens, sections);
         EntryPtr e = std::make_shared<Entry>();
-        e->path = std::move(final_path); e->bytes = total_size; e->tokens = tokens; e->sections = std::move(sections);
-        e->used = fs::last_write_time(e->path, ec);
+        e->path = path; e->bytes = size; e->tokens = tokens;
+        if (!f.seek(0) || !f.write_all(hdr.data(), hdr.size()) || !f.commit(path)) return fail("header commit");
+        e->sections.swap(sections);
+        if (replace) forget(replace);
+        e->used = fs::last_write_time(path, ec);
         if (ec) e->used = fs::file_time_type::clock::now();
         entries.insert(entries.begin(), e);
         return e;
     }
 
     bool load(const Entry& e, const Section& s, uint8_t* buf, size_t buf_bytes, const std::function<void(size_t n)>& got) {
-        if (!buf || !buf_bytes || s.offset > e.bytes || s.bytes > e.bytes - s.offset) return false;
+        const bool row = s.kind == ROWS;
+        if (!buf || !buf_bytes || (!row && (s.offset > e.bytes || s.bytes > e.bytes - s.offset))) return false;
         File f;
-        if (!f.open_read(e.path) || !f.seek(s.offset)) return false;
+        if (!f.open_read(row ? row_path(s.offset) : e.path) || (!row && !f.seek(s.offset))) return false;
         Hash h;
         uint64_t rem = s.bytes;
         while (rem > 0) {
@@ -176,7 +227,24 @@ struct StateStore {
             got(want);
             rem -= want;
         }
-        return h.finish() == s.hash;
+        if (h.finish() == s.hash) return true;
+        if (row) {     // no future state should inherit this block
+            f.close();
+            std::error_code ec; std::filesystem::remove(row_path(s.offset), ec);
+        }
+        return false;
+    }
+
+    // A rename disables replay across restarts while keeping the prefix available.
+    bool consume(const EntryPtr& e) {
+        if (!e || !e->unfinished()) return false;
+        std::string path = dir_ + "/" + hex(random_id()) + ".n2state";
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) return false;
+        std::filesystem::rename(e->path, path, ec);
+        if (ec) return false;
+        e->path.swap(path);
+        return true;
     }
 
     void touch(const EntryPtr& e) {
@@ -191,21 +259,22 @@ struct StateStore {
     }
 
     void remove(const EntryPtr& e) {
-        if (!e) return;
+        if (!e || e == in_use) return;
         std::error_code ec;
         std::filesystem::remove(e->path, ec);
-        entries.erase(std::remove(entries.begin(), entries.end(), e), entries.end());
+        forget(e);
     }
 
     uint64_t total_bytes() const {
         namespace fs = std::filesystem;
         uint64_t sum = 0;
         std::error_code ec;
-        for (const auto& de : fs::directory_iterator(dir_, ec))
-            if (de.is_regular_file(ec) && de.path().extension() == ".n2state") {
-                const uint64_t sz = de.file_size(ec);
-                if (!ec) sum += sz;
-            }
+        for (const auto& de : fs::directory_iterator(dir_, ec)) {
+            const auto ext = de.path().extension();
+            if (!de.is_regular_file(ec) || (ext != ".n2state" && ext != ".n2rows")) continue;
+            const uint64_t sz = de.file_size(ec);
+            if (!ec) sum += sz;
+        }
         return sum;
     }
 
@@ -247,7 +316,6 @@ struct StateStore {
     };
 
 private:
-    struct Other { std::string path; uint64_t bytes; std::filesystem::file_time_type used; };
     struct File {
 #ifndef _WIN32
         int fd = -1;
@@ -256,7 +324,7 @@ private:
         bool seek(uint64_t off) { return ::lseek(fd, (off_t)off, SEEK_SET) >= 0; }
         bool write_all(const void* p, size_t n) {
             const uint8_t* b = static_cast<const uint8_t*>(p);
-            while (n) { ssize_t w = ::write(fd, b, n); if (w < 0) { if (errno == EINTR) continue; return false; } b += w; n -= (size_t)w; }
+            while (n) { ssize_t w = ::write(fd, b, n); if (w <= 0) { if (w < 0 && errno == EINTR) continue; return false; } b += w; n -= (size_t)w; }
             return true;
         }
         bool read_exact(void* p, size_t n) {
@@ -267,7 +335,7 @@ private:
         bool close() { if (fd < 0) return true; int rc = ::close(fd); fd = -1; return rc == 0; }
 #else
         FILE* fp = nullptr;
-        bool open_write(const std::string& p) { fp = fopen(p.c_str(), "wb"); return fp != nullptr; }
+        bool open_write(const std::string& p) { fp = fopen(p.c_str(), "wbx"); return fp != nullptr; }
         bool open_read(const std::string& p) { fp = fopen(p.c_str(), "rb"); return fp != nullptr; }
         bool seek(uint64_t off) { return _fseeki64(fp, (int64_t)off, SEEK_SET) == 0; }
         bool write_all(const void* p, size_t n) { return fwrite(p, 1, n, fp) == n; }
@@ -279,18 +347,39 @@ private:
             while (n) { const size_t c = (size_t)std::min<uint64_t>(n, sizeof(z)); if (!write_all(z, c)) return false; n -= c; }
             return true;
         }
-        ~File() { close(); }
+        std::string tmp;
+        bool create(const std::string& path) {
+            std::string p = path + ".part";
+            if (!open_write(p)) return false;
+            tmp.swap(p);
+            return true;
+        }
+        bool commit(const std::string& path) {
+            if (!close()) return false;
+            std::error_code ec;
+            std::filesystem::rename(tmp, path, ec);
+            if (ec) return false;
+            tmp.clear();
+            return true;
+        }
+        ~File() {
+            close();
+            if (!tmp.empty()) { std::error_code ec; std::filesystem::remove(tmp, ec); }
+        }
     };
 
-    static constexpr char MAGIC[8] = { 'N', '2', 'S', 'T', 'A', 'T', 'E', '1' };
+    static constexpr char MAGIC[8] = { 'N', '2', 'S', 'T', 'A', 'T', 'E', '2' };
     static uint64_t align4k(uint64_t x) { return (x + 4095ULL) & ~4095ULL; }
     static uint32_t get32(const uint8_t* p) { uint32_t x; memcpy(&x, p, 4); return x; }
     static uint64_t get64(const uint8_t* p) { uint64_t x; memcpy(&x, p, 8); return x; }
     static void put32(uint8_t* p, uint32_t x) { memcpy(p, &x, 4); }
     static void put64(uint8_t* p, uint64_t x) { memcpy(p, &x, 8); }
-    static std::string rand_hex() {
+    static uint64_t random_id() {
         static thread_local std::mt19937_64 rng{ std::random_device{}() ^ (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count() };
-        char b[17]; snprintf(b, sizeof(b), "%016llx", (unsigned long long)rng()); return b;
+        return std::max<uint64_t>(rng(), 1);
+    }
+    static std::string hex(uint64_t id) {
+        char b[17]; snprintf(b, sizeof(b), "%016llx", (unsigned long long)id); return b;
     }
     static std::vector<uint8_t> build_header(uint64_t fp, uint64_t fsz, const std::vector<uint32_t>& tok, const std::vector<Section>& sec) {
         std::vector<uint8_t> out(40 + 4 * tok.size() + 32 * sec.size());
@@ -301,17 +390,20 @@ private:
         Hash h; h.update(out.data(), out.size() - 8); put64(p, h.finish());
         return out;
     }
-    static bool read_header(Entry& e, uint64_t& fp) {
+    static bool read_header(Entry& e, uint64_t& fp, bool& old) {
         if (e.bytes < 40) return false;
         File f;
         if (!f.open_read(e.path)) return false;
         uint8_t fixed[32];
-        if (!f.read_exact(fixed, 32) || memcmp(fixed, MAGIC, 8) != 0 || get64(fixed + 16) != e.bytes) return false;
+        if (!f.read_exact(fixed, 32) || get64(fixed + 16) != e.bytes) return false;
+        old = memcmp(fixed, "N2STATE1", 8) == 0;
+        if (!old && memcmp(fixed, MAGIC, 8) != 0) return false;
         fp = get64(fixed + 8);
         const uint32_t n_tok = get32(fixed + 24), n_sec = get32(fixed + 28);
         const uint64_t rem = e.bytes - 40;
         if ((uint64_t)n_tok > rem / 4 || (uint64_t)n_sec > (rem - (uint64_t)n_tok * 4) / 32) return false;   // bound before allocating
         const uint64_t hdr_size = 40ULL + 4ULL * n_tok + 32ULL * n_sec;
+        if (hdr_size > (16u << 20)) return false;     // counts may be damaged even when the file itself is huge
         std::vector<uint8_t> hdr((size_t)hdr_size);
         memcpy(hdr.data(), fixed, 32);
         if (!f.read_exact(hdr.data() + 32, (size_t)(hdr_size - 32))) return false;
@@ -321,34 +413,53 @@ private:
         e.tokens.resize(n_tok);
         for (uint32_t i = 0; i < n_tok; ++i, p += 4) e.tokens[i] = get32(p);
         e.sections.resize(n_sec);
+        uint32_t end = 0;
         for (uint32_t i = 0; i < n_sec; ++i, p += 32) {
             Section s{ get32(p), get32(p + 4), get64(p + 8), get64(p + 16), get64(p + 24) };
-            if (s.offset < hdr_size || (s.offset & 4095ULL) || s.offset > e.bytes || s.bytes > e.bytes - s.offset) return false;
+            if (!old && s.kind == ROWS) {
+                if (!s.offset || !s.bytes || s.index <= end || s.index > n_tok) return false;
+                end = s.index;
+            } else if (s.offset < hdr_size || (s.offset & 4095ULL) || s.offset > e.bytes || s.bytes > e.bytes - s.offset) return false;
             e.sections[i] = s;
         }
         return true;
     }
-    // Delete the files that are needed least. False, and nothing is deleted, if that cannot be enough.
-    bool make_room(uint64_t need) {
-        uint64_t cur = in_use ? in_use->bytes : 0;
-        if (cur > max_bytes_ || need > max_bytes_ - cur) return false;
-        struct Item { std::filesystem::file_time_type used; std::string path; uint64_t bytes; bool mine; };
-        std::vector<Item> all;
-        for (const auto& e : entries) if (e != in_use) { all.push_back({ e->used + (favoured && favoured(*e) ? FAVOUR : FAVOUR * 0), e->path, e->bytes, true }); cur += e->bytes; }
-        for (const auto& o : others_) { all.push_back({ o.used, o.path, o.bytes, false }); cur += o.bytes; }
-        std::sort(all.begin(), all.end(), [](const Item& a, const Item& b) { return a.used < b.used; });
-        std::error_code ec;
-        for (const auto& it : all) {
-            if (cur + need <= max_bytes_) break;
-            std::filesystem::remove(it.path, ec);
-            cur -= std::min(cur, it.bytes);
-            if (it.mine) entries.erase(std::remove_if(entries.begin(), entries.end(), [&](const EntryPtr& e) { return e->path == it.path; }), entries.end());
-            else others_.erase(std::remove_if(others_.begin(), others_.end(), [&](const Other& o) { return o.path == it.path; }), others_.end());
+    void release(const std::vector<Section>& sections) {
+        for (const auto& s : sections) if (s.kind == ROWS && s.offset && --refs_.at(s.offset) == 0) {
+            refs_.erase(s.offset);
+            std::error_code ec; std::filesystem::remove(row_path(s.offset), ec);
         }
-        return true;
+    }
+    void forget(EntryPtr e) {
+        if (std::erase(entries, e) || std::erase(others_, e)) release(e->sections);
+    }
+
+    // Plan eviction first. Keep everything if the new state cannot fit beside the protected ones.
+    bool make_room(uint64_t need, const EntryPtr& replace) {
+        if (need > max_bytes_) return false;
+        uint64_t cur = total_bytes(), limit = max_bytes_ - need;
+        if (cur <= limit) return true;
+        using Time = std::filesystem::file_time_type;
+        std::vector<std::pair<Time, EntryPtr>> all;
+        for (const auto& e : entries) if (e != in_use && e != replace)
+            all.emplace_back(e->used + (favoured && favoured(*e) ? FAVOUR : FAVOUR * 0), e);
+        for (const auto& e : others_) all.emplace_back(e->used, e);
+        std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        auto refs = refs_;
+        size_t n = 0;
+        while (cur > limit && n < all.size()) {
+            const auto& e = all[n++].second;
+            cur -= std::min(cur, e->bytes);
+            for (const auto& s : e->sections) if (s.kind == ROWS && !--refs.at(s.offset))
+                cur -= std::min(cur, s.bytes);
+        }
+        if (cur > limit) return false;
+        for (size_t i = 0; i < n; ++i) remove(all[i].second);
+        return total_bytes() <= limit;           // a file may have resisted deletion
     }
 
     std::string dir_;
     uint64_t fp_, max_bytes_;
-    std::vector<Other> others_;
+    std::vector<EntryPtr> others_;
+    std::unordered_map<uint64_t, size_t> refs_;
 };

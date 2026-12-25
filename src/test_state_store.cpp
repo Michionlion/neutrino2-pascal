@@ -1,5 +1,5 @@
 // Unit tests for StateStore (src/state_store.h).
-// Build: g++ -std=c++20 -O2 -Wall -Wextra -Isrc src/test_state_store.cpp -o /tmp/test_state_store
+// g++ -std=c++20 -O2 -Wall -Wextra -Isrc src/test_state_store.cpp -o build/test_state_store
 #include "state_store.h"
 #include <chrono>
 #include <csignal>
@@ -10,6 +10,7 @@
 #include <fstream>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
@@ -36,8 +37,8 @@ static void flip_byte(const std::string& path, uint64_t off) {
 }
 
 static std::string make_tmp_dir() {
-    char tmpl[] = "/tmp/n2_state_test_XXXXXX";
-    char* p = mkdtemp(tmpl);
+    std::string tmpl = (fs::temp_directory_path() / "n2_state_test_XXXXXX").string();
+    char* p = mkdtemp(tmpl.data());
     if (!p) { perror("mkdtemp"); exit(2); }
     return p;
 }
@@ -244,7 +245,7 @@ int main() {
         check(s.entries.empty(), "touch()/remove() survive vanished file");
     }
 
-    // 6. fill() throws -> leaves no .tmp.
+    // 6. fill() throws -> leaves no temporary file.
     {
         const std::string d = root + "/throw";
         StateStore s(d, FP, 1ULL << 20);
@@ -254,7 +255,139 @@ int main() {
         } catch (const std::runtime_error&) { caught = true; }
         bool clean = true;
         for (const auto& de : fs::directory_iterator(d)) { (void)de; clean = false; }
-        check(caught && clean, "throwing fill() rethrows and leaves no .tmp");
+        check(caught && clean, "throwing fill() rethrows and leaves no temporary file");
+    }
+
+    // Realistic row blocks, small enough to exercise eviction with a 32 KiB cache.
+    {
+        const std::string d = root + "/rows";
+        constexpr uint32_t R = StateStore::ROWS;
+        const auto block = make_data(8192, 8), state = make_data(4096, 9);
+        StateStore s(d, FP, 32768);
+        auto put = [&](size_t i, const StateStore::Put& write) {
+            const auto& data = i ? state : block;
+            write(data.data(), data.size());
+        };
+        auto first = s.save({ 1, 2, 3, 4 }, { { R, 4, block.size() }, { 1, 4, state.size() } }, put);
+        const std::string path = s.row_path(first->sections[0].offset);
+        struct stat st{};
+        check(::stat(path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600 && s.total_bytes() == 16384,
+              "row files are private and counted");
+        const std::vector<uint32_t> fork = { 1, 2, 5 };
+        auto secs = s.shared_rows(fork);
+        check(secs.size() == 1 && secs[0].index == 2 && secs[0].offset == first->sections[0].offset,
+              "a fork shares exactly the common prefix inside a block");
+        secs.push_back({ R, 3, block.size() });
+        secs.push_back({ 1, 3, state.size() });
+        size_t written = 0;
+        auto second = s.save(fork, secs, [&](size_t i, const StateStore::Put& write) {
+            ++written; put(i == 1 ? 0 : 1, write);
+        });
+        check(second && written == 2 && s.total_bytes() == 32768, "shared rows neither copied nor charged twice");
+        StateStore reopened(d, FP, 32768);
+        auto pinned = reopened.entries[0];
+        if (pinned->tokens != fork) pinned = reopened.entries[1];
+        reopened.in_use = pinned;
+        pinned->used -= std::chrono::hours(2);
+        auto big = reopened.save({ 9 }, { { 1, 1, 8192 } }, put);
+        check(!big && reopened.entries.size() == 2 && fs::exists(path), "eviction counts shared rows still needed by in_use");
+        auto third = reopened.save({ 9 }, { { 1, 1, state.size() } }, [&](size_t, const auto& write) { put(1, write); });
+        uint8_t buf[53]; std::vector<uint8_t> out;
+        check(third && !fs::exists(first->path) && reopened.load(*pinned, pinned->sections[0], buf, sizeof(buf),
+              [&](size_t n) { out.insert(out.end(), buf, buf + n); }) && out == block, "evicting the original leaves its rows readable by the fork");
+        reopened.in_use.reset();
+        reopened.remove(pinned);
+        check(!fs::exists(path) && reopened.total_bytes() == third->bytes, "the last reference releases both row files");
+    }
+
+    // Only one state fits. The incoming state must hold the rows while eviction removes their only owner.
+    {
+        const std::string d = root + "/transfer";
+        const auto v = make_data(512, 3);
+        auto put = [&](size_t, const StateStore::Put& write) { write(v.data(), v.size()); };
+        StateStore s(d, FP, 5632);
+        auto first = s.save({ 1 }, { { StateStore::ROWS, 1, 512 }, { 1, 1, 512 } }, put);
+        auto secs = s.shared_rows({ 1, 2 });
+        secs.push_back({ StateStore::ROWS, 2, 512 });
+        secs.push_back({ 1, 2, 512 });
+        auto next = s.save({ 1, 2 }, secs, put);
+        uint8_t buf[512];
+        check(next && !fs::exists(first->path) && s.total_bytes() == 5632 &&
+              s.load(*next, next->sections[0], buf, sizeof(buf), [](size_t) {}), "a save pins incoming rows before eviction");
+        StateStore other(d, FP + 1, 5632);
+        check(other.shared_rows({ 1, 2 }).empty() && other.total_bytes() == 5632 && other.save({ 1 }, { { 1, 1, 512 } }, put) &&
+              other.total_bytes() == 4608, "rows of another model are hidden, counted and evicted with their state");
+    }
+
+    // The first eviction can happen immediately on open, before any new request.
+    {
+        const std::string d = root + "/shrink";
+        StateStore s(d, FP, 8192);
+        auto put = [](size_t, const StateStore::Put&) {};
+        auto system = s.save({ 1 }, { { 3, 0, 0 } }, put);
+        auto chat = s.save({ 2 }, { { 0, 0, 0 } }, put);
+        set_mtime_offset(system->path, -std::chrono::hours(1));
+        StateStore small(d, FP, 4096, [](const auto& e) { return e.find(3, 0) != nullptr; });
+        check(small.total_bytes() == 4096 && fs::exists(system->path) && !fs::exists(chat->path),
+              "shrinking the cache at startup still favours system prompts");
+    }
+
+    // A save can fail with an exception, or die after publishing some rows. Neither loses the previous checkpoint.
+    {
+        const std::string d = root + "/crash";
+        const auto v = make_data(512, 9);
+        const auto write = [&](size_t, const StateStore::Put& put) { put(v.data(), v.size()); };
+        StateStore s(d, FP, 1u << 20);
+        auto prev = s.save({ 7 }, { { StateStore::ROWS, 1, v.size() }, { 1, 1, v.size() } }, write, {}, true);
+        const auto before = s.total_bytes();
+        auto secs = s.shared_rows({ 7, 8 });
+        secs.push_back({ StateStore::ROWS, 2, v.size() });
+        secs.push_back({ 1, 2, v.size() });
+        auto attempt = [&](bool kill) {
+            s.save({ 7, 8 }, secs, [&](size_t i, const StateStore::Put& put) {
+                if (i == 2) {
+                    if (kill) raise(SIGKILL);
+                    throw std::runtime_error("GPU error");
+                }
+                write(i, put);
+            }, prev, true);
+        };
+        try { attempt(false); } catch (const std::runtime_error&) {}
+        check(s.total_bytes() == before && s.entries.size() == 1 && fs::exists(prev->path), "a failed replacement rolls back new rows");
+        const pid_t pid = fork();
+        if (!pid) { attempt(true); _exit(1); }
+        int status = 0;
+        if (pid > 0) waitpid(pid, &status, 0);
+        StateStore again(d, FP, 1u << 20);
+        check(pid > 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL && again.entries.size() == 1 &&
+              again.entries[0]->tokens == prev->tokens && again.total_bytes() == before && std::distance(fs::directory_iterator(d), {}) == 2,
+              "SIGKILL leaves the old state, no abandoned rows or partial files after open");
+        auto now = again.save({ 7, 8 }, secs, write, again.entries.front(), true);
+        check(now && now->path == prev->path && again.entries.size() == 1 && now->unfinished(), "atomic replacement leaves only one unfinished reply");
+        check(again.consume(now) && !again.consume(now) && !StateStore(d, FP, 1u << 20).entries.front()->unfinished(),
+              "claiming a reply is permanent before replay starts");
+        const std::string path = again.row_path(now->sections[1].offset);
+        flip_byte(path, 8);
+        uint8_t buf[19];
+        check(!again.load(*now, now->sections[1], buf, sizeof(buf), [](size_t) {}) && again.shared_rows(now->tokens).size() == 1,
+              "a damaged block fails its checksum and is never shared again");
+        fs::remove(again.row_path(now->sections[0].offset));
+        check(again.shared_rows(now->tokens).empty() && !again.load(*now, now->sections[0], buf, sizeof(buf), [](size_t) {}),
+              "a missing block cuts off sharing and fails to load");
+    }
+
+    // An old-format file, even with our fingerprint, is only an eviction candidate.
+    {
+        const std::string d = root + "/legacy";
+        fs::create_directories(d);
+        const auto path = d + "/1234567890abcdef.n2state";
+        uint64_t hdr[5] = { 0, FP, sizeof(hdr), 0, 0 };
+        memcpy(hdr, "N2STATE1", 8);
+        StateStore::Hash h; h.update(hdr, 32); hdr[4] = h.finish();
+        std::ofstream(path, std::ios::binary).write((const char*)hdr, sizeof(hdr));
+        StateStore s(d, FP, sizeof(hdr));
+        check(s.entries.empty() && s.total_bytes() == sizeof(hdr), "legacy states count but never match");
+        check(s.save({}, {}, [](size_t, const auto&) {}) && !fs::exists(path), "legacy states age out");
     }
 
     // 7. Write error mid-save (RLIMIT_FSIZE) returns nullptr and leaves no files behind.
@@ -262,11 +395,12 @@ int main() {
         const std::string d = root + "/fsize";
         StateStore s(d, FP, 16ULL << 20);
         auto old_sig = signal(SIGXFSZ, SIG_IGN);
-        struct rlimit old_lim{}, new_lim{ 4096, 4096 };
+        struct rlimit old_lim{};
         getrlimit(RLIMIT_FSIZE, &old_lim);
+        struct rlimit new_lim{ 4096, old_lim.rlim_max };
         setrlimit(RLIMIT_FSIZE, &new_lim);
         auto e = s.save({ 1 }, { { 0, 0, 65536 } }, [&](size_t, const StateStore::Put& put) {
-            auto v = make_data(65536, 7); put(v.data(), v.size());
+            const auto v = make_data(32768, 7); put(v.data(), v.size()); put(v.data(), v.size());
         });
         setrlimit(RLIMIT_FSIZE, &old_lim);
         signal(SIGXFSZ, old_sig);

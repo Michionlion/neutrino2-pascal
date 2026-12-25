@@ -54,6 +54,7 @@ struct ReadHooks {
     std::function<bool()> keep_going;           // asked before every chunk; false makes prefill() return CANCELLED
     std::vector<size_t> marks;                  // positions to stop at on the way (0 = none), and what to do there
     std::function<void(size_t)> at_mark;
+    std::function<void(size_t, double)> progress;   // position, seconds spent on this chunk (excluding the hooks)
 };
 
 struct Neutrino2Engine {
@@ -1038,7 +1039,9 @@ struct Neutrino2Engine {
             for (size_t m : hooks.marks) if (m > i) T = std::min(T, m - i);
             const bool last = i + T == n;
             float* out = last ? out_logits_cpu : nullptr;
+            const auto t0 = hooks.progress ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const uint32_t r = step > 1 ? forward_chunk(tokens.data() + i, (int)T, last, out) : forward_1tok(tokens[i], last, out);
+            if (hooks.progress) hooks.progress(i + T, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             if (last) return r;
             i += T;
         }
@@ -1587,6 +1590,8 @@ struct TokenDecoder {
     std::vector<float> logits;
     std::vector<uint32_t> recent, ahead;    // last 64 tokens (repetition penalty); accepted tokens not handed out yet
     size_t ahead_i = 0;
+    size_t replay = 0;
+    uint32_t saved_next = 0;
     float rep_penalty = 1.05f;              // for tokens in `recent`; used when sampling, 1 = none
     int max_draft = 7;
     float min_conf = 0.6f;
@@ -1603,10 +1608,16 @@ struct TokenDecoder {
         if (t == Neutrino2Engine::CANCELLED) return t;
         return pick(t);
     }
-    // Tokens already in the KV cache but not handed out yet.
-    size_t pending() const { return ahead.size() - ahead_i; }
+    // The saved reply is in the K/V except for its last token, which has been sampled already.
+    uint32_t resume(size_t prompt, uint32_t next) {
+        replay = eng.kv_tokens.size() - prompt + 1;
+        saved_next = next;
+        return replay_next();
+    }
+    size_t pending() const { return replay + ahead.size() - ahead_i; }
     // The token after `cur` (the last one returned). budget = tokens the caller can still use, including this one.
     uint32_t next(uint32_t cur, int budget) {
+        if (replay) return replay_next();
         if (ahead_i < ahead.size()) return ahead[ahead_i++];
         remember(cur);
         if (!eng.draft_on) {
@@ -1623,6 +1634,13 @@ struct TokenDecoder {
     }
 
 private:
+    uint32_t replay_next() {
+        --replay;
+        const uint32_t t = replay ? eng.kv_tokens[eng.kv_tokens.size() - replay] : saved_next;
+        if (replay) remember(t);
+        if (chosen) chosen(t);
+        return t;
+    }
     void remember(uint32_t t) { recent.push_back(t); if (recent.size() > 64) recent.erase(recent.begin()); }
     // The next token, from `logits` when sampling, else `best`, the model's favourite.
     uint32_t pick(uint32_t best) {

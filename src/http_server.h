@@ -26,6 +26,7 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 #endif
 #include "n2_engine.h"
 #include "n2_prefix_cache.h"
+#include "state_store.h"
 #include "bpe_tokenizer.h"
 #include <atomic>
 #include <chrono>
@@ -544,11 +545,11 @@ struct HttpServer {
         do { if (cs.closed() || stopping) return; } while (!lock.try_lock_for(std::chrono::milliseconds(500)));
         if (stopping) return;
         eng.gpu.make_current();
-        // If the engine throws below, the next request must start from an empty cache.
+        // A failed forward may have changed the rings. Only a saved state is trustworthy now.
         struct DropCacheOnError {
-            Neutrino2Engine& e; int before = std::uncaught_exceptions();
-            ~DropCacheOnError() { if (std::uncaught_exceptions() > before) e.kv_tokens.clear(); }
-        } drop_cache_on_error{ eng };
+            Neutrino2Engine& e; std::unique_lock<std::timed_mutex>& lock; int before = std::uncaught_exceptions();
+            ~DropCacheOnError() { if (lock.owns_lock() && std::uncaught_exceptions() > before) e.kv_tokens.clear(); }
+        } drop_cache_on_error{ eng, lock };
 
         std::mt19937_64 idrng((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count());
         const std::string resp_id = "chatcmpl-" + random_hex(idrng, 24);
@@ -610,8 +611,26 @@ struct HttpServer {
 
         // ---- Generate ----
         uint64_t seed = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
-        if (const json::Value* sd = req.find("seed"); sd && sd->is_number()) seed = (uint64_t)(int64_t)std::clamp(sd->num(), -9e18, 9e18);
+        const json::Value* sd = req.find("seed");
+        const bool seeded = sd && sd->is_number();
+        if (seeded) seed = (uint64_t)(int64_t)std::clamp(sd->num(), -9e18, 9e18);
         std::mt19937 rng((uint32_t)seed);
+
+        // The cache compares prompt tokens separately. Streaming, usage and request IDs don't change the reply.
+        uint64_t key = 0;
+        if (cache.store) {
+            StateStore::Hash hash;
+            auto mix = [&](auto x) { hash.update(&x, sizeof(x)); };
+            mix(temp); mix(top_p); mix(top_k); mix(rep_penalty); mix(max_tok_d); mix(max_tokens);
+            mix(seeded); if (seeded) mix(seed);
+            mix(parallel_tool_calls); mix(chat::suppress_thinking(opts));
+            for (const char* name : { "tools", "tool_choice", "response_format", "stop" }) {
+                const auto* v = req.find(name);
+                const std::string s = v ? json::dump(*v, true) : "";
+                hash.update(s.c_str(), s.size() + 1);
+            }
+            key = hash.finish();
+        }
 
         auto t0 = std::chrono::steady_clock::now();
         size_t reused_toks = 0;
@@ -632,7 +651,7 @@ struct HttpServer {
                 last_sign = now;
             }
             return !client_gone && !cs.closed() && !stopping;
-        });
+        }, key);
         if (cur_tok == Neutrino2Engine::CANCELLED) {
             fprintf(stderr, "[server] client disconnected after %d of %zu prompt tokens\n", eng.pos, prompt_ids.size());
             return;
@@ -651,16 +670,21 @@ struct HttpServer {
             if (stopper.hit) { finish = "stop"; break; }
             if (!parallel_tool_calls && !calls.empty()) { finish = "stop"; break; }
             if ((generated & 15) == 0 && cs.closed()) client_gone = true;
-            if (client_gone || stopping) { client_gone = true; break; }
+            if (client_gone || stopping) break;
             if (generated >= max_tokens || (eng.pos + 1 >= eng.max_seq && dec.pending() == 0)) break;
 
-            cur_tok = dec.next(cur_tok, max_tokens - generated);
+            cur_tok = cache.next(dec, cur_tok, max_tokens - generated);
             dec_toks++;
+        }
+        if (stopping) {
+            cache.finish(dec, cur_tok, !client_gone && !cs.closed());
+            return;
         }
         parser.finish();
         emit_text("content", u8_content.push(stopper.flush()));
         emit_text("content", u8_content.flush());
         emit_text("reasoning_content", u8_reasoning.flush());
+        cache.finish(dec, cur_tok, false);
         if (!calls.empty() && std::string(finish) == "stop") finish = "tool_calls";
 
         double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
