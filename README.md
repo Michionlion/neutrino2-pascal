@@ -63,6 +63,11 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
   - *Rewinding:* besides the K/V, the model has short-conv states and 1,024-token attention rings that exist only for the last token. The server copies them to RAM (`--checkpoints`, 94 MiB each at `Q8_0` with the drafter) at the end of the system messages and of the last two prompts. A new chat, a retry, an edited message, or a reply that comes back changed goes on from the nearest one.
   - *On disk* (`--cache-dir <dir>`, off by default). The server saves system messages, conversations it is about to replace and, during long requests, progress about every 25 seconds of reading or decoding. Checkpoints with the same beginning share its K/V rows. Give each server its own directory and enough space for the rows and a replacement checkpoint. `--cache-size` limits the total, evicting old conversations before system messages. The files are private and checksummed. They contain **unencrypted conversation tokens**.
   - *After an error or restart*, retry with the same prompt, sampling settings, seed, tools, schemas, stop strings and token limit. The server replays any saved unfinished reply from the beginning, then continues it. Discard any partial stream from the first attempt. Each saved reply can be resumed once. If the client disconnected, a retry starts a fresh reply.
+- **Pictures (`--vision <file>`):** Neutrino-2 was made from Inkling-2-Mini and still understands the output of that model's vision transformer, although it is released without one. `tools/fetch_vision.py` downloads the encoder (607 MiB) from [the original](https://huggingface.co/thinkingmachines/Inkling-2-Mini).
+  - *No VRAM:* pictures are encoded in the chunk buffers, which are idle until the prompt is read. The weights are copied from the file one layer at a time. RAM holds them only as file cache, which the system can take back.
+  - *Tokens:* a cell of 40 x 40 pixels is one token. Pictures above `--image-tokens` (default 1,024) are scaled down.
+  - *Time on a GTX 1060:* 640 x 480 pixels (192 tokens) encode in 0.8 s, 972 tokens in 4.5 s. The tokens are then read like text.
+  - *Prompt reuse:* a picture's tokens are numbered by its content, so the prefix cache tells pictures apart, and one that it covers is not encoded again.
 - **The CPU sleeps while the GPU works.** In a laptop both share a cooler. A CPU core that spins makes the GPU reach its temperature limit sooner, where the driver cuts the memory clock from 3.8 to 0.8 GHz.
 - **Native zero-dependency C++20 ByteLevel BPE tokenizer** (same token IDs as HuggingFace `tokenizers`).
 
@@ -145,7 +150,8 @@ python3 -m venv .venv-linux
 
 | Feature | Notes |
 |---|---|
-| Messages | `system`, `developer`, `user`, `assistant`, `tool`. Content may be a string or an array of text parts. Images are rejected with 400, because the engine has no vision encoder. |
+| Messages | `system`, `developer`, `user`, `assistant`, `tool`. Content may be a string or an array of parts. |
+| Images | With `--vision`, in `user` and `tool` messages, as `image_url` parts with a base64 data URL (PNG, JPEG, WebP, or the first frame of a GIF). The server does not fetch addresses. Without `--vision`, images return 400. |
 | Tool calling | `tools` use the model's native format. The model can only call tools that exist, and the arguments always follow the tool's JSON schema. `tool_choice` can be `auto`, `none`, `required` or a function. Replies carry `tool_calls` with JSON-string `arguments` and `finish_reason: "tool_calls"`, and stream as `delta.tool_calls`. `parallel_tool_calls: false` stops after the first call. |
 | History replay | Assistant `reasoning_content` and `tool_calls`, and `tool` results (matched by `tool_call_id` or `name`), render in the format the model generates. Replaying a conversation unchanged therefore reuses the whole cache. `usage.prompt_tokens_details.cached_tokens` reports how much was reused. |
 | Reasoning | `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number in 0–0.99), `reasoning: {"enabled", "effort"}`, and `chat_template_kwargs: {"enable_thinking", "reasoning_effort"}`. Thinking streams as `reasoning_content`. |
@@ -163,6 +169,7 @@ python3 -m venv .venv-linux
 ## Project Layout
 
 - `src/n2_kernels.cu` — 115 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
+- `src/n2_vision.cu`, `src/n2_vision.h` — the picture encoder; `src/image_input.h` — decoding, scaling and token IDs of pictures (tests: `src/test_image_input.cpp`); `src/third_party/` — [stb_image](https://github.com/nothings/stb) and [simplewebp](https://github.com/MikuAuahDark/simplewebp)
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture
 - `src/sampler.h` — picks the next token on the CPU; `src/copy_draft.h` — drafts copied from the conversation; tests: `src/test_sampler.cpp`, `src/test_copy_draft.cpp`
 - `src/n2_prefix_cache.h` — checkpoints in RAM and saved conversations; `src/state_store.h` — their files; tests: `src/test_prefix_cache.cpp` (needs the GPU), `src/test_state_store.cpp`

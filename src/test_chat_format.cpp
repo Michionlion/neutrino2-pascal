@@ -54,6 +54,8 @@ static void golden(const char* path) {
             o.enable_thinking = opts->get("enable_thinking");
             o.add_generation_prompt = opts->get_bool("add_generation_prompt", true);
         }
+        std::vector<const std::string*> images;
+        o.images = &images;
         const json::Value* tools = c.get("tools");
         std::string expected = c.get_string("expected");
         for (int variant = 0; variant < 2; ++variant) {
@@ -83,7 +85,22 @@ static void errors() {
     expect(throws(R"([{"role":"user","content":"x"}])", R"("turbo")"), "unknown effort raises");
     expect(throws(R"([{"role":"user","content":"x"}])", "1.0"), "effort > 0.99 raises");
     expect(throws(R"([{"role":"robot","content":"x"}])", "null"), "unknown role raises");
-    expect(throws(R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}])", "null"), "image raises");
+    expect(throws(R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}])", "null"), "image without an encoder raises");
+    auto images = [](const std::string& msgs) {     // the URLs, or "error"
+        json::Value m = json::parse(msgs);
+        std::vector<const std::string*> found;
+        chat::Options o;
+        o.images = &found;
+        std::string all;
+        try { chat::render(m, nullptr, o); } catch (const chat::TemplateError&) { return std::string("error"); }
+        for (const auto* u : found) all += *u + ";";
+        return all;
+    };
+    expect(images(R"([{"role":"user","content":[{"type":"image_url","image_url":{"url":"a"}},{"type":"input_image","image_url":"b"},{"type":"image","image":"c"}]},
+                      {"role":"tool","content":[{"type":"image_url","image_url":{"url":"d"}}]}])") == "a;b;c;d;", "image URLs in order");
+    for (const char* bad : { R"({"role":"assistant","content":[{"type":"image","image":"a"}]})", R"({"role":"system","content":[{"type":"image","image":"a"}]})",
+                             R"({"role":"user","content":[{"type":"image_url"}]})", R"({"role":"user","content":[{"type":"image_url","image_url":{"url":5}}]})" })
+        expect(images("[" + std::string(bad) + "]") == "error", std::string("image raises: ") + bad);
     expect(throws(R"([{"role":"assistant","content":"","tool_calls":[{"function":{}}]}])", "null"), "nameless tool call raises");
 }
 

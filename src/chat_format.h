@@ -7,11 +7,11 @@
 //  - Tool-call "arguments" given as a JSON string (the OpenAI wire format) are parsed into an object
 //    instead of raising ("canonicalize upstream"). Arguments that do not parse to an object render as {}.
 //  - Special tokens spelled out in messages, names or tools stay plain text (see literal()).
-//  - Image parts raise: this engine has no vision encoder, so the template's image placeholder token
-//    would reach the model with no image behind it.
+//  - Image parts raise unless the caller takes them (Options::images), and in messages that are not from the user or a tool.
 #include "json.h"
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace chat {
 
@@ -24,6 +24,7 @@ struct Options {
     const json::Value* enable_thinking = nullptr;   // only boolean false has an effect
     bool add_generation_prompt = true;
     bool must_call = false;         // the reply starts with a tool call, or with thinking
+    std::vector<const std::string*>* images = nullptr;      // collects the pictures' URLs, one for each IMAGE_TOKEN in the prompt
 };
 
 // Text from a message or tool must not act as control tokens: a web page read through a tool could otherwise end its
@@ -34,6 +35,8 @@ static inline std::string literal(std::string s) {
     for (size_t p = 0; (p = s.find("<|", p)) != std::string::npos; p += 3) s.insert(p + 1, 1, LITERAL_MARK);
     return s;
 }
+
+static const char* IMAGE_TOKEN = "<|unused_200054|>";       // stands for one picture
 
 static const char* DEFAULT_IDENTITY = "You are Neutrino-2, a model by Fermion Research.";
 
@@ -253,7 +256,13 @@ static inline std::string render(const json::Value& messages, const json::Value*
                     const json::Value* t = part.get("text");
                     out += rtok + "<|content_text|>" + ((t && t->is_string()) ? literal(t->str) : std::string()) + "<|end_message|>";
                 } else if (ptype == "image" || ptype == "input_image" || ptype == "image_url") {
-                    throw TemplateError("image input is not supported by this server (no vision encoder)");
+                    if (!o.images) throw TemplateError("this server does not read images (start it with --vision)");
+                    if (role != "user" && role != "tool") throw TemplateError("images can only be in user and tool messages");
+                    const json::Value* url = part.get(ptype == "image" ? "image" : "image_url");
+                    if (url && url->is_object()) url = url->get("url");
+                    if (!url || !url->is_string()) throw TemplateError("an image part without an image");
+                    o.images->push_back(&url->str);
+                    out += rtok + "<|content_image|>" + IMAGE_TOKEN + "<|end_message|>";
                 } else if (ptype == "audio" || ptype == "input_audio" || ptype == "audio_url") {
                     throw TemplateError("Neutrino-2 does not accept audio input");
                 } else {

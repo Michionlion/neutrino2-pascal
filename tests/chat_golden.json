@@ -669,6 +669,130 @@
   "expected": "<|message_system|><|content_text|>You are Neutrino-2.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
  },
  {
+  "name": "images_user",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:image/png;base64,AA=="
+      }
+     },
+     {
+      "type": "text",
+      "text": "What is this?"
+     },
+     {
+      "type": "input_image",
+      "image_url": "data:image/png;base64,AQ=="
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "A cat."
+   },
+   {
+    "role": "user",
+    "content": "Sure?"
+   }
+  ],
+  "expected": "<|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>What is this?<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_model|><|content_text|>A cat.<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>Sure?<|end_message|>"
+ },
+ {
+  "name": "images_tool",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "search_files",
+     "description": "Search the workspace for text",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "max_results": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100
+       },
+       "threshold": {
+        "type": "number",
+        "default": 0.5,
+        "minimum": 1e-07,
+        "maximum": 1e+16
+       },
+       "weights": {
+        "type": "array",
+        "items": {
+         "type": "number"
+        },
+        "default": [
+         0.1,
+         100.0,
+         0.30000000000000004,
+         -2.5e-05
+        ]
+       },
+       "regex": {
+        "type": "boolean",
+        "default": false
+       },
+       "scope": {
+        "type": [
+         "string",
+         "null"
+        ],
+        "default": null
+       }
+      }
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Find it"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "search_files",
+       "arguments": {
+        "query": "x"
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": [
+     {
+      "type": "text",
+      "text": "a screenshot"
+     },
+     {
+      "type": "image",
+      "image": "data:image/png;base64,AA=="
+     }
+    ]
+   }
+  ],
+  "expected": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Search the workspace for text\",\"name\":\"search_files\",\"parameters\":{\"properties\":{\"max_results\":{\"maximum\":100,\"minimum\":1,\"type\":\"integer\"},\"query\":{\"type\":\"string\"},\"regex\":{\"default\":false,\"type\":\"boolean\"},\"scope\":{\"default\":null,\"type\":[\"string\",\"null\"]},\"threshold\":{\"default\":0.5,\"maximum\":1e+16,\"minimum\":1e-07,\"type\":\"number\"},\"weights\":{\"default\":[0.1,100.0,0.30000000000000004,-2.5e-05],\"items\":{\"type\":\"number\"},\"type\":\"array\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>You are Neutrino-2, a model by Fermion Research.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.45<|end_message|><|message_user|><|content_text|>Find it<|end_message|><|message_model|>search_files<|content_invoke_tool_json|>{\"name\":\"search_files\",\"args\":{\"query\":\"x\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>search_files<|content_text|>a screenshot<|end_message|><|message_tool|>search_files<|content_image|><|unused_200054|><|end_message|>"
+ },
+ {
   "name": "control_chars",
   "messages": [
    {

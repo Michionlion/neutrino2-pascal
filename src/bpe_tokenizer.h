@@ -29,6 +29,7 @@ struct Neutrino2Tokenizer {
     static constexpr uint32_t CONTENT_THINK_ID = 200008;
     static constexpr uint32_t MESSAGE_MODEL_ID = 200001;     // <|message_model|>
     static constexpr uint32_t CONTENT_TOOL_JSON_ID = 200049; // <|content_invoke_tool_json|>
+    static constexpr uint32_t IMAGE_ID = 200054;             // stands for one picture (chat::IMAGE_TOKEN)
 
     std::vector<std::string> id_to_token;
     std::vector<std::string> id_to_bytes;

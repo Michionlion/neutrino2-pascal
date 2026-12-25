@@ -242,7 +242,8 @@ struct GpuContext {
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
     CUstream stream = nullptr;
-    CUmodule mod = nullptr;
+    CUmodule mod = nullptr;                 // the model\'s kernels
+    std::vector<CUmodule> modules;
     GpuInfo info;
 
     // Strict VRAM budget enforcement (for GTX 1060 6GB mobile guarantee & 4070 Ti simulation!)
@@ -297,20 +298,25 @@ struct GpuContext {
         }
     }
 
-    void load_module(const unsigned char* cubin, size_t cubin_sz,
-                     const unsigned char* ptx, size_t ptx_sz) {
+    void load_module(const unsigned char* cubin, size_t cubin_sz, const unsigned char* ptx, size_t ptx_sz) {
+        mod = open_module(cubin, cubin_sz, ptx, ptx_sz);
+    }
+
+    CUmodule open_module(const unsigned char* cubin, size_t cubin_sz, const unsigned char* ptx, size_t ptx_sz) {
+        CUmodule m = nullptr;
         // On Pascal sm_61 (GTX 1060 / 1070 / 1080 / Titan X), load native CUBIN directly (0 ms JIT!)
         // On newer GPUs (sm_70..sm_120, e.g., RTX 4070 Ti), JIT from embedded compute_61 PTX!
         if (info.cc_major == 6 && info.cc_minor == 1 && cubin && cubin_sz > 0) {
-            CUresult rc = cu.cuModuleLoadData(&mod, cubin);
-            if (rc == CUDA_SUCCESS) return;
+            CUresult rc = cu.cuModuleLoadData(&m, cubin);
+            if (rc == CUDA_SUCCESS) { modules.push_back(m); return m; }
         }
         if (ptx && ptx_sz > 0) {
             // Ensure null-terminated PTX string
             std::vector<char> ptx_buf(ptx_sz + 1, 0);
             memcpy(ptx_buf.data(), ptx, ptx_sz);
-            cu.check(cu.cuModuleLoadData(&mod, ptx_buf.data()), "cuModuleLoadData(PTX)");
-            return;
+            cu.check(cu.cuModuleLoadData(&m, ptx_buf.data()), "cuModuleLoadData(PTX)");
+            modules.push_back(m);
+            return m;
         }
         throw std::runtime_error("Failed to load embedded CUDA sm_61 module.");
     }
@@ -333,9 +339,9 @@ struct GpuContext {
 #endif
     }
 
-    CUfunction get_fn(const char* name) {
+    CUfunction get_fn(const char* name, CUmodule from = nullptr) {
         CUfunction fn = nullptr;
-        cu.check(cu.cuModuleGetFunction(&fn, mod, name), name);
+        cu.check(cu.cuModuleGetFunction(&fn, from ? from : mod, name), name);
         return fn;
     }
 
@@ -391,7 +397,8 @@ struct GpuContext {
         host_allocs.clear();
         vram_allocated = 0;
         host_pinned_allocated = 0;
-        if (mod) { cu.cuModuleUnload(mod); mod = nullptr; }
+        for (CUmodule m : modules) cu.cuModuleUnload(m);
+        modules.clear(); mod = nullptr;
         if (stream) { cu.cuStreamDestroy_v2(stream); stream = nullptr; }
         cu.cuCtxDestroy_v2(ctx);
         ctx = nullptr;

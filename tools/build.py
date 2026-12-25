@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build Neutrino-2 Pascal (sm_61) standalone Windows or Linux binary.
 
-1. Compiles src/n2_kernels.cu -> compute_61 PTX using NVRTC 12.9
+1. Compiles src/n2_kernels.cu and src/n2_vision.cu -> compute_61 PTX using NVRTC 12.9
 2. Assembles PTX -> sm_61 SASS CUBIN using ptxas -arch=sm_61 -O3 -v
    and reports exact Pascal GP106 register usage, shared memory, and spills
 3. Generates build/embedded_kernels.h + build/embedded_kernels.cpp containing BOTH sm_61 CUBIN and compute_61 PTX
@@ -140,14 +140,14 @@ def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin
     return cubin_bytes, ptx_bytes
 
 
-def emit_embedded_header(out_h: pathlib.Path, out_cpp: pathlib.Path, cubin: bytes, ptx: bytes):
-    h_txt = (
-        "#pragma once\n#include <cstddef>\n\n"
-        "extern const unsigned char g_n2_sm61_cubin[];\n"
-        "extern const size_t g_n2_sm61_cubin_len;\n"
-        "extern const unsigned char g_n2_compute61_ptx[];\n"
-        "extern const size_t g_n2_compute61_ptx_len;\n"
-    )
+def emit_embedded_header(out_h: pathlib.Path, out_cpp: pathlib.Path, modules: dict):
+    """modules: name -> (cubin, ptx)"""
+    blobs = {}
+    for name, (cubin, ptx) in modules.items():
+        blobs[f"g_{name}_sm61_cubin"] = cubin
+        blobs[f"g_{name}_compute61_ptx"] = ptx
+    h_txt = "#pragma once\n#include <cstddef>\n\n" + "".join(
+        f"extern const unsigned char {n}[];\nextern const size_t {n}_len;\n" for n in blobs)
     out_h.write_text(h_txt, encoding="utf-8")
 
     # Emit fast binary-friendly string/array .cpp (compiled once into .obj!)
@@ -162,8 +162,7 @@ def emit_embedded_header(out_h: pathlib.Path, out_cpp: pathlib.Path, cubin: byte
         return "\n".join(chunks)
 
     cpp_txt = '#include "embedded_kernels.h"\n\n'
-    cpp_txt += fmt_arr("g_n2_sm61_cubin", cubin) + "\n\n"
-    cpp_txt += fmt_arr("g_n2_compute61_ptx", ptx) + "\n"
+    cpp_txt += "\n\n".join(fmt_arr(n, data) for n, data in blobs.items()) + "\n"
     out_cpp.write_text(cpp_txt, encoding="utf-8")
     print(f"[build] Generated {out_h.name} + {out_cpp.name} ({len(cpp_txt):,} chars)")
 
@@ -234,13 +233,9 @@ def main():
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     rebuilt_k = False
     if not args.cpp_only:
-        cubin, ptx = compile_cuda_kernels(
-            ROOT / "src" / "n2_kernels.cu",
-            BUILD_DIR / "n2_kernels.ptx",
-            BUILD_DIR / "n2_kernels_sm61.cubin",
-            maxreg=args.maxreg,
-        )
-        emit_embedded_header(BUILD_DIR / "embedded_kernels.h", BUILD_DIR / "embedded_kernels.cpp", cubin, ptx)
+        modules = {name: compile_cuda_kernels(ROOT / "src" / f"{src}.cu", BUILD_DIR / f"{src}.ptx", BUILD_DIR / f"{src}_sm61.cubin", maxreg=args.maxreg)
+                   for name, src in {"n2": "n2_kernels", "n2_vision": "n2_vision"}.items()}
+        emit_embedded_header(BUILD_DIR / "embedded_kernels.h", BUILD_DIR / "embedded_kernels.cpp", modules)
         rebuilt_k = True
     if not args.kernels_only:
         compile_cpp(ROOT / args.out, ROOT / args.src, rebuild_kernels_obj=rebuilt_k)

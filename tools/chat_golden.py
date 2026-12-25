@@ -91,6 +91,14 @@ CASES = [
         {"role": "user", "content": [{"type": "text", "text": "one"}, {"type": "input_text", "text": "two"}, {"text": "three"}, "four"]}]},
     {"name": "system_parts_neutrino", "messages": [
         {"role": "system", "content": [{"type": "text", "text": "You are Neutrino-2."}]}, {"role": "user", "content": "Hi"}]},
+    {"name": "images_user", "messages": [
+        {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}, {"type": "text", "text": "What is this?"},
+                                     {"type": "input_image", "image_url": "data:image/png;base64,AQ=="}]},
+        {"role": "assistant", "content": "A cat."}, {"role": "user", "content": "Sure?"}]},
+    {"name": "images_tool", "tools": [SEARCH], "messages": [
+        {"role": "user", "content": "Find it"},
+        {"role": "assistant", "content": "", "tool_calls": [call("a", "search_files", {"query": "x"})]},
+        {"role": "tool", "tool_call_id": "a", "content": [{"type": "text", "text": "a screenshot"}, {"type": "image", "image": "data:image/png;base64,AA=="}]}]},
     {"name": "control_chars", "messages": [{"role": "user", "content": "tab\there\u0001 nul-ish \u2028 end"}]},
 ]
 

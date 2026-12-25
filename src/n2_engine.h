@@ -13,6 +13,7 @@
 #include "n2_draft.h"
 #include "copy_draft.h"
 #include "n2_kv_tail.h"
+#include "n2_vision.h"
 #include "sampler.h"
 #include <random>
 #include <chrono>
@@ -213,6 +214,11 @@ struct Neutrino2Engine {
         const size_t n = (size_t)NUM_PASSES * SMALL_T, F = sizeof(float);
         return n * (2 * 2048 + 2 * 32 + 2 * 1024 * F + 2 * HIDDEN * F) + SMALL_T * (VOCAB + 512 + 2) * F + 16 * 256;
     }
+
+    // Pictures (see n2_vision.h). Token IDs from image::FIRST_ID on stand for pieces of the album's pictures.
+    std::unique_ptr<VisionEncoder> vision;
+    int picture_tokens = 0;                                // most tokens a picture may have, 0 = no encoder
+    image::Album* album = nullptr;                         // of the running request
 
     // What the head writes for T tokens: logits [T, VOCAB], argmax ids and values [T], scratch [T, 256].
     struct HeadOut { CUdeviceptr logits = 0, blk_vals = 0, blk_ids = 0, id = 0, val = 0; };
@@ -675,6 +681,31 @@ struct Neutrino2Engine {
         printf("[engine] Drafter ready: %.1f MiB, VRAM allocated=%.1f MiB\n", (gpu.vram_allocated - before) / 1048576.0, gpu.vram_allocated / 1048576.0);
     }
 
+    // Load the picture encoder. Call after init(). It needs no VRAM of its own.
+    void load_vision(const std::string& path, int max_tokens) {
+        const int fit = chunk_cap ? VisionEncoder::max_tokens(chunk_bytes_total) : 0;
+        if (fit < 64) throw std::runtime_error("pictures need --prefill-chunk 64 or more");
+        vision = std::make_unique<VisionEncoder>(gpu, path);
+        picture_tokens = std::min(max_tokens, fit);
+        printf("[engine] Picture encoder ready: up to %d tokens per picture\n", picture_tokens);
+    }
+
+    // Works in the chunk buffers, so the chunk before has to be done, not only to have read its embeddings.
+    void encode_picture(image::Picture& p, int layers = VisionEncoder::LAYERS) {
+        gpu.cu.check(gpu.cu.cuStreamSynchronize(gpu.stream), "picture sync");
+        vision->encode(p, C.start, chunk_bytes_total, h_embed_ring, (size_t)embed_slots * HIDDEN * sizeof(float), layers);
+    }
+
+    // Encode the pictures these tokens belong to, and drop the embeddings of all others.
+    void load_pictures(const uint32_t* toks, int T) {
+        if (std::none_of(toks, toks + T, [](uint32_t t) { return t >= image::FIRST_ID; })) return;
+        if (!vision || !album) throw std::logic_error("a picture's token without pictures");
+        for (image::Picture& p : album->pictures) {
+            if (std::none_of(toks, toks + T, [&](uint32_t t) { return p.has(t); })) std::vector<float>().swap(p.embeddings);
+            else if (p.embeddings.empty()) encode_picture(p);
+        }
+    }
+
     // Run every kind of forward pass once, so that whatever the driver sets up on first use exists before the first request, then
     // refuse further allocations: memory use, VRAM and pinned RAM alike, is final from here on. Call after load_drafter().
     void warm_up() {
@@ -685,6 +716,11 @@ struct Neutrino2Engine {
             for (CUdeviceptr d : { kv.k_sc, kv.v_sc }) if (d) gpu.cu.check(gpu.cu.cuMemsetD8Async(d, 0, (size_t)kv.cap * 32, gpu.stream), "zero K/V scales");
         }
         const std::vector<uint32_t> toks((size_t)std::max(1, chunk_cap), 1000);
+        if (vision) {
+            image::Picture p;
+            p.width = p.height = 1; p.rgb.assign(3, 0);
+            encode_picture(p, 1);
+        }
         if (!draft_on) for (bool head : { true, false }) forward_1tok(1000, head);       // captures the graphs
         seek(0);
         if (chunk_cap > 1) forward_chunk(toks.data(), std::min(chunk_cap, max_seq), true);
@@ -733,7 +769,7 @@ struct Neutrino2Engine {
             lm_head(xn, xr, 1, { lg }, 0, true, true);
         };
         for (uint32_t t : copy_draft.suggest(kv_tokens, cur, max_k)) {
-            if (t == stop_tok) break;
+            if (t == stop_tok || t >= image::FIRST_ID) break;       // the model does not write pictures
             toks[T++] = t; spec_stats.copied++;
         }
         for (int k = 0; k < max_k && pos > 0 && T == k + 1; ++k) {
@@ -1317,6 +1353,7 @@ struct Neutrino2Engine {
 
         // 1. Embeddings for all T tokens -> one HtoD copy, from a ring. When it wraps, wait until the GPU has fetched what is in it. It does that at the
         // start of a chunk, so it may still work on the last one.
+        load_pictures(toks, T);     // uses the ring, too, after everything in it has been fetched
         if (embed_ring_idx + T > embed_slots) {
             wait_embed();
             embed_ring_idx = 0;
@@ -1324,7 +1361,11 @@ struct Neutrino2Engine {
         float* h_emb = h_embed_ring + (size_t)embed_ring_idx * H;
         CUdeviceptr d_emb = d_embed_ring + (uint64_t)embed_ring_idx * HB;
         embed_ring_idx += T;
-        for (int t = 0; t < T; ++t) W.embed.lookup_normed(toks[t], h_emb + (size_t)t * H, eps);
+        for (int t = 0; t < T; ++t) {
+            float* row = h_emb + (size_t)t * H;
+            if (toks[t] < image::FIRST_ID) W.embed.lookup_normed(toks[t], row, eps);
+            else memcpy(row, album->of(toks[t]).embedding(toks[t], HIDDEN), HB);
+        }
         if (tail.on()) {    // a kernel reads them: a copy would queue behind the K/V prefetch
             int n = T * H; void* a[] = { &C.hidden, &d_emb, &n };
             cu.check(cu.cuLaunchKernel(fn_copy_f32, (uint32_t)(n + 255) / 256, 1, 1, 256, 1, 1, 0, st, a, nullptr), "chunk embed");

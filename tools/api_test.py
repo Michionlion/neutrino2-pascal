@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """End-to-end checks of the OpenAI-compatible server: tool calls (plain and streamed), a tool round trip
-with prefix-cache reuse, stop sequences, usage chunks, content arrays, error responses and badly behaved clients.
+with prefix-cache reuse, stop sequences, usage chunks, content arrays, pictures, error responses and badly behaved clients.
 
 Usage: tools/api_test.py [BASE_URL]   (default http://127.0.0.1:8080)   -- needs only the standard library.
 """
-import json, socket, sys, time, urllib.error, urllib.parse, urllib.request
+import base64, json, socket, struct, sys, time, urllib.error, urllib.parse, urllib.request, zlib
 
 BASE = (sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8080").rstrip("/")
 TOOLS = [{"type": "function", "function": {
@@ -108,7 +108,27 @@ check(status == 400 and json.loads(text)["error"].get("code") == "context_length
 status, text = post({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": "turbo"})
 check(status == 400, f"unknown effort -> {status}")
 status, text = post({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:,"}}]}]})
-check(status == 400 and "image" in text, f"image -> {status}")
+check(status == 400 and ("image" in text or "picture" in text), f"image without data -> {status}")
+
+if "image" in models["data"][0]["architecture"]["input_modalities"]:
+    def png(color, side=200):
+        chunk = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        rows = zlib.compress((b"\0" + bytes(color) * side) * side)
+        raw = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)) + chunk(b"IDAT", rows) + chunk(b"IEND", b"")
+        return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(raw).decode()}}
+
+    question = {"type": "text", "text": "Which colour fills this picture? Answer in one word."}
+    cached = []
+    for name, color in (("red", (230, 20, 20)), ("blue", (20, 40, 230)), ("blue", (20, 40, 230))):    # same size: only the pixels tell them apart
+        r = chat(messages=[{"role": "user", "content": [png(color), question]}], reasoning_effort="none", temperature=0, max_tokens=20)
+        cached.append(r["usage"]["prompt_tokens_details"]["cached_tokens"])
+        check(name in (r["choices"][0]["message"]["content"] or "").lower(), f"a {name} picture: {r['choices'][0]['message']['content']!r} ({r['usage']})")
+    check(cached[2] >= cached[1] + 25, f"the same picture again is reused, another one is not: {cached}")      # it has 5 x 5 tokens
+    r = chat(messages=[{"role": "user", "content": "Look at the page."},
+                       {"role": "assistant", "content": "", "tool_calls": [{"id": "s", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}]},
+                       {"role": "tool", "tool_call_id": "s", "content": [png((20, 180, 40)), {"type": "text", "text": "Screenshot taken."}]},
+                       {"role": "user", "content": "Which colour fills the screenshot? Answer in one word."}], reasoning_effort="none", temperature=0, max_tokens=20)
+    check("green" in (r["choices"][0]["message"]["content"] or "").lower(), f"a picture in a tool result: {r['choices'][0]['message']['content']!r}")
 
 # ---- Replies that must follow rules ----
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["city", "continent", "rivers", "population"], "properties": {
