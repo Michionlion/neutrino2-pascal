@@ -3682,3 +3682,216 @@ N2_GQA_BATCH(n2_gqa_batch_stage1_g2, 2)
 #undef N2_GPOS
 #undef N2_GSHIFT
 #undef N2_GVALID
+
+// ============================================================================
+// NEUTRINO-2-DRAFT: speculative drafting head (3 layers, NF4 g128, same tile layout as the target's dense weights)
+//   Context tokens contribute only K/V, projected from per-layer fusions of four target hidden states ("taps":
+//   after passes 17, 29, 41 and the final norm). Draft tokens run through the layers one at a time.
+// ============================================================================
+__device__ __forceinline__ float block_sum(float v, float* s_red) {
+    v = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float t = 0.0f;
+    for (int w = 0; w < (int)(blockDim.x >> 5); ++w) t += s_red[w];
+    __syncthreads();
+    return t;
+}
+// cos/sin of pos * 1e6^(-i/64); the angle is reduced in double because fast-math sinf is poor for large arguments.
+__device__ __forceinline__ void draft_rope(int pos, int i, float& c, float& s) {
+    double a = (double)pos * exp(-0.21586735246819178 * i) * 0.15915494309189535;   // turns; ln(1e6) / 64
+    const float r = (float)((a - floor(a)) * 6.283185307179586);
+    c = cosf(r); s = sinf(r);
+}
+// RMS-normalize 128 values (one per thread), scale by w, optionally rotate by position.
+__device__ __forceinline__ float draft_head_norm(float x, const float* __restrict__ w, int pos, float* s_red, float* s_v) {
+    const int tid = threadIdx.x;
+    x *= rsqrtf(block_sum(x * x, s_red) * (1.0f / 128.0f) + 1e-6f) * w[tid];
+    s_v[tid] = x;
+    __syncthreads();
+    float c, s; draft_rope(pos, tid & 63, c, s);
+    const float o = s_v[tid ^ 64];
+    __syncthreads();
+    return tid < 64 ? x * c - o * s : x * c + o * s;
+}
+
+// Fuse taps [4][tap_stride][2304] into [4][out_stride][2304] (rows: layer 0, 1, 2, input). Grid (4, T), Block 256.
+extern "C" __global__ void n2d_fuse(const float* __restrict__ taps, int tap_stride, const float* __restrict__ tap_norm,
+                                    const float* __restrict__ fuse_w, const float* __restrict__ out_norm,
+                                    float* __restrict__ out, int out_stride) {
+    __shared__ float s_red[8];
+    const int row = blockIdx.x, tok = blockIdx.y, tid = threadIdx.x;
+    float v[9];
+    for (int b = 0; b < 9; ++b) v[b] = 0.0f;
+    for (int j = 0; j < 4; ++j) {
+        const float* x = taps + ((size_t)j * tap_stride + tok) * 2304;
+        float t[9], ss = 0.0f;
+        for (int b = 0; b < 9; ++b) { t[b] = x[(b << 8) + tid]; ss += t[b] * t[b]; }
+        const float inv = rsqrtf(block_sum(ss, s_red) * (1.0f / 2304.0f) + 1e-6f);
+        for (int b = 0; b < 9; ++b) {
+            const int c = (b << 8) + tid;
+            v[b] += fuse_w[(row * 4 + j) * 2304 + c] * (t[b] * inv * tap_norm[j * 2304 + c]);
+        }
+    }
+    float ss = 0.0f;
+    for (int b = 0; b < 9; ++b) ss += v[b] * v[b];
+    const float inv = rsqrtf(block_sum(ss, s_red) * (1.0f / 2304.0f) + 1e-6f);
+    for (int b = 0; b < 9; ++b) {
+        const int c = (b << 8) + tid;
+        out[((size_t)row * out_stride + tok) * 2304 + c] = v[b] * inv * out_norm[row * 2304 + c];
+    }
+}
+
+// Up to three NF4 matrices in one launch. Grid (sum of row tiles, T), Block 32 * warps; gpw column groups per warp.
+struct DraftMat { const uint4* pay; const uint16_t* sc; float* out; int tiles; int pad; };
+extern "C" __global__ void n2d_gemv(DraftMat a, DraftMat b, DraftMat c, const float* __restrict__ x, int x_stride, int n_groups, int gpw) {
+    __shared__ float s_red[8 * 32];
+    int tile = blockIdx.x; const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5, nw = blockDim.x >> 5;
+    DraftMat m = a;
+    if (tile >= a.tiles) { tile -= a.tiles; m = b; if (tile >= b.tiles) { tile -= b.tiles; m = c; } }
+    s_red[tid] = nf4_g128_dot_range(m.pay, m.sc, x + (size_t)blockIdx.y * x_stride, tile, lane, n_groups, wid * gpw, wid * gpw + gpw);
+    __syncthreads();
+    if (tid < 32) {
+        float t = 0.0f;
+        for (int w = 0; w < nw; ++w) t += s_red[w * 32 + lane];
+        m.out[(size_t)blockIdx.y * m.tiles * 32 + tile * 32 + lane] = t;
+    }
+}
+
+// Context K/V of T committed tokens into the ring. Grid (8, T), Block 128.
+extern "C" __global__ void n2d_ctx_store(const float* __restrict__ k_raw, const float* __restrict__ v_raw, const float* __restrict__ k_norm,
+                                         uint16_t* __restrict__ k_ring, uint16_t* __restrict__ v_ring, int cap, int pos_base) {
+    __shared__ float s_red[4], s_v[128];
+    const int tid = threadIdx.x, pos = pos_base + blockIdx.y;
+    const size_t src = ((size_t)blockIdx.y * 8 + blockIdx.x) * 128 + tid, dst = ((size_t)(pos & (cap - 1)) * 8 + blockIdx.x) * 128 + tid;
+    k_ring[dst] = f2h(draft_head_norm(k_raw[src], k_norm, pos, s_red, s_v));
+    v_ring[dst] = f2h(v_raw[src]);
+}
+
+// x = e + bias + gate * (norm ? rmsnorm(o) * norm : o). Grid 1, Block 256.
+extern "C" __global__ void n2d_compose(const float* __restrict__ e, const float* __restrict__ bias, const float* __restrict__ gate,
+                                       const float* __restrict__ o, const float* __restrict__ norm, float* __restrict__ x) {
+    __shared__ float s_red[8];
+    const int tid = threadIdx.x;
+    float inv = 1.0f;
+    if (norm) {
+        float ss = 0.0f;
+        for (int c = tid; c < 2304; c += 256) ss += o[c] * o[c];
+        inv = rsqrtf(block_sum(ss, s_red) * (1.0f / 2304.0f) + 1e-6f);
+    }
+    for (int c = tid; c < 2304; c += 256) x[c] = e[c] + bias[c] + gate[c] * (norm ? o[c] * inv * norm[c] : o[c]);
+}
+
+// x += add (if given), out = rmsnorm(x) * w. Grid 1, Block 256.
+extern "C" __global__ void n2d_add_norm(float* __restrict__ x, const float* __restrict__ add, const float* __restrict__ w, float* __restrict__ out) {
+    __shared__ float s_red[8];
+    const int tid = threadIdx.x;
+    float v[9], ss = 0.0f;
+    for (int b = 0; b < 9; ++b) {
+        const int c = (b << 8) + tid;
+        v[b] = x[c]; if (add) { v[b] += add[c]; x[c] = v[b]; }
+        ss += v[b] * v[b];
+    }
+    const float inv = rsqrtf(block_sum(ss, s_red) * (1.0f / 2304.0f) + 1e-6f);
+    for (int b = 0; b < 9; ++b) { const int c = (b << 8) + tid; out[c] = v[b] * inv * w[c]; }
+}
+
+// Normalize + rotate the draft token's q (24 heads) and k (8), copy v (8). Grid 40, Block 128. own_k/own_v: [8, 128] of this step.
+extern "C" __global__ void n2d_qkv_prep(const float* __restrict__ q_raw, const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                                        const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+                                        float* __restrict__ q, float* __restrict__ own_k, float* __restrict__ own_v, int pos) {
+    __shared__ float s_red[4], s_v[128];
+    const int h = blockIdx.x, tid = threadIdx.x;
+    if (h < 24)      q[h * 128 + tid] = draft_head_norm(q_raw[h * 128 + tid], q_norm, pos, s_red, s_v);
+    else if (h < 32) own_k[(h - 24) * 128 + tid] = draft_head_norm(k_raw[(h - 24) * 128 + tid], k_norm, pos, s_red, s_v);
+    else             own_v[(h - 32) * 128 + tid] = v_raw[(h - 32) * 128 + tid];
+}
+
+// Attention over the context ring (positions max(0, pos - win + 1) .. anchor) and the draft's own steps 0..k.
+// Grid (24 heads, splits of 1024 keys), Block 128: warp = every 4th key, lane = 4 dims. Split 0 also takes the own keys.
+extern "C" __global__ void n2d_attn(const float* __restrict__ q, const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring,
+                                    const float* __restrict__ own_k, const float* __restrict__ own_v,   // [step, 8, 128]
+                                    float* __restrict__ part, float* __restrict__ part_ml, int cap, int win, int anchor, int k) {
+    __shared__ float s_p[1024 + 16], s_red[4], s_q[128], s_a[4][128];
+    const int h = blockIdx.x, kh = h / 3, sp = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const int first = max(0, anchor + 1 + k - win + 1) + sp * 1024, n = max(0, min(1024, anchor + 1 - first)), n_own = sp == 0 ? k + 1 : 0;
+    s_q[tid] = q[h * 128 + tid];
+    __syncthreads();
+    const float4 qv = reinterpret_cast<const float4*>(s_q)[lane];
+    float mx = -1e30f;
+    for (int i = wid; i < n + n_own; i += 4) {
+        float4 kv;
+        if (i < n) {
+            const uint2 p = __ldg(reinterpret_cast<const uint2*>(k_ring + ((size_t)((first + i) & (cap - 1)) * 8 + kh) * 128) + lane);
+            kv = make_float4(h2f(p.x & 0xFFFFu), h2f(p.x >> 16), h2f(p.y & 0xFFFFu), h2f(p.y >> 16));
+        } else kv = reinterpret_cast<const float4*>(own_k + ((i - n) * 8 + kh) * 128)[lane];
+        float d = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+        #pragma unroll
+        for (int m = 16; m >= 1; m >>= 1) d += __shfl_xor_sync(0xFFFFFFFFu, d, m);
+        d *= 0.08838834764831845f;
+        if (lane == 0) s_p[i] = d;
+        mx = fmaxf(mx, d);
+    }
+    if (lane == 0) s_red[wid] = mx;
+    __syncthreads();
+    mx = fmaxf(fmaxf(s_red[0], s_red[1]), fmaxf(s_red[2], s_red[3]));
+    __syncthreads();
+    float ls = 0.0f;
+    for (int i = tid; i < n + n_own; i += 128) { const float e = expf(s_p[i] - mx); s_p[i] = e; ls += e; }
+    ls = block_sum(ls, s_red);
+    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i = wid; i < n + n_own; i += 4) {
+        const float w = s_p[i]; float4 vv;
+        if (i < n) {
+            const uint2 p = __ldg(reinterpret_cast<const uint2*>(v_ring + ((size_t)((first + i) & (cap - 1)) * 8 + kh) * 128) + lane);
+            vv = make_float4(h2f(p.x & 0xFFFFu), h2f(p.x >> 16), h2f(p.y & 0xFFFFu), h2f(p.y >> 16));
+        } else vv = reinterpret_cast<const float4*>(own_v + ((i - n) * 8 + kh) * 128)[lane];
+        a.x += w * vv.x; a.y += w * vv.y; a.z += w * vv.z; a.w += w * vv.w;
+    }
+    reinterpret_cast<float4*>(s_a[wid])[lane] = a;
+    __syncthreads();
+    part[(h * 8 + sp) * 128 + tid] = s_a[0][tid] + s_a[1][tid] + s_a[2][tid] + s_a[3][tid];
+    if (tid == 0) { part_ml[(h * 8 + sp) * 2] = mx; part_ml[(h * 8 + sp) * 2 + 1] = ls; }
+}
+// Grid 24, Block 128.
+extern "C" __global__ void n2d_attn_merge(const float* __restrict__ part, const float* __restrict__ part_ml, float* __restrict__ out, int splits) {
+    const int h = blockIdx.x, tid = threadIdx.x;
+    float mx = -1e30f, l = 0.0f, v = 0.0f;
+    for (int s = 0; s < splits; ++s) mx = fmaxf(mx, part_ml[(h * 8 + s) * 2]);
+    for (int s = 0; s < splits; ++s) {
+        const float ls = part_ml[(h * 8 + s) * 2 + 1];
+        if (ls <= 0.0f) continue;
+        const float r = expf(part_ml[(h * 8 + s) * 2] - mx);
+        l += ls * r; v += part[(h * 8 + s) * 128 + tid] * r;
+    }
+    out[h * 128 + tid] = v / l;
+}
+// g = silu(g) * u over 9216. Grid 36, Block 256.
+extern "C" __global__ void n2d_swiglu(float* __restrict__ g, const float* __restrict__ u) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    g[c] = g[c] / (1.0f + expf(-g[c])) * u[c];
+}
+// Best token and its probability. Logits outside the draft vocabulary are -1e30; the rest are soft-capped to +-30.
+extern "C" __global__ void n2d_top1(const float* __restrict__ logits, float* __restrict__ part, int vocab) {     // Grid 256, Block 256
+    __shared__ float s_v[8], s_red[8]; __shared__ int s_i[8];
+    const int tid = threadIdx.x, lane = tid & 31;
+    float bv = -1e30f, sum = 0.0f; int bi = 0;
+    for (int i = blockIdx.x * 256 + tid; i < vocab; i += 65536) { const float v = logits[i]; if (v > -1e29f) sum += expf(v); if (v > bv) { bv = v; bi = i; } }
+    #pragma unroll
+    for (int m = 16; m >= 1; m >>= 1) { const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, m); const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, m); if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; } }
+    if (lane == 0) { s_v[tid >> 5] = bv; s_i[tid >> 5] = bi; }
+    sum = block_sum(sum, s_red);
+    if (tid == 0) {
+        for (int w = 1; w < 8; ++w) if (s_v[w] > bv || (s_v[w] == bv && s_i[w] < bi)) { bv = s_v[w]; bi = s_i[w]; }
+        part[blockIdx.x * 3] = bv; part[blockIdx.x * 3 + 1] = sum; reinterpret_cast<int*>(part)[blockIdx.x * 3 + 2] = bi;
+    }
+}
+extern "C" __global__ void n2d_top1_merge(const float* __restrict__ part, float* __restrict__ out) {             // Grid 1, Block 32: { p, id }
+    if (threadIdx.x) return;
+    float bv = -1e30f, sum = 0.0f; int bi = 0;
+    for (int b = 0; b < 256; ++b) {
+        const float v = part[b * 3]; const int i = reinterpret_cast<const int*>(part)[b * 3 + 2];
+        sum += part[b * 3 + 1]; if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    out[0] = expf(bv) / sum; reinterpret_cast<int*>(out)[1] = bi;
+}

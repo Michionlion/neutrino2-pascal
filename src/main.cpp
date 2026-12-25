@@ -73,6 +73,8 @@ static void print_help() {
         "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4, 4096 for fp16)\n"
         "  --kv-vram-ctx <N>      Keep the long-range KV cache of the first N tokens in VRAM and stream the rest from RAM\n"
         "                         (default: as many as fit; 0 = all). Shorter contexts run at full speed.\n"
+        "  --draft <path>         Speculative decoding with Neutrino-2-Draft (neutrino-2-draft-mac-v4.weights).\n"
+        "                         Same output, faster; takes ~190 MiB of VRAM\n"
         "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-256 (default: 256, less if VRAM is tight)\n"
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
         "  --device <idx>         CUDA GPU index (default: 0)\n"
@@ -99,21 +101,17 @@ static void stream_generate(Neutrino2Engine& eng, Neutrino2Tokenizer& tok,
                             bool reuse_prefix,
                             std::string& out_answer, std::string& out_reasoning,
                             double& out_ttft_ms, double& out_tps, int& out_ntoks) {
-    std::vector<float> logits(Neutrino2Engine::VOCAB);
     std::mt19937 rng((uint32_t)std::chrono::steady_clock::now().time_since_epoch().count());
 
     auto t0 = std::chrono::steady_clock::now();
     size_t reused = 0;
-    uint32_t cur_tok = eng.prefill(prompt_ids, (temp > 1e-4f) ? logits.data() : nullptr, reuse_prefix, &reused);
-    if (temp > 1e-4f) {
-        cur_tok = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, {}, 1.0f, rng);
-    }
+    TokenDecoder dec(eng, temp, top_p, top_k, rng, Neutrino2Tokenizer::EOS_ID);
+    uint32_t cur_tok = dec.start(prompt_ids, reuse_prefix, &reused);
     auto t_first = std::chrono::steady_clock::now();
     out_ttft_ms = std::chrono::duration<double, std::milli>(t_first - t0).count();
 
     bool in_thinking = false;
     bool printed_think_hdr = false;
-    std::vector<uint32_t> recent;
     out_answer.clear();
     out_reasoning.clear();
     out_ntoks = 0;
@@ -137,16 +135,8 @@ static void stream_generate(Neutrino2Engine& eng, Neutrino2Tokenizer& tok,
             fflush(stdout);
         }
 
-        if (eng.pos + 1 >= eng.max_seq) break;
-        recent.push_back(cur_tok);
-        if (recent.size() > 64) recent.erase(recent.begin());
-
-        if (temp > 1e-4f) {
-            eng.forward_1tok(cur_tok, true, logits.data());
-            cur_tok = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, recent, 1.05f, rng);
-        } else {
-            cur_tok = eng.forward_1tok(cur_tok, true, nullptr);
-        }
+        if (eng.pos + 1 >= eng.max_seq && dec.pending() == 0) break;
+        cur_tok = dec.next(cur_tok, max_tokens - step - 1);
         out_ntoks++;
     }
     if (in_thinking) printf("\x1b[0m");
@@ -226,7 +216,7 @@ int main(int argc, char** argv) {
     try {
         std::string mode = "serve";
         std::string weights_path, tok_path, single_prompt, encode_text;
-        std::string kv_str = "q8";
+        std::string kv_str = "q8", draft_path;
         std::string effort = "medium";
         int ctx = 0;
         int prefill_chunk = 256, kv_vram_rows = -1;
@@ -253,6 +243,7 @@ int main(int argc, char** argv) {
             else if (a == "--weights" && i + 1 < argc) weights_path = argv[++i];
             else if (a == "--tokenizer" && i + 1 < argc) tok_path = argv[++i];
             else if (a == "--kv" && i + 1 < argc) kv_str = argv[++i];
+            else if (a == "--draft" && i + 1 < argc) draft_path = argv[++i];
             else if (a == "--ctx" && i + 1 < argc) ctx = atoi(argv[++i]);
             else if (a == "--kv-vram-ctx" && i + 1 < argc) kv_vram_rows = atoi(argv[++i]);
             else if (a == "--prefill-chunk" && i + 1 < argc) prefill_chunk = std::max(1, atoi(argv[++i]));
@@ -355,6 +346,7 @@ int main(int argc, char** argv) {
         eng.use_cuda_graphs = !no_graph;
         eng.prefill_chunk = prefill_chunk;
         eng.kv_vram_rows = kv_vram_rows;
+        if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::DRAFT_RESERVE;
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -362,6 +354,7 @@ int main(int argc, char** argv) {
                load_s, eng.gpu.vram_peak / 1048576.0,
                (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "ON" : "OFF");
 
+        if (!draft_path.empty()) eng.load_drafter(draft_path);
         eng.warm_up();
         size_t free_vram = 0, total_vram = 0;
         eng.gpu.cu.check(eng.gpu.cu.cuMemGetInfo_v2(&free_vram, &total_vram), "cuMemGetInfo");

@@ -543,19 +543,17 @@ struct HttpServer {
         };
 
         // ---- Generate ----
-        std::vector<float> logits(Neutrino2Engine::VOCAB);
         uint64_t seed = (uint64_t)std::chrono::steady_clock::now().time_since_epoch().count();
         if (const json::Value* sd = req.find("seed"); sd && sd->is_number()) seed = (uint64_t)sd->num();
         std::mt19937 rng((uint32_t)seed);
 
         auto t0 = std::chrono::steady_clock::now();
         size_t reused_toks = 0;
-        uint32_t cur_tok = eng.prefill(prompt_ids, (temp > 1e-4f) ? logits.data() : nullptr, true, &reused_toks);
-        if (temp > 1e-4f) cur_tok = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, {}, 1.0f, rng);
+        TokenDecoder dec(eng, temp, top_p, top_k, rng, Neutrino2Tokenizer::EOS_ID);
+        uint32_t cur_tok = dec.start(prompt_ids, true, &reused_toks);
         auto t_first = std::chrono::steady_clock::now();
         double ttft_ms = std::chrono::duration<double, std::milli>(t_first - t0).count();
 
-        std::vector<uint32_t> recent;
         int generated = 0, dec_toks = 0;
         const char* finish = "length";
         auto t_dec0 = std::chrono::steady_clock::now();
@@ -568,16 +566,9 @@ struct HttpServer {
             if (!parallel_tool_calls && !calls.empty()) { finish = "stop"; break; }
             if ((generated & 15) == 0 && peer_closed(cs)) client_gone = true;
             if (client_gone) break;
-            if (generated >= max_tokens || eng.pos + 1 >= eng.max_seq) break;
+            if (generated >= max_tokens || (eng.pos + 1 >= eng.max_seq && dec.pending() == 0)) break;
 
-            recent.push_back(cur_tok);
-            if (recent.size() > 64) recent.erase(recent.begin());
-            if (temp > 1e-4f) {
-                eng.forward_1tok(cur_tok, true, logits.data());
-                cur_tok = Neutrino2Engine::sample_logits(logits, temp, top_p, top_k, recent, 1.05f, rng);
-            } else {
-                cur_tok = eng.forward_1tok(cur_tok, true, nullptr);
-            }
+            cur_tok = dec.next(cur_tok, max_tokens - generated);
             dec_toks++;
         }
         parser.finish();
