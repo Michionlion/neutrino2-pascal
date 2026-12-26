@@ -25,20 +25,48 @@ namespace n2_launch {
 #if !defined(__CUDACC__) && !defined(__HIP__)
 constexpr const char* Edition = BLACKWELL ? "Blackwell" : POLARIS ? "Polaris" : "Pascal";
 #endif
+// One 128-thread group for each 64-key split of a short Q8 prefix.
+constexpr int GqaDirectKeys = 256;
 // Four wavefronts on Polaris halve the number of live prompt heads per lane.
 constexpr int GqaPromptThreads = POLARIS ? 256 : 128;
 // Eight 32-lane groups per block project 64 gate rows.
-constexpr int MSG_GATE_ROWS = POLARIS ? 1 : 2;
+constexpr int MSG_GATE_ROWS = POLARIS || BLACKWELL ? 1 : 2;
+constexpr int MsgApplyThreads = POLARIS ? 128 : 256;
+// One-token norm + rotation + projection: blocks for the rotation, then blocks for the router or the EoRA rows.
+constexpr int NormProjectBlocks = 16;
 // At most eight verification tokens select eight experts each. Splitting
 // their runs into pairs on Polaris needs at most 64 segment descriptors.
 constexpr int SmallMoE = POLARIS ? 2 : 8;
-constexpr int GateUpTiles = POLARIS ? 1 : 2;  // 32-row tiles per block in the fused decode kernel
+constexpr int MoETokens = POLARIS ? 16 : 32, MoEMid = POLARIS ? 8 : 20;
+// Packed sub-block rows. The nine split flags need two rows at eight tokens per row.
+constexpr int MoEFlags = 576 / 2, MoEScales = MoEFlags + 2, MoEPack = MoEScales + 1;
+// Polaris handles two 32-row tiles in parallel, Pascal in series and Blackwell one at a time.
+constexpr int GateUpThreads = POLARIS ? 256 : 128, GateUpTiles = BLACKWELL ? 1 : 2;
+constexpr int GateUpBlocks = 72 / GateUpTiles;
+// Interleave expert slots after each run of adjacent gate-up blocks.
+constexpr int GateUpRun = POLARIS ? 4 : GateUpBlocks;
+static_assert(GateUpBlocks % GateUpRun == 0);
 constexpr int DenseWarps = POLARIS ? 2 : 4, DenseThreads = DenseWarps * 32;
-constexpr int DenseRows = 3;
-constexpr int QTokens = POLARIS ? 4 : 8, OTokens = POLARIS ? 4 : 10;
-constexpr int KV4Rows = POLARIS ? 2 : 4, KV5Rows = 2;
-constexpr int KV4Tokens = POLARIS ? 4 : 7, KV5Tokens = POLARIS ? 4 : 13;
-constexpr int QRows = POLARIS ? 1 : 2, QWarps = POLARIS ? 6 : 2;
-constexpr int ORows = POLARIS ? 1 : 2;
+// SM120 trades a fourth resident block for enough registers to accumulate
+// complete rows. The smaller row tiles also expose more blocks on short prompts.
+constexpr int DenseMinBlocks = BLACKWELL ? 3 : 4;
+constexpr int DenseRows = BLACKWELL ? 2 : 3;
+constexpr int WideQKV = 64, WideO = POLARIS ? 64 : 32;
+constexpr int QTokens = POLARIS ? 4 : BLACKWELL ? 16 : 8, OTokens = POLARIS ? 4 : 10;
+constexpr int KV4Rows = POLARIS || BLACKWELL ? 2 : 4, KV5Rows = BLACKWELL ? 1 : 2;
+constexpr int KV4Tokens = POLARIS ? 4 : BLACKWELL ? 12 : 7, KV5Tokens = POLARIS ? 4 : BLACKWELL ? 20 : 13;
+// One warp per 384-column group. The original 36 output tiles and 136
+// two-warp QKV blocks leave most of a 70-SM GPU idle during decode.
+constexpr bool SplitQKV = POLARIS || BLACKWELL;
+constexpr int QWarps = SplitQKV ? 6 : 2;
+// On Polaris, reuse each input tile for 64 output rows in larger batches.
+#if defined(__CUDACC__) || defined(__HIP__)
+__device__
+#endif
+constexpr int q_rows(int tokens) { return !SplitQKV || (POLARIS && tokens >= 5) ? 2 : 1; }
+constexpr int ORows = SplitQKV ? 1 : 2;
+constexpr int ODecodeWarps = BLACKWELL ? 24 : 8;
+constexpr int HeadTokens = POLARIS ? 4 : 8;
+constexpr int HeadTiles = POLARIS ? 4 : 8, HeadTiles8 = POLARIS ? 4 : 16;
 constexpr int DraftRows = POLARIS ? 1 : 2, DraftWarps = POLARIS ? 8 : 4;
 }

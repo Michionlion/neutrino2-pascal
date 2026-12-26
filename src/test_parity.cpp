@@ -43,6 +43,70 @@ static void dump_logits(const std::string& path, const std::vector<float>& logit
     }
 }
 
+static void check_sampling(Neutrino2Engine& eng) {
+    auto& cu = eng.gpu.cu;
+    const uint32_t best = 0;
+    std::vector<float> scores(eng.VOCAB, -30.0f), fallback(eng.VOCAB);
+    auto upload = [&] {
+        const CUstream st = eng.gpu.stream;
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.logits, scores.data(), scores.size() * sizeof(float), st), "test logits");
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.id, &best, sizeof(best), st), "test argmax");
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.val, scores.data(), sizeof(float), st), "test maximum");
+        eng.gpu.wait(st, "test upload");  // The CPU reference can modify scores in place.
+    };
+
+    // Token 0 ties token 1 after the penalty. Approximate division can break this tie.
+    scores[0] = 4.03125f;
+    scores[1] = scores[0] / 1.1f;
+    upload();
+    std::mt19937 ref(0), actual_rng(0);
+    const uint32_t want = sampler::sample(scores, 1.0f, 0.95f, 1, {0}, 1.1f, ref);
+    const uint32_t got = eng.sample_head_gpu(1.0f, 0.95f, 1, {0}, 1.1f, actual_rng, fallback);
+    if (got != want || actual_rng != ref) throw std::runtime_error("repetition penalty changed the tie break");
+
+    // The top 64 stay the same while extra low logits force a CPU handoff.
+    // A different sum order can move the first cumulative probability just below 0.5.
+    scores[0] = scores[1] = 0.0f;
+    std::fill(scores.begin() + 2, scores.begin() + 64, -16.75f);
+    for (int n : {64, 4096, 4097}) {
+        std::fill(scores.begin() + 64, scores.begin() + n, -17.0f);
+        upload();
+        for (float p : {0.5f, 0.95f}) {
+            std::mt19937 cpu(0), gpu(0);
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t expected = sampler::sample(scores, 1.0f, p, 64, {}, 1.0f, cpu);
+                const uint32_t actual = eng.sample_head_gpu(1.0f, p, 64, {}, 1.0f, gpu, fallback);
+                if (actual != expected || gpu != cpu)
+                    throw std::runtime_error("different token or RNG state at " + std::to_string(n) + " sampling candidates");
+            }
+        }
+    }
+    printf("[compare] same tokens and RNG state at 64, 4096 and 4097 sampling candidates\n");
+}
+
+// Like the CPU sampler, return token 0 and leave the RNG alone when a row has no finite score.
+// The model's head cannot write such a row, not even from a broken hidden state, so this one is made up.
+static void check_empty_row(Neutrino2Engine& eng) {
+    auto& cu = eng.gpu.cu;
+    const CUstream st = eng.gpu.stream;
+    const uint32_t best = 0;
+    const float best_val = -1e30f;          // where n2_argmax_stage1 starts
+    std::vector<float> fallback(eng.VOCAB);
+    for (float score : {-INFINITY, NAN}) for (int n_recent : {0, 1}) {     // penalizing token 0 looks for the maximum again
+        std::vector<float> scores(eng.VOCAB, score);
+        const std::vector<uint32_t> recent(n_recent, best);
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.logits, scores.data(), scores.size() * sizeof(float), st), "test logits");
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.id, &best, sizeof(best), st), "test argmax");
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.val, &best_val, sizeof(best_val), st), "test maximum");
+        eng.gpu.wait(st, "test upload");    // The CPU reference can modify scores in place.
+        std::mt19937 cpu(0), gpu(0);
+        const uint32_t expected = sampler::sample(scores, 0.6f, 0.95f, 64, recent, 1.05f, cpu);
+        const uint32_t actual = eng.sample_head_gpu(0.6f, 0.95f, 64, recent, 1.05f, gpu, fallback);
+        if (actual != expected || gpu != cpu) throw std::runtime_error("different token or RNG state without a finite score");
+    }
+    printf("[compare] same token and RNG state without a finite score\n");
+}
+
 int main(int argc, char** argv) {
     try {
 #ifdef _WIN32
@@ -121,30 +185,44 @@ int main(int argc, char** argv) {
             // Exercise at least one full batch and a tail for the documented comparison.
             prompt.resize(*std::max_element(chunks.begin(), chunks.end()) + 17, 3575);
         }
-        if (compare && prompt.size() < 2) throw std::runtime_error("--compare requires at least two prompt tokens");
-        const int profile_steps = do_profile && !compare ? 4 + 32 + 5 : 0;
+        if (compare && (prompt.size() < 2 || prompt.size() < *std::max_element(chunks.begin(), chunks.end())))
+            throw std::runtime_error("--compare needs at least two prompt tokens and one full batch of each requested width");
+        constexpr int timed_steps = 5;
+        const int profile_steps = do_profile && !compare ? 4 + 32 + timed_steps : 0;
         if (n_steps < 1 || ctx < 1 || prompt.size() + n_steps - 1 + profile_steps > (size_t)ctx)
             throw std::runtime_error("check --steps and --ctx against prompt size");
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
         eng.kv_vram_rows = kv_rows;
-        eng.prefill_chunk = (int)*std::max_element(chunks.begin(), chunks.end());
+        eng.max_chunk = eng.prefill_chunk = (int)*std::max_element(chunks.begin(), chunks.end());
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights, ctx, kv, cap_mib, 0, false);
         if (*std::max_element(chunks.begin(), chunks.end()) > (uint32_t)std::max(eng.chunk_cap, 1))
             throw std::runtime_error("requested --chunk exceeds the allocated capacity, check --cap and --ctx");
         if (compare) {
             // Token-by-token prefill vs chunked prefill: logits after the prompt and the greedy continuation.
-            std::vector<size_t> widths;
+            // Use the exact width here. The serving scheduler can borrow
+            // offload buffers, align starts, or split a 9..16 token batch.
+            auto read = [&](size_t width, float* logits) {
+                uint32_t t = 0;
+                for (size_t i = 0; i < prompt.size(); i += width) {
+                    const int n = (int)std::min(width, prompt.size() - i);
+                    const bool last = i + n == prompt.size();
+                    float* out = last ? logits : nullptr;
+                    t = width == 1 ? eng.forward_1tok(prompt[i], last, out)
+                                   : eng.forward_chunk(prompt.data() + i, n, last, out, (int)prompt.size());
+                }
+                return t;
+            };
             auto run = [&](int ch, std::vector<float>& lg, std::vector<uint32_t>& gen, double& ms) {
-                eng.prefill_chunk = ch;
                 eng.reset_cache();
-                widths.clear();
-                ReadHooks hooks;
-                size_t start = 0;
-                hooks.progress = [&](size_t end, double) { widths.push_back(end - start); start = end; };
+                // A skipped write must not inherit a correct row from the reference.
+                const unsigned char value = ch == 1 ? 0 : 0xff;
+                eng.fill_kv(value);
+                if (eng.tail.on()) memset(eng.tail.host, value, eng.tail.host_bytes());
+                eng.gpu.cu.check(eng.gpu.cu.cuStreamSynchronize(eng.gpu.stream), "initialize comparison");
                 auto ta = std::chrono::steady_clock::now();
-                uint32_t t = eng.prefill(prompt, lg.data(), false, nullptr, hooks);
+                uint32_t t = read(ch, lg.data());
                 ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count();
                 gen.assign(1, t);
                 for (int s = 1; s < n_steps; ++s) { t = eng.forward_1tok(t, true, nullptr); gen.push_back(t); }
@@ -153,19 +231,13 @@ int main(int argc, char** argv) {
             std::vector<uint32_t> g_ref, g_chk;
             double ms_ref = 0, ms_chk = 0;
             run(1, l_ref, g_ref, ms_ref);
-            const std::vector<uint32_t> full = prompt;
             bool ok = true;
             for (uint32_t chunk : chunks) {
-                prompt.assign(full.begin(), full.begin() + std::min<size_t>(full.size(), chunk));
-                run((int)chunk, l_chk, g_chk, ms_chk);  // warm-up: first-use kernel overheads
-                prompt = full;
+                eng.reset_cache();
+                if (chunk > 1) eng.forward_chunk(prompt.data(), (int)chunk, true);   // warm up this width
                 run((int)chunk, l_chk, g_chk, ms_chk);
-                printf("[compare] actual batches:");
-                for (size_t i = 0, end; i < widths.size(); i = end) {
-                    end = i + 1;
-                    while (end < widths.size() && widths[end] == widths[i]) ++end;
-                    printf(" %zux%zu", end - i, widths[i]);
-                }
+                printf("[compare] actual batches: %zux%u", prompt.size() / chunk, chunk);
+                if (prompt.size() % chunk) printf(" 1x%zu", prompt.size() % chunk);
                 printf("\n");
                 double maxd = 0.0, maxv = 0.0;
                 size_t arg_r = 0, arg_c = 0;
@@ -191,7 +263,7 @@ int main(int argc, char** argv) {
                 eng.gpu.cu.cuEventCreate(&sp.ev_b, CU_EVENT_DEFAULT);
                 eng.reset_cache();
                 eng.prof = &sp;
-                eng.prefill(prompt, l_chk.data());
+                read(chunk, l_chk.data());
                 eng.prof = nullptr;
                 eng.gpu.cu.cuEventDestroy_v2(sp.ev_a);
                 eng.gpu.cu.cuEventDestroy_v2(sp.ev_b);
@@ -202,6 +274,8 @@ int main(int argc, char** argv) {
                     if (sp.launches[b]) printf(" %s %.2f", Neutrino2Engine::StageProfile::NAMES[b], sp.ms[b] / prompt.size());
                 printf("\n");
             }
+            check_sampling(eng);
+            check_empty_row(eng);
             printf("[compare] %s\n", ok ? "PASS" : "FAIL");
             return ok ? 0 : 1;
         }
@@ -258,7 +332,7 @@ int main(int argc, char** argv) {
             eng.gpu.cu.cuEventCreate(&sp.ev_a, CU_EVENT_DEFAULT);
             eng.gpu.cu.cuEventCreate(&sp.ev_b, CU_EVENT_DEFAULT);
             eng.prof = &sp;
-            for (int i = 0; i < 5; ++i) tok = eng.forward_1tok(tok, true, nullptr);
+            for (int i = 0; i < timed_steps; ++i) tok = eng.forward_1tok(tok, true, nullptr);
             eng.prof = nullptr;
             eng.gpu.cu.cuEventDestroy_v2(sp.ev_a);
             eng.gpu.cu.cuEventDestroy_v2(sp.ev_b);
@@ -266,17 +340,17 @@ int main(int argc, char** argv) {
             double gpu_sum = 0.0;
             int tot_l = 0;
             for (int b = 0; b < Neutrino2Engine::StageProfile::N; ++b) {
-                gpu_sum += sp.ms[b] / sp.steps;
-                tot_l += sp.launches[b] / sp.steps;
+                gpu_sum += sp.ms[b] / timed_steps;
+                tot_l += sp.launches[b];
             }
-            printf("\n[profile] Wall=%.2f ms/tok (%.1f tok/s) | Pure GPU sum=%.2f ms/tok | WDDM/Launch gap=%.2f ms/tok (%d launches/tok)\n",
-                   wall_ms, 1000.0 / wall_ms, gpu_sum, wall_ms - gpu_sum, tot_l);
+            printf("\n[profile] Wall=%.2f ms/tok (%.1f tok/s) | Individually synchronized kernels=%.2f ms/tok (%.1f launches/tok)\n",
+                   wall_ms, 1000.0 / wall_ms, gpu_sum, (double)tot_l / timed_steps);
             for (int b = 0; b < Neutrino2Engine::StageProfile::N; ++b) {
-                double m = sp.ms[b] / sp.steps;
-                int nl = sp.launches[b] / sp.steps;
+                double m = sp.ms[b] / timed_steps;
+                double nl = (double)sp.launches[b] / timed_steps;
                 if (nl > 0) {
-                    printf("  %-14s : %6.3f ms (%5.1f%%)  [%3d launches, %5.1f us/launch]\n",
-                           Neutrino2Engine::StageProfile::NAMES[b], m, 100.0 * m / gpu_sum, nl, m * 1000.0 / nl);
+                    printf("  %-14s : %6.3f ms (%5.1f%%)  [%5.1f launches, %5.1f us/launch]\n",
+                           Neutrino2Engine::StageProfile::NAMES[b], m, gpu_sum ? 100.0 * m / gpu_sum : 0, nl, m * 1000.0 / nl);
                 }
             }
         }

@@ -14,10 +14,13 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #include <cerrno>
@@ -53,6 +56,7 @@ struct StateStore {
         std::vector<Section> sections;
         Prefix prefix() const { return { tokens, sections }; }
         std::filesystem::file_time_type used;     // file mtime = last use
+        std::optional<uint64_t> reply_key;        // in-memory scheduling hint only, never part of the header
         const Section* find(uint32_t kind, uint32_t index) const {
             for (const auto& s : sections) if (s.kind == kind && s.index == index) return &s;
             return nullptr;
@@ -66,6 +70,7 @@ struct StateStore {
     std::function<bool(const Entry&)> favoured;   // these stay as if they had been used FAVOUR later than they were
     static constexpr auto FAVOUR = std::chrono::hours(72);
     EntryPtr in_use;                              // about to be loaded: never deleted to make room
+    std::function<uint64_t(uint64_t)> reserve;    // set by CacheTotal: asks for so many bytes in all, returns how many we may have
 
     StateStore(const std::string& dir, uint64_t fingerprint, uint64_t max_bytes,
                std::function<bool(const Entry&)> prefer = {})
@@ -85,23 +90,40 @@ struct StateStore {
         if (File f; !f.open_write(probe)) throw std::runtime_error("cache directory is not writable: " + dir_);
         fs::remove(probe, ec);
 
+        scan();
+        make_room(0, nullptr);
+    }
+
+    // What another layout left in an existing directory. Nothing is created, only invalid and abandoned files are deleted.
+    StateStore(const std::string& dir, const StateStore& like) : favoured(like.favoured), dir_(dir), fp_(like.fp_), max_bytes_(0) {
+        std::error_code ec;
+        std::filesystem::directory_iterator(dir_, ec);
+        if (ec) fprintf(stderr, "[cache] cannot read %s, so its files do not count: %s\n", dir_.c_str(), ec.message().c_str());
+        else scan();
+    }
+
+private:
+    void scan() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
         const auto stale = fs::file_time_type::clock::now() - std::chrono::hours(1);
         std::vector<std::string> rows;
         for (const auto& de : fs::directory_iterator(dir_, ec)) {
             if (de.is_symlink(ec) || !de.is_regular_file(ec)) continue;
-            const std::string name = de.path().filename().string();
+            const std::string type = type_of(de.path());
+            if (type.empty()) continue;
             const std::string full = de.path().string();
-            if (name.ends_with(".n2state.part") || name.ends_with(".n2rows.part")) {
+            if (type == ".n2state.part" || type == ".reply.n2state.part" || type == ".n2rows.part") {
                 fs::remove(full, ec);             // interrupted before rename
                 continue;
             }
-            if (name.ends_with(".n2state.tmp")) {
+            if (type == ".n2state.tmp") {
                 const auto mt = de.last_write_time(ec);
                 if (!ec && mt < stale) fs::remove(full, ec);
                 continue;
             }
-            if (name.ends_with(".n2rows")) { rows.push_back(name); continue; }
-            if (!name.ends_with(".n2state")) continue;
+            if (type == ".n2rows") { rows.push_back(de.path().filename().string()); continue; }
+            if (type != ".n2state" && type != ".reply.n2state") continue;
             const uint64_t fsz = de.file_size(ec);
             if (ec) continue;
             const auto mt = de.last_write_time(ec);
@@ -121,13 +143,13 @@ struct StateStore {
         }
         for (const auto& name : rows) {
             unsigned long long id = 0;
-            if (sscanf(name.c_str(), "%16llx", &id) == 1 && name == hex(id) + ".n2rows" && !refs_.count(id))
+            if (sscanf(name.c_str(), "%16llx", &id) == 1 && !refs_.count(id))
                 fs::remove(dir_ + "/" + name, ec);
         }
         std::sort(entries.begin(), entries.end(), [](const EntryPtr& a, const EntryPtr& b) { return a->used > b->used; });
-        make_room(0, nullptr);
     }
 
+public:
     std::string row_path(uint64_t id) const { return dir_ + "/" + hex(id) + ".n2rows"; }
 
     // Even a fork in the middle of a block can share its beginning.
@@ -178,7 +200,15 @@ struct StateStore {
             StateStore& store; std::vector<Section>& sections;
             ~Guard() { store.release(sections); }
         } guard{ *this, sections };
-        if (!make_room(size + added, replace)) return nullptr;
+        if (!make_room(size + added, replace)) {
+            uint64_t whole = size;
+            for (const auto& s : sections) if (s.kind == ROWS) whole += s.bytes;
+            // Long chats fail again at every save, so say it once per slot.
+            if (!std::exchange(told_, true))
+                fprintf(stderr, "[cache] no room to save %zu tokens (%.0f MiB, the limit is %.0f MiB per slot). "
+                                "Raise --cache-size to keep such chats over a restart\n", tokens.size(), whole / 1048576.0, max_bytes_ / 1048576.0);
+            return nullptr;
+        }
         std::error_code ec;
         const std::string path = replace ? replace->path : dir_ + "/" + hex(random_id()) + (unfinished ? ".reply.n2state" : ".n2state");
         if (!replace && fs::exists(path, ec)) return nullptr;
@@ -285,13 +315,14 @@ struct StateStore {
         forget(e);
     }
 
+    // States and rows, without links and files with other names.
     uint64_t total_bytes() const {
         namespace fs = std::filesystem;
         uint64_t sum = 0;
         std::error_code ec;
         for (const auto& de : fs::directory_iterator(dir_, ec)) {
-            const auto ext = de.path().extension();
-            if (!de.is_regular_file(ec) || (ext != ".n2state" && ext != ".n2rows")) continue;
+            const auto type = type_of(de.path());
+            if ((type != ".n2state" && type != ".reply.n2state" && type != ".n2rows") || de.is_symlink(ec) || !de.is_regular_file(ec)) continue;
             const uint64_t sz = de.file_size(ec);
             if (!ec) sum += sz;
         }
@@ -401,6 +432,16 @@ private:
     static std::string hex(uint64_t id) {
         char b[17]; snprintf(b, sizeof(b), "%016llx", (unsigned long long)id); return b;
     }
+    // What follows the 16 hex digits in a name of ours, or nothing: other files are left alone.
+    static std::string type_of(const std::filesystem::path& p) {
+        const auto file = p.filename();
+        std::string name;
+        for (const auto c : file.native()) {      // string() can throw for a foreign name on Windows
+            if ((unsigned)c > 126) return "";
+            name += (char)c;
+        }
+        return name.find_first_not_of("0123456789abcdef") == 16 ? name.substr(16) : "";
+    }
     static std::vector<uint8_t> build_header(uint64_t fp, uint64_t fsz, const std::vector<uint32_t>& tok, const std::vector<Section>& sec) {
         std::vector<uint8_t> out(40 + 4 * tok.size() + 32 * sec.size());
         uint8_t* p = out.data();
@@ -455,32 +496,121 @@ private:
         if (std::erase(entries, e) || std::erase(others_, e)) release(e->sections);
     }
 
-    // Plan eviction first. Keep everything if the new state cannot fit beside the protected ones.
-    bool make_room(uint64_t need, const EntryPtr& replace) {
-        if (need > max_bytes_) return false;
-        uint64_t cur = total_bytes(), limit = max_bytes_ - need;
-        if (cur <= limit) return true;
-        using Time = std::filesystem::file_time_type;
+    // Least recently used first.
+    using Time = std::filesystem::file_time_type;
+    std::vector<std::pair<Time, EntryPtr>> by_age(const EntryPtr& replace = {}) const {
         std::vector<std::pair<Time, EntryPtr>> all;
         for (const auto& e : entries) if (e != in_use && e != replace)
             all.emplace_back(e->used + (favoured && favoured(*e) ? FAVOUR : FAVOUR * 0), e);
         for (const auto& e : others_) all.emplace_back(e->used, e);
         std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        auto refs = refs_;
-        size_t n = 0;
-        while (cur > limit && n < all.size()) {
-            const auto& e = all[n++].second;
-            cur -= std::min(cur, e->bytes);
-            for (const auto& s : e->sections) if (s.kind == ROWS && !--refs.at(s.offset))
-                cur -= std::min(cur, s.bytes);
-        }
-        if (cur > limit) return false;
-        for (size_t i = 0; i < n; ++i) remove(all[i].second);
-        return total_bytes() <= limit;           // a file may have resisted deletion
+        return all;
     }
 
+    // Plan eviction first. Keep everything if the new state cannot fit beside the protected ones.
+    bool make_room(uint64_t need, const EntryPtr& replace) {
+        if (need > max_bytes_) return false;
+        const uint64_t before = total_bytes();
+        uint64_t cur = before, limit = max_bytes_ - need;
+        if (cur <= limit && !reserve) return true;
+        const auto all = by_age(replace);
+        auto refs = refs_;
+        size_t n = 0;
+        const auto plan = [&] {
+            while (cur > limit && n < all.size()) {
+                const auto& e = all[n++].second;
+                cur -= std::min(cur, e->bytes);
+                for (const auto& s : e->sections) if (s.kind == ROWS && !--refs.at(s.offset))
+                    cur -= std::min(cur, s.bytes);
+            }
+            return cur <= limit;
+        };
+        if (!plan()) return false;
+        if (reserve) {      // less than we ask for only if files of another layout resist deletion
+            const uint64_t room = reserve(std::max(before, cur + need));
+            limit = std::min(limit, room - std::min(room, need));
+            if (room < need || !plan()) { reserve(before); return false; }
+        }
+        for (size_t i = 0; i < n; ++i) remove(all[i].second);
+        return !n || total_bytes() <= limit;     // a file may have resisted deletion
+    }
+
+    friend struct CacheTotal;
     std::string dir_;
     uint64_t fp_, max_bytes_;
+    bool told_ = false;                           // that a state had no room
     std::vector<EntryPtr> others_;
     std::unordered_map<uint64_t, size_t> refs_;
+};
+
+// Holds one limit for everything below a cache directory. Each --slots layout has directories of its own: a single slot uses
+// the cache directory itself, several use slot-0, slot-1, ... Stores in use have fixed shares, which add up to the limit at
+// most. What other layouts left stays until one of these stores needs the space, then the least recently used states go first.
+// The stores call reserve() from their slots' threads. Files are listed at startup and after deleting some, not per request.
+struct CacheTotal {
+    static constexpr int MAX_SLOTS = 8;
+    static std::string slot_dir(const std::string& root, int i) { return (std::filesystem::path(root) / ("slot-" + std::to_string(i))).string(); }
+
+    // Call once all stores of this layout are open and before they are used. It must outlive their use.
+    CacheTotal(const std::string& root, const std::vector<StateStore*>& stores, uint64_t max_bytes) : root_(root), max_bytes_(max_bytes) {
+        namespace fs = std::filesystem;
+        const int slots = (int)stores.size();
+        std::error_code ec;
+        if (slots > 1) old_.push_back(std::make_unique<StateStore>(root, *stores[0]));
+        for (int i = slots == 1 ? 0 : slots; i < MAX_SLOTS; ++i)
+            if (const auto d = slot_dir(root, i); fs::is_directory(fs::symlink_status(d, ec)))      // never follow a link
+                old_.push_back(std::make_unique<StateStore>(d, *stores[0]));
+        for (auto* s : stores) {
+            claimed_.push_back(s->total_bytes());
+            s->reserve = [this, i = claimed_.size() - 1](uint64_t want) { return reserve(i, want); };
+        }
+        count();
+        trim(left_for(max_bytes_, claimed_.size()));
+    }
+    CacheTotal(const CacheTotal&) = delete;
+
+    size_t old_states() const { size_t n = 0; for (const auto& s : old_) n += s->entries.size() + s->others_.size(); return n; }
+    uint64_t old_bytes() const { return old_bytes_; }
+
+private:
+    // max less what all stores but one have claimed
+    uint64_t left_for(uint64_t max, size_t skip) const {
+        for (size_t i = 0; i < claimed_.size(); ++i) if (i != skip) max -= std::min(max, claimed_[i]);
+        return max;
+    }
+    uint64_t reserve(size_t i, uint64_t want) {
+        std::lock_guard<std::mutex> lock(m_);
+        const uint64_t mine = left_for(max_bytes_, i);
+        trim(mine - std::min(mine, want));
+        const uint64_t room = mine - std::min(mine, old_bytes_);
+        claimed_[i] = want <= room ? want : std::max(claimed_[i], room);
+        return std::min(want, room);
+    }
+    void count() { old_bytes_ = 0; for (const auto& s : old_) old_bytes_ += s->total_bytes(); }
+    void trim(uint64_t limit) {
+        if (old_bytes_ <= limit) return;
+        struct Old { StateStore::Time used; StateStore* store; StateStore::EntryPtr e; };
+        std::vector<Old> all;
+        for (const auto& s : old_) for (auto& [used, e] : s->by_age()) all.push_back({ used, s.get(), e });
+        std::sort(all.begin(), all.end(), [](const Old& a, const Old& b) { return a.used < b.used; });
+        for (const auto& o : all) {
+            std::error_code ec;
+            std::filesystem::remove(o.e->path, ec);
+            if (ec) continue;       // it and its rows still count, and we try again when space is needed next
+            o.store->forget(o.e);
+            count();
+            if (old_bytes_ <= limit) return;
+        }
+        if (warned_) return;
+        warned_ = true;
+        fprintf(stderr, "[cache] cannot delete %.0f MiB left in %s by another --slots setting. It still counts towards --cache-size\n",
+                old_bytes_ / 1048576.0, root_.c_str());
+    }
+
+    std::mutex m_;
+    std::string root_;
+    uint64_t max_bytes_, old_bytes_ = 0;
+    std::vector<uint64_t> claimed_;                       // by the stores in use: at least what they hold
+    std::vector<std::unique_ptr<StateStore>> old_;
+    bool warned_ = false;
 };

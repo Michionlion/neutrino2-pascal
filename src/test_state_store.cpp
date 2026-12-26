@@ -104,6 +104,60 @@ static bool killed_replacement([[maybe_unused]] StateStore& s, [[maybe_unused]] 
 #endif
 }
 
+// One run of a server with this many slots. Every save goes through put(), which looks at the disk while it writes.
+struct Layout {
+    std::vector<std::unique_ptr<StateStore>> stores;
+    std::unique_ptr<CacheTotal> total;
+    std::string root;
+    uint64_t share, peak = 0;
+    bool refused_without_need = false;
+    static uint64_t disk(const std::string& root) {       // everything, partial files too, without following links
+        uint64_t sum = 0;
+        for (const auto& de : fs::recursive_directory_iterator(root, fs::directory_options::skip_permission_denied))
+            if (!de.is_symlink() && de.is_regular_file()) sum += de.file_size();
+        return sum;
+    }
+    Layout(const std::string& dir, int slots, uint64_t max_bytes) : root(dir), share(max_bytes / slots) {
+        std::vector<StateStore*> all;
+        for (int i = 0; i < slots; ++i) {
+            stores.push_back(std::make_unique<StateStore>(slots == 1 ? root : CacheTotal::slot_dir(root, i), 77, max_bytes / slots,
+                                                          [](const StateStore::Entry& e) { return e.find(3, 0) != nullptr; }));
+            all.push_back(stores.back().get());
+        }
+        total = std::make_unique<CacheTotal>(root, all, max_bytes);
+    }
+    // Rows the store already has are shared. The other files are a header of up to 4096 bytes and 4096 bytes of state.
+    StateStore::EntryPtr put(int slot, const std::vector<uint32_t>& tokens, bool shared = false, int age_min = 0, StateStore::EntryPtr replace = {}) {
+        auto& s = *stores[slot];
+        auto secs = s.shared_rows(tokens);
+        const uint32_t have = secs.empty() ? 0 : secs.back().index;
+        if (have < tokens.size()) secs.push_back({ StateStore::ROWS, (uint32_t)tokens.size(), 4096 * (tokens.size() - have) });
+        if (shared) secs.push_back({ 3, 0, 0 });
+        secs.push_back({ 1, (uint32_t)tokens.size(), 4096 });
+        auto e = s.save(tokens, secs, [&](size_t i, const StateStore::Put& write) {
+            if (!secs[i].bytes) return;
+            const auto v = make_data(secs[i].bytes, tokens.back());
+            write(v.data(), v.size());
+            peak = std::max(peak, disk(root));
+        }, replace);
+        peak = std::max(peak, disk(root));
+        // Only a state that is too large beside the one it replaces may be refused.
+        uint64_t whole = 8192 + (replace ? replace->bytes : 0);
+        for (const auto& sec : secs) if (sec.kind == StateStore::ROWS) whole += sec.bytes;
+        if (replace) for (const auto& sec : replace->sections) if (sec.kind == StateStore::ROWS) whole += sec.bytes;
+        refused_without_need |= !e && whole <= share;
+        if (e && age_min) { set_mtime_offset(e->path, -std::chrono::minutes(age_min)); e->used -= std::chrono::minutes(age_min); }
+        return e;
+    }
+    bool readable() const {     // every state still has all of its rows
+        std::vector<uint8_t> buf(65536);
+        for (const auto& s : stores) for (const auto& e : s->entries) for (const auto& sec : e->sections)
+            if (!s->load(*e, sec, buf.data(), buf.size(), [](size_t) {})) return false;
+        return true;
+    }
+    size_t states() const { size_t n = 0; for (const auto& s : stores) n += s->entries.size(); return n; }
+};
+
 int main(int argc, char** argv) {
     const uint64_t FP = 0x123456789ABCDEF0ULL;
     if (argc == 3 && std::string(argv[1]) == "--crash") {
@@ -228,6 +282,28 @@ int main(int argc, char** argv) {
         StateStore s1(d, FP, 16ULL << 20);
         check(s1.entries.empty(), "corrupt/truncated/absurd files rejected");
         check(!fs::exists(p_hdr) && !fs::exists(p_trunc) && !fs::exists(p_absurd), "invalid files deleted on open");
+    }
+
+    // Files with names of another kind, directories and links are neither counted nor deleted, whatever is in them.
+    {
+        const std::string d = root + "/foreign", away = root + "/away";
+        fs::create_directories(d); fs::create_directories(away);
+        std::vector<std::string> keep = { "notes.txt", "mine.n2state", "mine.n2rows", "mine.n2state.part", "0123456789abcdef.n2state.bak", "0123456789ABCDEF.n2state",
+                                          "0123456789abcdef0.n2state", "0123456789abcde.n2rows", "0123456789abcdef-1.n2state", "0123456789abcdef", "\xc3\xa9" "123456789abcdef.n2state" };
+        for (auto& name : keep) std::ofstream(name = d + "/" + name) << "not a state";
+        fs::create_directory(keep.emplace_back(d + "/1111111111111111.n2state"));
+        const std::string target = away + "/2222222222222222.n2state";
+        std::ofstream(target) << "elsewhere";
+        std::error_code ec;             // Windows may not allow links
+        for (const char* name : { "/3333333333333333.n2state", "/4444444444444444.n2rows", "/5555555555555555.n2state.part" })
+            if (fs::create_symlink(target, d + name, ec); !ec) keep.push_back(d + name);
+        std::ofstream(d + "/6666666666666666.n2rows") << "abandoned";
+        std::ofstream(d + "/7777777777777777.reply.n2state.part") << "abandoned";
+        StateStore s(d, FP, 0);
+        bool all = fs::exists(target);
+        for (const auto& name : keep) all &= fs::symlink_status(name, ec).type() != fs::file_type::not_found;
+        check(all && s.total_bytes() == 0, "foreign files, directories and links are kept and not counted");
+        check(!fs::exists(d + "/6666666666666666.n2rows") && !fs::exists(d + "/7777777777777777.reply.n2state.part"), "abandoned files of ours are deleted");
     }
 
     // 3. Stale .tmp deleted, fresh .tmp kept.
@@ -457,6 +533,159 @@ int main(int argc, char** argv) {
         StateStore s(d, FP, sizeof(hdr));
         check(s.entries.empty() && s.total_bytes() == sizeof(hdr), "legacy states count but never match");
         check(s.save({}, {}, [](size_t, const auto&) {}) && !fs::exists(path), "legacy states age out");
+    }
+
+    // One limit for all --slots layouts of a directory, in any order, during and after every save.
+    {
+        const std::string d = root + "/layouts";
+        const uint64_t cap = 640 << 10;
+        std::mt19937 rng(3);
+        bool within = true, readable = true, needless = false;
+        int saved = 0;
+        for (const int slots : { 4, 2, 1, 4, 8, 1, 2, 4, 1, 3, 3 }) {
+            Layout l(d, slots, cap);
+            within &= Layout::disk(d) <= cap;                       // before anything is written
+            readable &= l.readable();
+            for (int i = 0; i < 40; ++i) {
+                std::vector<uint32_t> t = { uint32_t(rng() % 3) };             // forks of few conversations, to share rows
+                for (uint32_t n = rng() % 7; n; --n) t.push_back(rng() % 2);
+                const int slot = (int)(rng() % slots);
+                const auto& mine = l.stores[slot]->entries;
+                saved += l.put(slot, t, i % 9 == 0, 0, i % 5 == 0 && !mine.empty() ? mine.back() : nullptr) != nullptr;
+            }
+            within &= l.peak <= cap && Layout::disk(d) <= cap;
+            readable &= l.readable();
+            needless |= l.refused_without_need;
+        }
+        check(saved > 400 && !needless, "a state is saved unless it is too large for its slot");
+        check(within, "the limit holds for all layouts together, also while a state is being written");
+        check(readable, "deleting states of other layouts never takes rows from one that is left");
+    }
+
+    // What fits stays, and only the oldest states of other layouts make room.
+    {
+        const std::string d = root + "/keep";
+        const uint64_t one = 12 << 10;                                // a state with one row file
+        std::string oldest, middle, system, newest, own;
+        {
+            Layout four(d, 4, 16 * one);
+            system = four.put(0, { 1 }, true, 90)->path;             // favoured
+            oldest = four.put(1, { 2 }, false, 60)->path;
+            newest = four.put(2, { 3 }, false, 10)->path;
+        }
+        {
+            Layout two(d, 2, 16 * one);
+            check(two.states() == 2 && two.total->old_states() == 1 && Layout::disk(d) == 3 * one, "a smaller layout takes over its slots and keeps the others");
+            middle = two.put(1, { 4 }, false, 30)->path;
+        }
+        {
+            Layout one_slot(d, 1, 16 * one);
+            check(one_slot.states() == 0 && one_slot.total->old_states() == 4 && one_slot.total->old_bytes() == 4 * one, "all of it is kept for a single slot, too");
+            own = one_slot.put(0, { 5 }, false, 200)->path;
+        }
+        {
+            Layout four(d, 4, 16 * one);
+            check(four.states() == 4 && four.readable() && Layout::disk(d) == 5 * one, "and still there after going back");
+        }
+        {
+            Layout l(d, 1, 5 * one);
+            l.put(0, { 6 });
+            const bool first = !fs::exists(oldest) && fs::exists(middle) && fs::exists(newest) && fs::exists(system) && fs::exists(own);
+            l.put(0, { 7 });
+            const bool second = !fs::exists(middle) && fs::exists(newest) && fs::exists(system) && fs::exists(own);
+            check(first && second && Layout::disk(d) == 5 * one, "the least recently used state of any other layout goes first, system prompts last");
+            l.put(0, { 8 }); l.put(0, { 9 });
+            check(!fs::exists(newest) && !fs::exists(system) && fs::exists(own), "its own states go when nothing else is left");
+            l.put(0, { 10 });
+            check(!fs::exists(own) && l.states() == 5 && Layout::disk(d) == 5 * one, "then the usual order applies");
+        }
+        {
+            Layout l(d, 4, 4 * one);
+            check(l.states() == 0 && l.total->old_states() == 4 && Layout::disk(d) == 4 * one, "a smaller --cache-size is applied to other layouts at startup");
+        }
+        { Layout l(d, 2, 5000); check(l.total->old_states() == 0 && Layout::disk(d) == 0, "a tiny limit leaves nothing over it"); check(!l.put(0, { 1 }), "and nothing is saved"); }
+        { Layout l(d, 1, 2 * one); l.put(0, { 1 }); }
+        { Layout l(d, 2, 0); check(Layout::disk(d) == 0 && fs::is_directory(d + "/slot-3"), "a limit of 0 empties every layout but keeps the directories"); }
+    }
+
+    // Forks in another layout share rows. Damaged and foreign files there.
+    {
+        const std::string d = root + "/old", away = root + "/linked";
+        fs::create_directories(d);
+        std::error_code ec;
+        { Layout l(away, 1, 1 << 20); l.put(0, { 1, 2 }); }
+        fs::create_directory_symlink(away, d + "/slot-5", ec);
+        const bool linked = !ec;
+        fs::create_directories(d + "/slot-8"); fs::create_directories(d + "/slot-x");
+        const std::vector<std::string> foreign = { d + "/slot-8/0123456789abcdef.n2state", d + "/slot-x/0123456789abcdef.n2state", d + "/slot-1/readme.n2state", d + "/readme.n2rows" };
+        std::string rows, first, second, broken;
+        {
+            Layout l(d, 2, 1 << 20);
+            const auto a = l.put(1, { 1, 2, 3, 4 }, false, 20), b = l.put(1, { 1, 2, 5 }, false, 10), c = l.put(1, { 9 });
+            first = a->path; second = b->path; rows = l.stores[1]->row_path(a->sections[0].offset); broken = c->path;
+        }
+        for (const auto& f : foreign) std::ofstream(f) << "mine";
+        flip_byte(broken, 9);
+        const uint64_t others = 4 * 4, a_only = 8 << 10, left = (8 + 16 + 4) << 10;       // b needs a's rows and one more
+        {
+            Layout l(d, 1, left + (12 << 10));
+            check(!fs::exists(broken) && l.total->old_states() == 2 && l.total->old_bytes() == left + a_only, "a damaged state of another layout is deleted and does not count");
+            l.put(0, { 7 });
+            check(!fs::exists(first) && fs::exists(second) && fs::exists(rows) && l.total->old_bytes() == left && Layout::disk(d) == left + (12 << 10) + others,
+                  "a fork in another layout keeps the rows it shares");
+        }
+        { Layout l(d, 2, 1 << 20); check(l.states() == 1 && l.readable(), "and can still be loaded"); }
+        { Layout l(d, 1, 0); }
+        bool kept = !fs::exists(second) && !fs::exists(rows);
+        for (const auto& f : foreign) kept &= fs::exists(f);
+        if (linked) kept &= Layout::disk(away) == 16 << 10 && fs::is_symlink(d + "/slot-5");
+        check(kept, "foreign files, other directories and a linked slot directory are left alone");
+    }
+
+#ifndef _WIN32
+    // Another layout that cannot be trimmed still counts, and no state in use is given up for nothing.
+    if (geteuid() != 0) {
+        const std::string d = root + "/stuck", slot = d + "/slot-1";
+        const uint64_t one = 12 << 10;
+        { Layout l(d, 2, 16 * one); for (uint32_t i = 0; i < 4; ++i) l.put(1, { i }); }
+        chmod(slot.c_str(), 0500);
+        {
+            Layout l(d, 1, 6 * one);
+            const auto a = l.put(0, { 10 }, false, 5), b = l.put(0, { 11 });
+            const auto c = l.put(0, { 12 });
+            check(a && b && c && !fs::exists(a->path) && fs::exists(b->path) && l.peak == 6 * one, "beside files that resist deletion a store evicts its own states");
+            check(!l.put(0, { 1, 2, 3, 4, 5 }) && l.states() == 2, "and keeps them when even that would not be enough");
+            chmod(slot.c_str(), 0700);
+            check(l.put(0, { 1, 2, 3, 4, 5 }, false, 1) && l.states() == 3 && l.peak == 6 * one, "deletion is tried again when space is needed next");
+        }
+        { Layout l(d, 2, 16 * one); l.put(1, { 20 }); l.put(1, { 21 }); }
+        { Layout l(d, 1, 16 * one); l.put(0, { 22 }); }
+        chmod(slot.c_str(), 0500);
+        { Layout l(d, 1, one); check(l.states() == 1 && Layout::disk(d) > one && !l.put(0, { 13 }) && l.states() == 1, "a limit that cannot be met at startup stops new saves"); }
+        chmod(slot.c_str(), 0000);
+        { Layout l(d, 1, 16 * one); check(l.put(0, { 14 }) != nullptr, "an unreadable directory of another layout does not stop the server"); }
+        chmod(slot.c_str(), 0700);
+    }
+#endif
+
+    // Slots save at the same time.
+    {
+        const std::string d = root + "/threads";
+        const uint64_t cap = 384 << 10;
+        { Layout l(d, 1, cap); for (uint32_t i = 0; i < 32; ++i) l.put(0, { i }); check(Layout::disk(d) == cap, "a single slot may use the whole limit"); }
+        std::vector<StateStore*> all;
+        std::vector<std::unique_ptr<StateStore>> stores;
+        for (int i = 0; i < 4; ++i) all.push_back(stores.emplace_back(std::make_unique<StateStore>(CacheTotal::slot_dir(d, i), 77, cap / 4)).get());
+        CacheTotal total(d, all, cap);
+        std::vector<std::thread> threads;
+        for (auto* s : all) threads.emplace_back([s] {
+            const auto v = make_data(4096, 5);
+            for (uint32_t i = 0; i < 60; ++i) s->save({ i }, { { 1, 1, v.size() * (1 + i % 4) } }, [&](size_t, const StateStore::Put& put) { for (uint32_t n = 0; n <= i % 4; ++n) put(v.data(), v.size()); });
+        });
+        for (auto& t : threads) t.join();
+        uint64_t used = 0;
+        for (auto* s : all) used += s->total_bytes();
+        check(used > cap / 2 && used + total.old_bytes() == Layout::disk(d) && Layout::disk(d) <= cap, "slots that save at the same time stay below it together");
     }
 
 #ifndef _WIN32

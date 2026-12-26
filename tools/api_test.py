@@ -51,6 +51,11 @@ r = chat(messages=[{"role": "user", "content": "What is 17 times 23? Reply with 
 check("391" in (r["choices"][0]["message"]["content"] or ""), f"plain answer: {r['choices'][0]['message']['content']!r}")
 check(r["choices"][0]["finish_reason"] == "stop", "finish_reason stop")
 
+# Only the default system message matches this unrelated, fresh user turn.
+probe = chat(messages=[{"role": "user", "content": str(time.time_ns())}], reasoning_effort="none", max_tokens=1)
+system_tokens = probe["usage"]["prompt_tokens_details"]["cached_tokens"]
+check(0 < system_tokens < probe["usage"]["prompt_tokens"] - 1, f"default system prefix: {system_tokens} tokens")
+
 ask = [{"role": "user", "content": "What's the weather in Paris right now? Use celsius."}]
 r = chat(messages=ask, tools=TOOLS, reasoning_effort="low")
 msg = r["choices"][0]["message"]
@@ -123,7 +128,8 @@ if "image" in models["data"][0]["architecture"]["input_modalities"]:
         r = chat(messages=[{"role": "user", "content": [png(color), question]}], reasoning_effort="none", temperature=0, max_tokens=20)
         cached.append(r["usage"]["prompt_tokens_details"]["cached_tokens"])
         check(name in (r["choices"][0]["message"]["content"] or "").lower(), f"a {name} picture: {r['choices'][0]['message']['content']!r} ({r['usage']})")
-    check(cached[2] >= cached[1] + 25, f"the same picture again is reused, another one is not: {cached}")      # it has 5 x 5 tokens
+    check(cached[1] <= system_tokens and cached[2] == r["usage"]["prompt_tokens"] - 1,
+          f"the same picture again is reused, another one is not: {cached}")
     r = chat(messages=[{"role": "user", "content": "Look at the page."},
                        {"role": "assistant", "content": "", "tool_calls": [{"id": "s", "type": "function", "function": {"name": "screenshot", "arguments": "{}"}}]},
                        {"role": "tool", "tool_call_id": "s", "content": [png((20, 180, 40)), {"type": "text", "text": "Screenshot taken."}]},
@@ -204,16 +210,37 @@ check(" 200 " in raw(request([], method="GET", path="/health?x=1")), "query stri
 
 # A client that leaves while a long prompt is read must not keep the server busy, and what was read is kept.
 words = " ".join(f"item{i}" for i in range(min(1500, models["data"][0]["context_length"] // 4)))
-long_chat = {"messages": [{"role": "user", "content": words + "\nReply with OK."}], "reasoning_effort": "none", "max_tokens": 3, "temperature": 0}
-url = urllib.parse.urlparse(BASE)
-gone = socket.create_connection((url.hostname, url.port or 80))
-gone.sendall(request(["Content-Type: application/json"], json.dumps(long_chat).encode()))
-time.sleep(6)
-gone.close()
+long_chat = {"messages": [{"role": "user", "content": f"Run {time.time_ns()}\n" + words + "\nReply with OK."}], "reasoning_effort": "none", "max_tokens": 3, "temperature": 0}
+# The initial event is sent once this request owns a slot, before reading
+# the prompt. Disconnect during the first batch even on a fast GPU.
+req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps({**long_chat, "stream": True}).encode(),
+                             headers={"Content-Type": "application/json"})
+with urllib.request.urlopen(req, timeout=30) as gone:
+    first = gone.readline()
+    assert first.startswith(b"data: ") and json.loads(first[6:])["choices"][0]["delta"]["role"] == "assistant", first
+    time.sleep(0.1)
+# Another slot can start a retry while the first is still finishing a
+# prefill chunk. Test reuse once the partial prompt is available to it.
+deadline = time.monotonic() + 30
+while True:
+    status = json.loads(urllib.request.urlopen(BASE + "/health", timeout=30).read())
+    if not status.get("busy_slots", 0):
+        break
+    if time.monotonic() >= deadline:
+        raise RuntimeError("the abandoned request did not release its slot")
+    time.sleep(0.05)
 r = chat(**long_chat)
 usage = r["usage"]
 cached = usage["prompt_tokens_details"]["cached_tokens"]
-check(0 < cached < usage["prompt_tokens"], f"a repeated request goes on where the abandoned one stopped: {cached} of {usage['prompt_tokens']} tokens")
+# A completed request can reuse all but its final token. Prompt batches
+# hold at most 1,024 tokens, so only require partial progress when a
+# second batch was necessary even after restoring the system message.
+last = usage["prompt_tokens"] - 1
+if last > system_tokens + 1024:
+    check(system_tokens < cached < last,
+          f"a repeated request goes on where the abandoned one stopped: {cached} of {last + 1} tokens")
+else:
+    check(system_tokens < cached <= last, f"retry reuses {cached} user and system tokens in a short prompt")
 
 system = {"role": "system", "content": "You are Neutrino-2. Words to remember: " + words[:len(words) // 3]}
 for text in ("Reply with OK.", "Reply with YES."):

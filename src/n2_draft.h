@@ -6,6 +6,7 @@
 #include "cuda_drv.h"
 #include "n2_launch.h"
 #include "json.h"
+#include "state_store.h"
 
 struct DraftHead {
     static constexpr int H = 2304, MAX_STEPS = 7, WIN[3] = { 1024, 8192, 1024 };
@@ -29,6 +30,7 @@ struct DraftHead {
     volatile int* h_args = nullptr;
     int batch = 0;
     uint64_t bytes = 0;
+    uint64_t identity = 0;
 
     // scratch: 11 * 1024 floats per token of a batch, only in use while a call of commit() or step() runs on the GPU
     void load(GpuContext& g_, const std::string& path, int max_batch, int vocab, CUdeviceptr scratch) {
@@ -41,6 +43,8 @@ struct DraftHead {
         if (memcmp(magic, "FEAG3M01", 8) != 0 || n > (1u << 20)) throw std::runtime_error("not a Neutrino-2-Draft (FEAG3M01) file: " + path);
         std::string js((size_t)n, '\0'); f.read(js.data(), (std::streamsize)n);
         const json::Value m = json::parse(js);
+        StateStore::Hash hash;
+        hash.update(js.data(), js.size());
         std::map<std::string, std::pair<uint64_t, uint64_t>> ent;
         for (auto& kv : m.obj) if (kv.second.is_array()) for (auto& e : kv.second.arr) {
             const json::Value *nm = e.find("name"), *off = e.find("offset"), *nb = e.find("nbytes");
@@ -52,6 +56,7 @@ struct DraftHead {
             if (it == ent.end() || it->second.second != want) throw std::runtime_error("drafter tensor missing or of unexpected size: " + name);
             buf.resize((size_t)want); f.seekg((std::streamoff)it->second.first); f.read(buf.data(), (std::streamsize)want);
             if (!f) throw std::runtime_error("drafter file is truncated at " + name);
+            hash.update(buf.data(), buf.size());
         };
         auto up = [&](const std::string& name, uint64_t want) {
             read(name, want); CUdeviceptr d = gpu->alloc((size_t)want, name.c_str());
@@ -98,6 +103,7 @@ struct DraftHead {
         h_args = (volatile int*)(h_emb + H + 8);
         d_args = emb + (uint64_t)(H + 8) * 4;
         cu.check(cu.cuStreamSynchronize(gpu->stream), "draft load"); bytes = gpu->vram_allocated - before;
+        identity = hash.finish();
     }
 
     void run(CUfunction f, unsigned gx, unsigned gy, unsigned block, void** a) {

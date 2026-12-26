@@ -3,7 +3,7 @@
 // The K/V of the global passes can be cut off at any token, because later rows do not change earlier ones. The short-conv states
 // and the 1,024-token rings of the sliding-window passes cannot: they only exist for the last token. So a cache can go back to a
 // token only where a checkpoint (a copy of those states) was made:
-//  - In RAM, at the end of the system messages and just before the last token of the last two prompts. They hold as long as the K/V
+//  - In memory, at the end of the system messages and just before the last token of the last two prompts. They hold as long as the K/V
 //    before them stays in place, and serve a new chat, a retry, an edited message, or a reply that comes back tokenized differently.
 //  - On disk (--cache-dir), while reading or replying and before switching conversations. Checkpoints share the K/V on disk.
 // Going on from a checkpoint gives exactly the logits that reading the whole prompt gives (src/test_prefix_cache.cpp).
@@ -24,8 +24,16 @@ struct PrefixCache {
     size_t min_save = 1024;                         // tokens whose reading is worth a file (about 5 s on a GTX 1060)
     std::vector<uint8_t> buf;                       // file <-> GPU
 
-    struct Checkpoint { size_t pos = 0; bool shared = false; uint64_t age = 0; double work = 0; std::vector<uint8_t> data; };   // pos 0 = unused
+    struct Checkpoint {
+        size_t pos = 0;               // 0 = unused
+        bool shared = false;
+        uint64_t age = 0;
+        double work = 0;
+        std::vector<uint8_t> data;
+        CUdeviceptr device = 0;       // optional slice of a fixed, session-owned arena
+    };
     std::vector<Checkpoint> points;
+    const size_t point_bytes;
     uint64_t clock = 0;
     CUstream copy = nullptr;                        // reads K/V while the engine's own stream is busy
     size_t prompt_end = 0;                          // tokens of the live conversation that came from a prompt, not from the model
@@ -33,31 +41,67 @@ struct PrefixCache {
     uint64_t reply_key = 0;
     StateStore::EntryPtr unfinished;
 
-    PrefixCache(Neutrino2Engine& e, int n_points) : eng(e), points((size_t)n_points) {
+    static size_t checkpoint_bytes(const Neutrino2Engine& e) { return bytes(state(e)); }
+
+    PrefixCache(Neutrino2Engine& e, int n_points, CUdeviceptr arena = 0)
+        : eng(e), points((size_t)n_points), point_bytes(n_points ? checkpoint_bytes(e) : 0) {
+        for (auto& c : points) {
+            if (arena) { c.device = arena; arena += point_bytes; }
+            else c.data.assign(point_bytes, 1);        // touched now, so that RAM use does not grow later
+        }
         eng.gpu.cu.check(eng.gpu.cu.cuStreamCreate(&copy, CU_STREAM_NON_BLOCKING), "cache stream");
-        for (auto& c : points) c.data.assign(bytes(state()), 1);        // touched now, so that RAM use does not grow later
     }
     ~PrefixCache() { if (copy) { eng.gpu.cu.cuStreamSynchronize(copy); eng.gpu.cu.cuStreamDestroy_v2(copy); } }
-    // Keep states in files too. `weights` identifies the model.
-    void open(const std::string& dir, uint64_t max_bytes, const std::string& weights, const std::string& drafter = {}) {
-        uint64_t id = 2 /* layout or arithmetic changed: raise it */ * 1000 + (uint64_t)eng.kv_mode * 10 + (eng.draft_on ? 1 : 0);
+    // Use the bytes the engine actually loaded. Reopening a path can identify
+    // a replacement file, and sparse samples can miss a changed tensor.
+    void open(const std::string& dir, uint64_t max_bytes) {
+        // Draft checkpoints now carry all three rings. The target-only layout is unchanged.
+        const uint64_t layout = eng.draft_on ? 3 : 2;
+        uint64_t id = layout * 1000 + (uint64_t)eng.kv_mode * 10 + (eng.draft_on ? 1 : 0);
         auto mix = [&](uint64_t x) { id = (id ^ x) * 0x9E3779B97F4A7C15ULL; id ^= id >> 32; };
-        // Vendor math functions round differently. Preserve existing CUDA checkpoints.
-        if (POLARIS) mix(0x67667838303301ULL);  // gfx803, native FP32 MAC
+        // Vendor math functions round differently.
+        if (POLARIS) mix(0x67667838303302ULL);  // gfx803, native FP32 MAC
         if (BLACKWELL) mix(0x736d31323001ULL);  // sm_120, do not assume identical math across GPU targets
-        for (const auto* path : { &weights, &drafter }) if (!path->empty()) {
-            std::ifstream f(*path, std::ios::binary | std::ios::ate);
-            if (!f || f.tellg() <= 0) throw std::runtime_error("cannot identify weights " + *path);
-            const uint64_t size = (uint64_t)f.tellg();
-            mix(size);
-            for (uint64_t i = 0; i < 256; ++i) {                    // samples from all over the file
-                uint64_t w[8] = {}; f.seekg((std::streamoff)(size / 256 * i)); f.read((char*)w, sizeof(w)); f.clear();
-                for (uint64_t x : w) mix(x);
-            }
-        }
+        mix(eng.W.identity);
+        if (eng.draft_on) mix(eng.draft.identity);
         // Favour shared states even when the cache size has been reduced since the last start.
         store = std::make_unique<StateStore>(dir, id, max_bytes, [](const StateStore::Entry& e) { return e.find(SHARED, 0) != nullptr; });
         buf.resize(8u << 20);
+        // Read only the small reply metadata here. Slot selection runs with
+        // the queue locked and must never open files or wait for the GPU.
+        for (const auto& e : store->entries) if (e->unfinished()) {
+            for (const auto& s : e->sections) if (s.kind == REPLY) {
+                uint64_t key; uint32_t next; std::mt19937 rng;
+                if (read_reply(*e, s, key, next, rng)) e->reply_key = key;
+                break;
+            }
+        }
+    }
+
+    static std::vector<StateStore::Section> picture_labels(const std::vector<uint32_t>& prompt, image::Album* album) {
+        // Picture IDs locate embeddings in one request. Different pictures can
+        // have the same 32-bit IDs in two albums, even with different encoders.
+        std::vector<StateStore::Section> labels;
+        if (album && !album->pictures.empty()) {
+            for (size_t i = 0; i < prompt.size();) {
+                if (prompt[i] < image::FIRST_ID) { ++i; continue; }
+                const auto& p = album->of(prompt[i]);
+                labels.push_back({StateStore::LABEL, (uint32_t)i, 0, 0, p.digest});
+                i += p.tokens();
+            }
+        }
+        return labels;
+    }
+
+    // Called on idle sessions only. Consult in-memory metadata, never the disk.
+    // Do not claim credit for common tokens without a restorable checkpoint.
+    size_t affinity(StateStore::Prefix incoming, uint64_t key) const {
+        auto choice = lookup(incoming, key);
+        if (choice.retry) return incoming.tokens.size();
+        if (choice.file) return choice.file_at;
+        // Two chats often have only the system message in common. Taking the other one's slot for that would drop
+        // its longer prompt, turn after turn, while another slot stays idle.
+        return choice.best < std::min(prompt_end, eng.kv_tokens.size()) / 2 ? 0 : choice.best;
     }
 
     // Like TokenDecoder::start(), from the best state there is. system_end: tokens of the prompt up to the first non-system message.
@@ -65,27 +109,17 @@ struct PrefixCache {
                    const std::function<bool()>& keep_going = {}, uint64_t key = 0) {
         unfinished.reset();
         reply_key = key;
-        // Picture IDs locate embeddings in one request. Different pictures can
-        // have the same 32-bit IDs in two albums, even with different encoders.
-        std::vector<StateStore::Section> labels;
-        if (eng.album && !eng.album->pictures.empty()) {
-            for (size_t i = 0; i < prompt.size();) {
-                if (prompt[i] < image::FIRST_ID) { ++i; continue; }
-                const auto& p = eng.album->of(prompt[i]);
-                labels.push_back({StateStore::LABEL, (uint32_t)i, 0, 0, p.digest});
-                i += p.tokens();
-            }
-        }
+        auto labels = picture_labels(prompt, eng.album);
         const StateStore::Prefix incoming{prompt, labels};
         if (eng.kv_tokens.empty()) work = 0;   // a follow-up may continue a long read made up of short requests
         if (store) for (const auto& e : std::vector(store->entries)) {
             if (!e->unfinished() || e->tokens.size() >= (size_t)eng.max_seq || e->prefix().common(incoming) != prompt.size()) continue;
             const auto* meta = e->find(REPLY, (uint32_t)prompt.size());
             if (!meta) continue;
-            if (meta->bytes > 16384 || !store->load(*e, *meta, buf.data(), buf.size(), [](size_t) {})) { store->remove(e); continue; }
+            // Revalidate on use even if the slot was selected by its reply key.
             uint64_t saved_key; uint32_t next; std::mt19937 rng;
-            std::istringstream in(std::string((char*)buf.data(), (size_t)meta->bytes));
-            if (!(in >> saved_key >> next >> rng) || next >= eng.VOCAB) { store->remove(e); continue; }
+            if (!read_reply(*e, *meta, saved_key, next, rng)) { store->remove(e); continue; }
+            e->reply_key = saved_key;
             if (saved_key != key) continue;
             // Claim before loading so a crash in the GPU or parser cannot keep replaying this reply.
             if (!store->consume(e) || !load_file(e, e->tokens.size())) continue;
@@ -104,11 +138,40 @@ struct PrefixCache {
         if (system_end <= from || system_end > last) system_end = 0;
         // Where an earlier prompt with the same beginning went another way, a third one may do so too.
         const size_t fork = common > from + MIN_GAIN && common < last && common != system_end ? common : 0;
-        ReadHooks hooks{ keep_going, { system_end, fork, last }, [&](size_t pos) {
+        // A fresh prompt can keep the system message without splitting a
+        // batch. Reserve the first empty point, leaving one for the retry.
+        const size_t step = (size_t)std::max(1, std::min(eng.chunk_cap, eng.prefill_chunk));
+        const size_t first = Neutrino2Engine::next_chunk(0, last, step);
+        const bool capture = BLACKWELL && !store && !from && !fork && !eng.tail.on() && system_end >= 3 &&
+                             system_end < first && first > (size_t)eng.small_t && first <= Neutrino2Engine::SLIDING_WINDOW &&
+                             points.size() >= 2 && points[0].device && !points[0].pos;
+        ReadHooks hooks{ keep_going, { capture ? 0 : system_end, fork, last }, [&](size_t pos) {
+            if (capture && pos == system_end) {
+                auto& c = points[0];
+                // The engine wrote the target state during the chunk. The
+                // drafter appends its K/V rings only at the end of it.
+                if (eng.draft_on) {
+                    CUdeviceptr dst = c.device;
+                    for (const auto& s : state(eng)) {
+                        if (s.dev != eng.checkpoint_state) {
+                            const size_t n = std::min(s.n, pos * 2048);
+                            eng.gpu.cu.check(eng.gpu.cu.cuMemcpyDtoDAsync_v2(dst, s.dev, n, eng.gpu.stream), "system draft K/V");
+                        }
+                        dst += s.n;
+                    }
+                }
+                c.pos = pos; c.shared = true; c.age = ++clock; c.work = work;
+                return;
+            }
             if (pos == last) return keep(pos, false);
             const bool more = pos < std::max(system_end, fork) && !points.empty();     // one file for both
             if (more || !store || pos < min_save || !save(SHARED)) keep(pos, true);
         }, {} };
+        // Without a destination for a checkpoint there is no reason to split
+        // a short prompt into a system pass, a user pass and one last token.
+        if (points.empty() && !store) hooks.marks.clear();
+        if (capture) hooks.initial = { points[0].device, (int)system_end };
+        hooks.pictures_checked = from;
         if (store) hooks.progress = [&](size_t pos, double seconds) {
             work += seconds;
             if (work >= interval && pos < prompt.size() && pos != std::max(system_end, fork)) save(READING);
@@ -157,25 +220,23 @@ private:
     }
 
     // What a checkpoint consists of.
-    Spans state() const {
+    static Spans state(const Neutrino2Engine& eng) {
         Spans s;
-        for (const auto& kv : eng.passes) {
+        if (eng.checkpoint_state) s.push_back({ eng.checkpoint_state, nullptr, eng.checkpoint_size });
+        else for (const auto& kv : eng.passes) {
             for (CUdeviceptr d : { kv.k_sconv, kv.v_sconv }) s.push_back({ d, nullptr, 1024 * 3 * sizeof(float) });
             for (CUdeviceptr d : { kv.o_sconv, kv.mlp_sconv }) s.push_back({ d, nullptr, 2304 * 3 * sizeof(float) });
             if (!kv.is_sliding) continue;
             for (CUdeviceptr d : { kv.k_cache, kv.v_cache }) s.push_back({ d, nullptr, (size_t)kv.cap * row_bytes(kv) });
             if (kv.mode != KV_FP16) for (CUdeviceptr d : { kv.k_sc, kv.v_sc }) s.push_back({ d, nullptr, (size_t)kv.cap * 32 });
         }
-        if (eng.draft_on) for (const auto& l : eng.draft.L) if (l.cap == 1024) for (CUdeviceptr d : { l.k_ring, l.v_ring }) s.push_back({ d, nullptr, 1024 * 2048 });
+        // Any ring can wrap between a checkpoint and a rewind, including the 8192-row layer.
+        if (eng.draft_on) for (const auto& l : eng.draft.L)
+            for (CUdeviceptr d : { l.k_ring, l.v_ring }) s.push_back({ d, nullptr, (size_t)l.cap * 2048 });
         return s;
     }
-    // The drafter's 8,192-token ring. It only affects the drafts, so the copy made for the end of a file does for all its checkpoints.
-    Spans draft_ring() const {
-        Spans s;
-        if (eng.draft_on) s.push_back({ eng.draft.fin, nullptr, Neutrino2Engine::HIDDEN * sizeof(float) });
-        if (eng.draft_on) for (const auto& l : eng.draft.L) if (l.cap != 1024) for (CUdeviceptr d : { l.k_ring, l.v_ring }) s.push_back({ d, nullptr, (size_t)l.cap * 2048 });
-        return s;
-    }
+    // Only a suspended reply needs the final draft input. A prefix always reads at least one new token.
+    Spans draft_input() const { return { { eng.draft.fin, nullptr, Neutrino2Engine::HIDDEN * sizeof(float) } }; }
     static size_t row_bytes(const PassKvState& kv) { return kv.mode == KV_FP16 ? 2048 : kv.mode == KV_Q8 ? 1024 : 512; }
     // K/V of the global passes for positions [a, b).
     Spans rows(size_t a, size_t b, size_t skip = 0) const {
@@ -205,11 +266,27 @@ private:
         else if (s.dev) eng.gpu.cu.check(eng.gpu.cu.cuMemcpyHtoDAsync_v2(s.dev + at, from, n, eng.gpu.stream), "checkpoint write");
     }
 
-    // Checkpoint in RAM at the current position.
+    // Both directions use the session's stream. The next inference kernel and
+    // any later disk save see the whole snapshot without staging it on the CPU.
+    void copy_device(CUdeviceptr arena, bool restore) {
+        for (const auto& s : state(eng)) {
+            eng.gpu.cu.check(eng.gpu.cu.cuMemcpyDtoDAsync_v2(restore ? s.dev : arena, restore ? arena : s.dev,
+                                                            s.n, eng.gpu.stream), "device checkpoint");
+            arena += s.n;
+        }
+    }
+
+    // Checkpoint in memory at the current position.
     void keep(size_t pos, bool shared) {
         if (points.empty() || pos == 0) return;
         Checkpoint* to = nullptr;
         for (auto& c : points) if (c.pos == pos) to = &c;
+        // restore() invalidates everything beyond the reusable prefix. An
+        // existing point here is the one just restored, including its rings.
+        if (to) {
+            to->shared = shared; to->age = ++clock; to->work = work;
+            return;
+        }
         for (auto& c : points) if (!to && c.pos == 0) to = &c;
         if (!to) {      // of several shared ones, the longest is the least common; otherwise the oldest prompt goes
             Checkpoint *deep = nullptr, *old = nullptr; int n_shared = 0;
@@ -220,10 +297,20 @@ private:
             to = n_shared > 1 || !old ? deep : old;
         }
         to->pos = 0;
-        uint8_t* p = to->data.data();
-        for (const auto& s : state()) { read(s, 0, p, s.n); p += s.n; }
-        sync();
+        if (to->device) copy_device(to->device, false);
+        else {
+            uint8_t* p = to->data.data();
+            for (const auto& s : state(eng)) { read(s, 0, p, s.n); p += s.n; }
+            sync();
+        }
         to->pos = pos; to->shared = shared; to->age = ++clock; to->work = work;
+    }
+
+    bool read_reply(const StateStore::Entry& e, const StateStore::Section& meta,
+                    uint64_t& key, uint32_t& next, std::mt19937& rng) {
+        if (meta.bytes > 16384 || !store->load(e, meta, buf.data(), buf.size(), [](size_t) {})) return false;
+        std::istringstream in(std::string((char*)buf.data(), (size_t)meta.bytes));
+        return (in >> key >> next >> rng) && next < eng.VOCAB;
     }
 
     void save_reply(TokenDecoder& dec, uint32_t cur) {
@@ -267,9 +354,9 @@ private:
         Checkpoint* last = nullptr;
         if (kind == SHARED || kind == CHAT) for (auto& c : points)
             if (c.pos && c.pos < pos && c.shared == (kind == SHARED) && (!last || c.pos > last->pos)) last = &c;
-        if (last) add(STATE, last->pos, { { 0, last->data.data(), last->data.size() } });
-        add(STATE, pos, state());
-        if (eng.draft_on) add(DRAFT, 0, draft_ring());
+        if (last) add(STATE, last->pos, { { last->device, last->device ? nullptr : last->data.data(), point_bytes } });
+        add(STATE, pos, state(eng));
+        if (eng.draft_on) add(DRAFT, 0, draft_input());
         for (const auto& label : live_labels) if (label.index < pos) secs.push_back(label);
         work = 0;      // don't try on every token when the disk is full
         eng.wait_embed();                           // the last chunk has begun, so those before it are done
@@ -288,7 +375,10 @@ private:
         }, replace, kind == REPLY);
         if (!now) return false;
         if (last) last->work = 0;
-        if (kind == REPLY) unfinished = now;
+        if (kind == REPLY) {
+            now->reply_key = reply_key;
+            unfinished = now;
+        }
         for (const auto& e : std::vector(store->entries)) {
             if (e == now || e == store->in_use || e->unfinished() || e->find(SHARED, 0)) continue;
             const size_t common = e->prefix().common(current());
@@ -326,8 +416,8 @@ private:
         eng.tail.sync(); sync();
         for (auto& c : points) if (c.pos > kept) c.pos = 0;
         eng.kv_tokens.clear();
-        bool ok = load(*file, file->find(STATE, (uint32_t)to), state());
-        if (ok && eng.draft_on) ok = load(*file, file->find(DRAFT, 0), draft_ring());
+        bool ok = load(*file, file->find(STATE, (uint32_t)to), state(eng));
+        if (ok && eng.draft_on) ok = load(*file, file->find(DRAFT, 0), draft_input());
         const size_t stride = bytes(rows(0, 1));
         size_t a = 0;
         for (const auto& s : file->sections) if (s.kind == StateStore::ROWS && ok && a < to) {
@@ -350,26 +440,36 @@ private:
         return true;
     }
 
+    struct Choice {
+        size_t match, common, best, file_at = 0;
+        const Checkpoint* point = nullptr;
+        StateStore::EntryPtr file;
+        bool retry = false;
+    };
+    Choice lookup(StateStore::Prefix incoming, std::optional<uint64_t> key = {}) const {
+        const size_t match = current().common(incoming), limit = incoming.tokens.size() - 1;
+        Choice r{match, match, eng.kv_tokens.size() == match && match <= limit ? match : 0};
+        for (const auto& c : points) if (c.pos > r.best && c.pos <= std::min(match, limit)) { r.best = c.pos; r.point = &c; }
+        if (store) for (const auto& e : store->entries) {
+            if (e->tokens.size() > (size_t)eng.max_seq) continue;
+            const size_t m = e->prefix().common(incoming), at = best_state(*e, std::min(m, limit));
+            if (key && e->reply_key == key && m == incoming.tokens.size() && e->tokens.size() < (size_t)eng.max_seq &&
+                e->unfinished() && e->find(REPLY, (uint32_t)m)) r.retry = true;
+            r.common = std::max(r.common, m);
+            if (at > r.file_at) { r.file_at = at; r.file = e; }
+        }
+        if (r.best && r.file_at < r.best + MIN_GAIN) r.file = nullptr;
+        return r;
+    }
+
     // Bring the engine to the longest beginning of the prompt for which there is a state. At least one token is left to read.
     // Returns how much of the prompt has been seen before, state or not.
     size_t restore(StateStore::Prefix incoming) {
         const auto& prompt = incoming.tokens;
         for (;;) {
             const auto& live = eng.kv_tokens;
-            const size_t match = current().common(incoming), limit = prompt.size() - 1;
-            size_t common = match, best = live.size() == match && match <= limit ? match : 0;
             for (auto& c : points) if (c.pos > live.size()) c.pos = 0;      // from before an error
-            const Checkpoint* point = nullptr;
-            for (const auto& c : points) if (c.pos > best && c.pos <= std::min(match, limit)) { best = c.pos; point = &c; }
-            StateStore::EntryPtr file;
-            size_t file_at = 0;
-            if (store) for (const auto& e : store->entries) {
-                if (e->tokens.size() > (size_t)eng.max_seq) continue;
-                const size_t m = e->prefix().common(incoming), at = best_state(*e, std::min(m, limit));
-                common = std::max(common, m);
-                if (at > file_at) { file_at = at; file = e; }
-            }
-            if (best && file_at < best + MIN_GAIN) file = nullptr;
+            const auto [match, common, best, file_at, point, file, retry] = lookup(incoming);
             if (!file && !point && best == live.size()) return common;      // the prompt goes on where the cache ends
 
             if (file) {
@@ -382,16 +482,21 @@ private:
             if (point) {
                 work = point->work;
                 for (auto& c : points) if (c.pos > to) c.pos = 0;
-                const uint8_t* p = point->data.data();
-                for (const auto& s : state()) { write(s, 0, p, s.n); p += s.n; }
-                sync();
+                if (point->device) copy_device(point->device, true);
+                else {
+                    const uint8_t* p = point->data.data();
+                    for (const auto& s : state(eng)) { write(s, 0, p, s.n); p += s.n; }
+                    sync();
+                }
                 fprintf(stderr, "[cache] back to token %zu of %zu; the prompt has %zu\n", to, live.size(), prompt.size());
             } else {
                 work = 0;
                 for (auto& c : points) c.pos = 0;
                 if (match) fprintf(stderr, "[cache] the prompt leaves the live conversation at token %zu of %zu and there is no checkpoint before it: reading all %zu tokens\n",
                                    match, live.size(), prompt.size());
-                eng.reset_cache();
+                // prefill() resets the device state for an empty history.
+                // Discard the prefix here so it cannot be reused by ID alone.
+                eng.kv_tokens.clear();
                 return common;
             }
             eng.resume({ prompt.begin(), prompt.begin() + (ptrdiff_t)to });

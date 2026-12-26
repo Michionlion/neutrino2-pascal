@@ -1,10 +1,13 @@
 #pragma once
 #include "cuda_drv.h"
+#include "state_store.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -243,11 +246,13 @@ struct LayerWeights {
 };
 
 struct Neutrino2Weights {
-    CpuEmbedTable embed;
+    uint64_t identity = 0;    // manifest and every tensor as read, before device-specific packing
+    std::shared_ptr<const CpuEmbedTable> embeddings;
     LayerWeights layers[24];
 
     // Global tensors on GPU
     CUdeviceptr exp_lut_i8 = 0;        // [1024, 4]
+    int moe_max_x_norm2 = 0;           // squared activation norm that guarantees an int16 dot
     CUdeviceptr vocab_lut_i8 = 0;      // [1024, 4]
     CUdeviceptr router_bias_all = 0;   // [24, 128]
     CUdeviceptr msg_input_query = 0;   // [12, 4, 2304]
@@ -326,6 +331,8 @@ struct Neutrino2Weights {
         std::string hdr((size_t)hdr_len, '\0');
         if (!f.read(hdr.data(), (std::streamsize)hdr_len)) throw std::runtime_error("Weights file is truncated: " + path);
         auto entries = parse_manifest(hdr);
+        StateStore::Hash hash;
+        hash.update(hdr.data(), hdr.size());
         if (!quiet) {
             printf("[weights] Parsed FV51MAC1 manifest: %zu tensors\n", entries.size());
         }
@@ -334,6 +341,7 @@ struct Neutrino2Weights {
             f.seekg((std::streamoff)e.offset);
             if (!f.read(reinterpret_cast<char*>(dst), (std::streamsize)e.nbytes))
                 throw std::runtime_error("Weights file is truncated at " + e.name + ": " + path);
+            hash.update(dst, (size_t)e.nbytes);
         };
         std::vector<uint8_t> io_buf;
 
@@ -346,6 +354,8 @@ struct Neutrino2Weights {
         };
 
         // 1. Load CPU-resident 4-tier embeddings (~121 MiB host RAM -> 0 MiB VRAM!)
+        auto table = std::make_shared<CpuEmbedTable>();
+        CpuEmbedTable& embed = *table;
         load_vec("embed.tier_of_tok", embed.tier_of_tok);
         load_vec("embed.row_of_tok", embed.row_of_tok);
         load_vec("embed.q4_q", embed.q4_q);
@@ -359,6 +369,7 @@ struct Neutrino2Weights {
         load_vec("embed.Q", embed.Q9);
         load_vec("vocab_lut_i8", embed.vocab_lut_i8);
         load_vec("side.embed_tokens.embed_norm.weight", embed.embed_norm_w);
+        embeddings = std::move(table);
 
         // Helper to upload a tensor to GPU (or mapped pinned host RAM if allow_host_spill && over budget!)
         // tile_rows: rows of 8 x 16 bytes are stored the way n2_msg_gate_apply reads them, in tiles of 32 rows, column by column.
@@ -402,6 +413,22 @@ struct Neutrino2Weights {
 
         // 2. Global tensors & LM head (load non-MoE first so hot attention + LM-head always stay on GPU!)
         exp_lut_i8      = upload_gpu("exp_lut_i8");
+#ifdef N2_POLARIS
+        // upload_gpu leaves the 1024 four-byte codewords in io_buf. The
+        // trellis decoder only permutes and negates their components.
+        if (io_buf.size() != 1024 * 4) throw std::runtime_error("Invalid expert codebook size");
+        int max_w_norm2 = 1;
+        for (size_t i = 0; i < io_buf.size(); i += 4) {
+            int norm2 = 0;
+            for (int j = 0; j < 4; ++j) {
+                const int w = (int8_t)io_buf[i + j];
+                if (w == -128) throw std::runtime_error("Expert codebook exceeds the signed quantization range");
+                norm2 += w * w;
+            }
+            max_w_norm2 = std::max(max_w_norm2, norm2);
+        }
+        moe_max_x_norm2 = 32767 * 32767 / max_w_norm2;
+#endif
         vocab_lut_i8    = upload_gpu("vocab_lut_i8");
         router_bias_all = upload_gpu("router_bias");
         msg_input_query = upload_gpu("side.message_input.query");
@@ -528,6 +555,7 @@ struct Neutrino2Weights {
             L.moe_dn_pay = upload_gpu(P + "moe.dn_pay", /*allow_spill=*/true);
             if (host_weight_bytes > before_host) offloaded_moe_layers++;
         }
+        identity = hash.finish();
 
         if (!quiet) {
             printf("[weights] Loaded! GPU VRAM=%.1f MiB, Host RAM=%.1f MiB (embed=121 MiB, spilled_moe_layers=%d)\n",

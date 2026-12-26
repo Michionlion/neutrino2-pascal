@@ -22,6 +22,31 @@ for kv in ("q8", "q4", "fp16"):
                         "--dump-logits", out / f"{kv}-{n}.f32"], check=True)
 ```
 
-`--limit N` selects exactly the first N IDs. Each new file holds the last prompt token's logits in vocabulary order as 200,058 little-endian float32 values (800,232 bytes, no header). For a separate on-device check, replace the two dump arguments with `"--compare"` to check chunked prefill against token-by-token prefill.
+`--limit N` selects exactly the first N IDs. Each new file holds the last prompt token's logits in vocabulary order as 200,058 little-endian float32 values (800,232 bytes, no header).
+
+For a separate on-device check, keep the same executable and run the following after the dump loop. Each requested chunk must fit in the prompt at least once. With 150 IDs this exercises a full 128-token batch and a tail of 22. With 1,100 IDs it exercises four 256-token batches and a tail of 76.
+
+```python
+for n, chunk in (("150", "128"), ("1100", "256")):
+    subprocess.run([exe, "--weights", os.environ["WEIGHTS"], "--kv", "q8",
+                    "--ctx", "4096", "--chunk", chunk, "--steps", "8",
+                    "--ids-file", "tests/ids_readme.txt", "--limit", n,
+                    "--compare"], check=True)
+```
 
 Compare the two output directories with `python3 tools/compare_logits.py [--exact] REFERENCE CANDIDATE`. Use `--exact` to check for byte differences on the same device with unchanged arithmetic. For different hardware or arithmetic, review the top choices and distribution differences alongside task results. The default reports differences without treating them as failures.
+
+## V4 recurrent steps
+
+Use this optional check after changing draft kernels. Keep the native model module from a reference build, then build the candidate for the same GPU. Both modules must have the kernel interfaces expected by the candidate host code. Use only trusted builds.
+
+Once the candidate is built, set `REFERENCE` to the saved module, `WEIGHTS` to the target weights and `DRAFTER` to the V4 draft weights. For Polaris run
+
+```sh
+python3 tools/build.py --target polaris --cpp-only --src src/test_recurrence.cpp --out build/polaris/test_recurrence
+build/polaris/test_recurrence "$WEIGHTS" "$DRAFTER" "$REFERENCE" build/polaris/n2_kernels.hsaco
+```
+
+For Pascal use `--target pascal`, the `build` directory and `n2_kernels_sm61.cubin`. For Blackwell use `--target blackwell`, `build/blackwell` and `n2_kernels_sm120.cubin`. Use an `.exe` output name on Windows.
+
+The test seeds all three K/V rings, the target state and the embedding with deterministic data. It compares the compact logits, recurrent state, new K/V rows, proposal ID and confidence at seven depths and 27 positions through 131062. Both modules must match the reference's eager execution bit for bit, including two graph runs. A pass reports 945 comparisons and actual graph launches for each module. Use the public prompt tests separately to check end-to-end generation.

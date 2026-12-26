@@ -258,6 +258,7 @@ struct GpuContext {
     CudaDriver cu;
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
+    bool owns_context = true;
 #endif
     CUstream stream = nullptr;
     CUmodule mod = nullptr;                 // the model\'s kernels
@@ -324,6 +325,28 @@ struct GpuContext {
             // Use what is free now, minus room for the kernels' code and the driver's own allocations
             vram_cap_bytes = info.free_vram > (1024ULL << 20) ? info.free_vram - (VRAM_HEADROOM_MIB << 20) : info.free_vram;
         }
+    }
+
+    // Borrow the owner's context and model module. Streams, graphs, temporary
+    // modules (e.g. vision) and allocations belong to this session alone.
+    void attach(const GpuContext& owner, uint64_t budget) {
+#ifdef N2_POLARIS
+        if (stream || !owner.stream || !owner.mod || !budget) throw std::logic_error("invalid session attachment");
+        info = owner.info;
+        make_current();  // HIP's current device is per thread.
+#else
+        if (ctx || !owner.ctx || !owner.mod || !budget) throw std::logic_error("invalid session attachment");
+        cu = owner.cu;
+        dev = owner.dev;
+        info = owner.info;
+        owns_context = false;
+        ctx = owner.ctx;
+#endif
+        mod = owner.mod;
+        vram_cap_bytes = budget;
+        CUstream s = nullptr;
+        cu.check(cu.cuStreamCreate(&s, CU_STREAM_NON_BLOCKING), "slot stream");
+        stream = s;
     }
 
     void load_module(const unsigned char* native, size_t native_sz, const unsigned char* ptx, size_t ptx_sz) {
@@ -504,7 +527,7 @@ struct GpuContext {
         modules.clear(); mod = nullptr;
         if (stream) { cu.cuStreamDestroy_v2(stream); stream = nullptr; }
 #ifndef N2_POLARIS
-        cu.cuCtxDestroy_v2(ctx);
+        if (owns_context) cu.cuCtxDestroy_v2(ctx);
         ctx = nullptr;
 #endif
     }

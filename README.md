@@ -7,6 +7,8 @@ A zero-dependency native **Windows & Linux** CUDA inference engine for **[Fermio
 
 ---
 
+For the **Radeon RX 580 2048SP (8 GiB, gfx803)**, use the [Linux Polaris build](#linux-on-amd-polaris-gfx803). For **GeForce RTX 50 series (sm_120)**, see the [native Blackwell build and concurrent server](tests/slots.md). The targets share the model files, drafter, image encoder, sampling and API. The prebuilt Pascal packages below require NVIDIA hardware.
+
 ## Download & Run (Zero Installs)
 
 ### Windows x64
@@ -60,8 +62,8 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
   - The chunk buffers take 128 MiB for 512 tokens and 86 MiB for 256, because buffers that are never in use at the same time share memory, and the attention takes 128 tokens at a time. The chunk is halved automatically when they would push weights out of VRAM.
 - **Speculative Decoding (`--draft <file>`):** [Neutrino-2-Draft](https://huggingface.co/FermionResearch/Neutrino-2-Draft) proposes up to 7 tokens, the model checks them in one pass, and only tokens it would have produced itself are kept. Greedy output is identical to plain decoding. It takes about 200 MiB of VRAM. When the last 6 tokens already occurred in the conversation, what followed them there is proposed instead, without using the drafter: on a GTX 1060, returning an edited file runs at 90 tok/s and quoting a log at 85.
 - **Prompt Reuse (`src/n2_prefix_cache.h`):** a prompt that was read before is not read again. The logits are bit-identical to reading all of it.
-  - *Rewinding:* besides the K/V, the model has short-conv states and 1,024-token attention rings that exist only for the last token. The server copies them to RAM (`--checkpoints`, 94 MiB each at `Q8_0` with the drafter) at the end of the system messages and of the last two prompts. A new chat, a retry, an edited message, or a reply that comes back changed goes on from the nearest one.
-  - *On disk* (`--cache-dir <dir>`, off by default). The server saves system messages, conversations it is about to replace and, during long requests, progress about every 25 seconds of reading or decoding. Checkpoints with the same beginning share its K/V rows. Give each server its own directory and enough space for the rows and a replacement checkpoint. `--cache-size` limits the total, evicting old conversations before system messages. The files are private and checksummed. They contain **unencrypted conversation tokens**.
+  - *Rewinding* saves short-convolution state and attention rings at the end of the system messages and the last two prompts. With the drafter, each `Q8_0` checkpoint includes the 8,192-token draft ring and takes 126 MiB. A new chat, retry or edit resumes from the nearest matching checkpoint. Use `--checkpoints` to change how many the server keeps.
+  - *On disk* (`--cache-dir <dir>`, off by default). The server saves system messages, conversations it is about to replace and, during long requests, progress about every 25 seconds of reading or decoding. Checkpoints with the same beginning share its K/V rows. Give each server its own directory and enough space for the rows and a replacement checkpoint. `--cache-size` limits the total, evicting old conversations before system messages. It includes what runs with another `--slots` left in the directory. That is kept for when you switch back, and goes first when space is needed. The files are private and checksummed. They contain **unencrypted conversation tokens**.
   - *After an error or restart*, retry with the same prompt, sampling settings, seed, tools, schemas, stop strings and token limit. The server replays any saved unfinished reply from the beginning, then continues it. Discard any partial stream from the first attempt. Each saved reply can be resumed once. If the client disconnected, a retry starts a fresh reply.
 - **Pictures (`--vision <file>`):** Neutrino-2 was made from Inkling-2-Mini and still understands the output of that model's vision transformer, although it is released without one. `tools/fetch_vision.py` downloads the encoder (607 MiB) from [the original](https://huggingface.co/thinkingmachines/Inkling-2-Mini).
   - *No VRAM:* pictures are encoded in the chunk buffers, which are idle until the prompt is read. The weights are copied from the file one layer at a time. RAM holds them only as file cache, which the system can take back.
@@ -148,6 +150,31 @@ python3 -m venv .venv-linux
 ./.venv-linux/bin/python tools/build.py --src src/main.cpp --out build/neutrino2
 ```
 
+On Linux x86-64, add `--fast-embed` when rebuilding kernels to embed the same bytes through assembly. Compiling the generated file then takes about a second instead of about a minute. Later `--cpp-only` builds reuse the result. Builds of the same target in one checkout take turns; different targets can build in parallel. After changing the embedding code, run `python3 -m unittest tests.test_embed_kernels`. After changing the build lock, run `python3 -m unittest tests.test_build_lock`.
+
+### Linux on AMD Polaris (gfx803)
+
+This source target is tuned for the 32-CU RX 580 2048SP on x86-64 Linux. It needs the kernel's `amdgpu` driver, access to `/dev/kfd` and the GPU's render node, Python 3.10+, a C++20 `g++`, Clang 21 and LLD 21.
+
+The helper uses `curl`, `sha256sum` and `dpkg-deb` to verify and extract seven pinned AMD packages under `build/polaris/runtime`. It makes no system changes. These HIP 6.3.4 binaries require an Ubuntu 24.04-compatible host ABI (`GLIBC_2.38`, `GLIBCXX_3.4.32`) and the system NUMA, ELF, DRM and AMDGPU DRM libraries. On other distributions, check the host libraries or set `ROCM_PATH` to an existing compatible runtime and skip the fetch step.
+
+```bash
+tools/fetch_polaris.sh
+python3 tools/build.py --target polaris
+# Put neutrino-2-mac.weights and tokenizer.json in build/polaris/models/
+build/polaris/neutrino2 --prompt 'What is 17 times 23?' --temp 0
+```
+
+Set `ROCM_PATH` to use an existing compatible installation and `HIP_CLANG` to select a different compiler. The executable embeds native gfx803 code and links the selected HIP runtime. Keep that runtime available. The default cache is Q8 with a 131,072-token context (65,536 for FP16). Startup reports the actual allocation and any offload. Pass `--draft FILE` and `--vision FILE` to load the optional models. Device arithmetic can round differently, so disk checkpoints are target-specific.
+
+For a comparable plain decode measurement on either GPU, use `--bench --ctx 16384 --kv q8` without a drafter. To check every batch width against single-token logits locally, run the following from the project root.
+
+```bash
+python3 tools/build.py --target polaris --cpp-only --src src/test_parity.cpp --out build/polaris/test_parity
+build/polaris/test_parity --weights build/polaris/models/neutrino-2-mac.weights \
+  --kv q8 --compare --chunk 2,3,4,5,6,7,8,9,16,31,64,128,256
+```
+
 ## OpenAI-Compatible API
 
 `POST /v1/chat/completions` follows the OpenAI Chat Completions format, streaming or not.
@@ -176,7 +203,7 @@ python3 -m venv .venv-linux
 - `src/n2_vision.cu`, `src/n2_vision.h` — the picture encoder; `src/image_input.h` — decoding, scaling and token IDs of pictures (tests: `src/test_image_input.cpp`); `src/third_party/` — [stb_image](https://github.com/nothings/stb) and [simplewebp](https://github.com/MikuAuahDark/simplewebp)
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture
 - `src/sampler.h` — picks the next token on the CPU; `src/copy_draft.h` — drafts copied from the conversation; tests: `src/test_sampler.cpp`, `src/test_copy_draft.cpp`
-- `src/n2_prefix_cache.h` — checkpoints in RAM and saved conversations; `src/state_store.h` — their files; tests: `src/test_prefix_cache.cpp` (needs the GPU), `src/test_state_store.cpp`
+- `src/n2_prefix_cache.h` — checkpoints in RAM and saved conversations; `src/state_store.h` — their files; tests: `src/test_prefix_cache.cpp` (needs the GPU), `src/test_state_store.cpp`, `src/test_model_identity.cpp` (every loaded tensor counts towards the identity)
 - `src/n2_draft.h` — Neutrino-2-Draft loader and draft steps
 - `src/n2_kv_tail.h` — K/V rows beyond VRAM: pinned-RAM storage and streaming
 - `src/fv51_weights.h` — `FV51MAC1` parser, CPU 4-tier embeddings, VRAM budget + pinned-host spillover
@@ -191,5 +218,6 @@ python3 -m venv .venv-linux
 - `src/main.cpp` — CLI, interactive chat, benchmark, and server entrypoint
 - `tools/chat_golden.py`, `src/test_chat_format.cpp` — template golden tests; `tools/tokenizer_golden.py`, `src/test_tokenizer.cpp` — tokenizer golden tests; `tools/api_test.py` — end-to-end server checks
 - `src/test_parity.cpp` — oracle parity and stage profile; `--compare --chunk 256,64` checks that chunked prefill is bit-identical to token-by-token
+- `src/test_quality.cpp` — teacher-forced loss of fixed token IDs, one token at a time or from a chunked prefill; see [tests/quality.md](tests/quality.md)
 - `tools/build.py` — NVRTC + `ptxas -arch=sm_61` register/spill audit + static `/MT` MSVC build script
 - `launchers/` — Double-click Windows `.bat` launchers
