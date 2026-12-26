@@ -131,6 +131,8 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 ## Building from Source (Windows & Linux)
 
+To build from source for a GTX 1060 Mobile, RX 580 2048SP or RTX 5070 Ti, follow the [local inference guide](LOCAL_INFERENCE.md).
+
 Requirements:
 - **Windows:** Visual Studio 2022/2026 (MSVC x64) + Python 3.10+
 - **Linux:** `g++` (C++20) + Python 3.10+
