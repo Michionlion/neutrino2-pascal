@@ -4734,22 +4734,26 @@ __device__ __forceinline__ void fma_rows_tokens(const float (*w)[4], const float
 // columns, sc[(tile * n_groups + group) * 32 + lane] the fp16 scale.
 // Unscaled dot products for rows (tile0 + r) * 32 + lane. Columns are staged from s_x[t][c0] on.
 // The table repeats every 16 lanes and a shuffle reads the low 5 bits of the lane index, so the weights' bits need no masking.
-template <int R, int NT, int XC, int ENTRIES = 0>
+template <int R, int NT, int XC, int ENTRIES = 0, bool OUTPUT = false>
 __device__ __forceinline__ void nf4_dots(const uint4* __restrict__ pay, int tile0, int n_groups, int g, int lane, float lut,
                                          const float4 (*s_x)[XC], int c0, float (*gsum)[NT], const uint32_t* table = nullptr) {
     #pragma unroll
     for (int r = 0; r < R; ++r)
         #pragma unroll
         for (int t = 0; t < NT; ++t) gsum[r][t] = 0.0f;
-    constexpr bool single = BLACKWELL && NT == 1 && R == 1;
-    constexpr int CH = ENTRIES == 256 ? 4 : ((POLARIS && NT <= 3) || single ? 2 : 1);
+    // Split Blackwell projections can overlap packet loads. Leave the wide
+    // prompt tiles alone and limit live packets for the larger QKV kernels.
+    constexpr bool split = BLACKWELL && R == 1 && XC == 32;
+    constexpr int CH = OUTPUT ? (NT == 1 ? 4 : 2) :
+                       split ? (NT == 4 || NT >= 7 ? 1 : 2) :
+                       ENTRIES == 256 ? 4 : POLARIS && NT <= 3 ? 2 : 1;
     #pragma unroll CH
     for (int ch = 0; ch < 4; ++ch) {
         uint4 p[R];
         #pragma unroll
         for (int r = 0; r < R; ++r) p[r] = __ldg(pay + (((size_t)(tile0 + r) * n_groups + g) << 7) + (ch << 5) + lane);
-        // Keep the larger prefill loop short. Decode and the draft still fully unroll.
-        constexpr int UNROLL = POLARIS || R == 2 || single ? 8 : R == 1 ? 2 : 4;
+        constexpr int UNROLL = split ? (NT == 4 && !OUTPUT ? 4 : 8) :
+                               POLARIS || R == 2 ? 8 : R == 1 ? 2 : 4;
         #pragma unroll UNROLL
         for (int h = 0; h < 8; ++h) {
             float w[R][4];
@@ -4773,8 +4777,9 @@ __device__ __forceinline__ void nf4_dots(const uint4* __restrict__ pay, int tile
 template <int R, int NT, int XC, int ENTRIES = 0>
 __device__ __forceinline__ void nf4_group(const uint4* __restrict__ pay, const uint16_t* __restrict__ sc, int tile0, int n_groups, int g,
                                           int lane, float lut, const float4 (*s_x)[XC], int c0, float (*part)[NT], const uint32_t* table = nullptr) {
-    // Overlap the scale load with the first weight packet in 3072-column GEMVs.
-    const bool early = POLARIS && NT == 1 && R == 1 && n_groups == 24;
+    // Overlap the scale load with the first weight packet.
+    const bool early = (POLARIS && NT == 1 && R == 1 && n_groups == 24) ||
+                       (BLACKWELL && R == 1 && XC == 32);
     auto read_scale = [&](int r) { return h2f(__ldg(sc + (((size_t)(tile0 + r) * n_groups + g) << 5) + lane)); };
     const float first_scale = early ? read_scale(0) : 0.0f;
     float gsum[R][NT];
@@ -4800,7 +4805,7 @@ __device__ __forceinline__ void nf5_group(const uint8_t* __restrict__ pay, const
         for (int t = 0; t < NT; ++t) gsum[r][t] = 0.0f;
         hi[r] = __ldg(reinterpret_cast<const uint2*>(pay + ((size_t)(tile0 + r) * 36 + g) * 1280ULL + 1024) + lane);
     }
-    constexpr int HF = PAIRS ? 2 : 1;
+    constexpr int HF = PAIRS || (BLACKWELL && R == 1 && XC == 32) ? 2 : 1;
     #pragma unroll HF
     for (int hf = 0; hf < 2; ++hf) {
         uint4 p[R];
@@ -4840,7 +4845,7 @@ __device__ __forceinline__ float eora_add(float sum, const uint16_t* __restrict_
     #pragma unroll
     for (int c = 0; c < 8; ++c) {
         const uint2 a4 = __ldg(ap + (c << 5));
-        const float4 u4 = *reinterpret_cast<const float4*>(up + (c << 2));
+        const float4 u4 = *reinterpret_cast<const float4*>(up + 4 * c);
         sum = __fmaf_rn(h2f(a4.x & 0xFFFFu), u4.x, sum);
         sum = __fmaf_rn(h2f(a4.x >> 16),     u4.y, sum);
         sum = __fmaf_rn(h2f(a4.y & 0xFFFFu), u4.z, sum);
@@ -5260,9 +5265,11 @@ __device__ __forceinline__ void attn_qkv_split(N2_QKV_PARAMS) {
     constexpr int R = n2_launch::q_rows(NT), WPR = n2_launch::QWarps;
     __shared__ float4 s_x[WPR][NT][32];
     __shared__ float s_red[R * NT * 6][32];
-    // Place K/V after the first 32 tiles so its NF5 work overlaps later NF4 tiles.
+    // Start the costlier K/V tiles early so the NF4 tiles can overlap them.
+    // Polaris rotates 96 tiles. Blackwell rotates only the 64 K/V tiles.
     const unsigned tile = blockIdx.x * R;
-    const int gt = POLARIS ? (tile < 96 ? tile + 176 : tile - 96) : tile;
+    const int gt = POLARIS ? (tile < 96 ? tile + 176 : tile - 96) :
+                   BLACKWELL && NF5 && NT >= 7 ? (tile < 64 ? tile + 208 : tile - 64) : tile;
     const int lane = threadIdx.x & 31;
     if (gt >= 204 && gt < 208) return;
     const QkvTile m = qkv_tile(gt, N2_QKV_ARGS);
@@ -5313,8 +5320,67 @@ N2_QKV_SMALL(5)
 N2_QKV_SMALL(6)
 N2_QKV_SMALL(8)
 
-// O projection with EoRA of N2_OPROJ_R row tiles and NT tokens: sum[r][t] in warp 0.
 #define N2_OPROJ_R n2_launch::ORows
+#ifdef N2_BLACKWELL
+// Only 72 output tiles. Give each warp one or two 128-column groups per
+// token, then one warp per token to reconstruct the eight 384-column sums.
+template <int NT>
+__device__ __forceinline__ float oproj_decode(const uint4* pay, const uint16_t* sc, const float* x) {
+    constexpr int groups = 3072 / 128, warps = n2_launch::o_warps(NT), count = groups / warps;
+    static_assert(N2_OPROJ_R == 1 && count * warps == groups && NT <= warps);
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, tile = blockIdx.x;
+    union Scratch {
+        float4 x[warps][NT][32];
+        struct { float dot[groups][NT][32], scale[groups][32]; } reduce;
+    };
+    static_assert(sizeof(Scratch) <= 48 * 1024);
+    __shared__ Scratch s;
+    float dot[count][NT], scale[count];
+    const float lut = c_NF4[lane & 15];
+    #pragma unroll
+    for (int i = 0; i < count; ++i) {
+        const int g = wid + i * warps;
+        scale[i] = h2f(__ldg(sc + (tile * groups + g) * 32 + lane));
+        #pragma unroll
+        for (int t = 0; t < NT; ++t)
+            s.x[wid][t][lane] = __ldg(reinterpret_cast<const float4*>(x + t * 3072 + g * 128) + lane);
+        __syncwarp();
+        nf4_dots<1, NT, 32, 0, true>(pay, tile, groups, g, lane, lut, s.x[wid], 0, dot + i);
+        if constexpr (count > 1) __syncwarp();
+    }
+    __syncthreads();   // finished reading x, reuse its space for the reduction
+    #pragma unroll
+    for (int i = 0; i < count; ++i) {
+        const int g = wid + i * warps;
+        s.reduce.scale[g][lane] = scale[i];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) s.reduce.dot[g][t][lane] = dot[i][t];
+    }
+    __syncthreads();
+    if (wid >= NT) return 0.0f;
+    float sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float part = 0.0f;
+        #pragma unroll
+        for (int g = 3 * i; g < 3 * i + 3; ++g)
+            part = __fmaf_rn(s.reduce.dot[g][wid][lane], s.reduce.scale[g][lane], part);
+        sum = i ? sum + part : part;
+    }
+    return sum;
+}
+
+template <int NT>
+__device__ __forceinline__ void oproj_small(const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
+                                            const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out) {
+    const int t = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    float sum = oproj_decode<NT>(o_pay, o_sc, o_rot);
+    if (t >= NT) return;
+    if (o_eora_A && o_eora_u) sum = eora_add(sum, o_eora_A, blockIdx.x, lane, o_eora_u + t * 32);
+    out[t * 2304 + blockIdx.x * 32 + lane] = sum;
+}
+#else
+// O projection with EoRA of N2_OPROJ_R row tiles and NT tokens: sum[r][t] in warp 0.
 template <int NT>
 __device__ __forceinline__ void oproj_split(const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
                                             const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float (*sum)[NT]) {
@@ -5341,6 +5407,7 @@ __device__ __forceinline__ void oproj_small(const uint4* __restrict__ o_pay, con
         #pragma unroll
         for (int t = 0; t < NT; ++t) out[(size_t)t * 2304 + ((blockIdx.x * N2_OPROJ_R + r) << 5) + threadIdx.x] = sum[r][t];
 }
+#endif
 #define N2_OPROJ_SMALL(NT) \
 extern "C" __global__ void n2_oproj_t##NT(const uint4* o_pay, const uint16_t* o_sc, const float* o_rot, const uint16_t* o_eora_A, const float* o_eora_u, float* out) { \
     oproj_small<NT>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, out); \
@@ -5358,38 +5425,9 @@ N2_OPROJ_SMALL(7)
 
 #ifdef N2_BLACKWELL
 N2_OPROJ_SMALL(8)
-
-// A block per output tile leaves about one block per SM. Give each of its 24
-// column groups a warp, then reproduce the original eight 384-column sums.
-__device__ __forceinline__ float oproj_decode(const uint4* pay, const uint16_t* sc, const float* x) {
-    constexpr int groups = 3072 / 128;
-    static_assert(N2_OPROJ_R == 1 && n2_launch::ODecodeWarps == groups);
-    const int lane = threadIdx.x & 31, g = threadIdx.x >> 5, tile = blockIdx.x;
-    __shared__ float4 sx[groups][1][32];
-    __shared__ float dot[groups][32], scale[groups][32], partial[8][32];
-    sx[g][0][lane] = __ldg(reinterpret_cast<const float4*>(x) + threadIdx.x);
-    __syncwarp();
-    float d[1][1];
-    nf4_dots<1, 1, 32>(pay, tile, groups, g, lane, c_NF4[lane & 15], sx[g], 0, d);
-    dot[g][lane] = d[0][0];
-    scale[g][lane] = h2f(__ldg(sc + (tile * groups + g) * 32 + lane));
-    __syncthreads();
-    if (g < 8) {
-        float a = 0.0f;
-        #pragma unroll
-        for (int i = 3 * g; i < 3 * g + 3; ++i) a = __fmaf_rn(dot[i][lane], scale[i][lane], a);
-        partial[g][lane] = a;
-    }
-    __syncthreads();
-    if (g != 0) return 0.0f;
-    float a = partial[0][lane];
-    #pragma unroll
-    for (int i = 1; i < 8; ++i) a += partial[i][lane];
-    return a;
-}
 #endif
 
-// One token: O projection, EoRA, short conv and residual in one launch. One block of ODecodeWarps per group of N2_OPROJ_R tiles.
+// One token: O projection, EoRA, short conv and residual in one launch.
 extern "C" __global__ void n2_oproj_sconv_resid_1tok(
     const uint4* __restrict__ o_pay,
     const uint16_t* __restrict__ o_sc,
@@ -5405,7 +5443,7 @@ extern "C" __global__ void n2_oproj_sconv_resid_1tok(
 ) {
     float sums[N2_OPROJ_R][1];
 #ifdef N2_BLACKWELL
-    sums[0][0] = oproj_decode(o_pay, o_sc, o_rot);
+    sums[0][0] = oproj_decode<1>(o_pay, o_sc, o_rot);
     if (threadIdx.x < 32 && o_eora_A && o_eora_u)
         sums[0][0] = eora_add(sums[0][0], o_eora_A, blockIdx.x, threadIdx.x, o_eora_u);
 #else

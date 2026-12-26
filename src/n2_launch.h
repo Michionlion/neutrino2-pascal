@@ -65,7 +65,12 @@ __device__
 #endif
 constexpr int q_rows(int tokens) { return !SplitQKV || (POLARIS && tokens >= 5) ? 2 : 1; }
 constexpr int ORows = SplitQKV ? 1 : 2;
-constexpr int ODecodeWarps = BLACKWELL ? 24 : 8;
+// Blackwell uses one warp per NF4 group for one or two tokens. For
+// larger batches, let each warp cover two groups to bound shared memory.
+#if defined(__CUDACC__) || defined(__HIP__)
+__device__
+#endif
+constexpr int o_warps(int tokens) { return BLACKWELL ? (tokens <= 2 ? 24 : 12) : 8; }
 constexpr int HeadTokens = POLARIS ? 4 : 8;
 constexpr int HeadTiles = POLARIS ? 4 : 8, HeadTiles8 = POLARIS ? 4 : 16;
 constexpr int DraftRows = POLARIS ? 1 : 2, DraftWarps = POLARIS ? 8 : 4;

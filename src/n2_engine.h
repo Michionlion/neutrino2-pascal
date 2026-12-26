@@ -1472,7 +1472,7 @@ struct Neutrino2Engine {
                 void* args[] = { &op, &os, &d_o_rot, &ea, &eu,
                                  &pac, &kv.o_sconv,
                                  &d_hidden, &d_resid, &push_dst, &rep };
-                launch_b(7, fn_oproj_sconv_resid, 72 / n2_launch::ORows, 1, 1, 32 * n2_launch::ODecodeWarps, 1, 1, args);
+                launch_b(7, fn_oproj_sconv_resid, 72 / n2_launch::ORows, 1, 1, 32 * n2_launch::o_warps(1), 1, 1, args);
                 if (rep) stack_len++;
             }
 
@@ -1938,7 +1938,7 @@ struct Neutrino2Engine {
                 if (nq > small_t) project_dense(true, nq, args);
                 else for (int t = 0, n; t < nq; t += n) {       // split at most once when the batch exceeds the largest kernel
                     n = t ? nq - t : nq > OPROJ_T ? (nq + 1) / 2 : nq;
-                    launch_b(7, fn_oproj[n], 72 / n2_launch::ORows, 1, 1, 256, 1, 1, args);
+                    launch_b(7, fn_oproj[n], 72 / n2_launch::ORows, 1, 1, 32 * n2_launch::o_warps(n), 1, 1, args);
                     rot += (uint64_t)n * 3072 * sizeof(float); out += (uint64_t)n * HB; if (eu) eu += (uint64_t)n * 32 * sizeof(float);
                 }
 
