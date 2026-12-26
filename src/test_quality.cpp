@@ -189,6 +189,7 @@ int main(int argc, char** argv) {
         int chunk = 0;      // 0 = token by token
         uint64_t chunk_ram = 0;     // MiB, 0 = default
         bool no_graph = false, allow_drift = false;
+        int int8_passes = 0;
         std::string ids_path, tsv_path, dump_path;
 
         for (int i = 1; i < argc; ++i) {
@@ -221,6 +222,7 @@ int main(int argc, char** argv) {
             else if (a == "--chunk") number(chunk);
             else if (a == "--chunk-ram") number(chunk_ram);
             else if (a == "--allow-width-drift") allow_drift = true;
+            else if (a == "--int8-passes") int8_passes = Neutrino2Engine::parse_int8_passes(next());
             else if (a == "--no-graph") no_graph = true;
             else throw std::runtime_error("unrecognized option: " + a);
         }
@@ -252,6 +254,7 @@ int main(int argc, char** argv) {
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
         eng.max_chunk = eng.prefill_chunk = chunk ? chunk : 1;
+        eng.int8_passes = int8_passes;
         eng.init(weights, ctx, kv, cap_mib, 0, false);
         if (chunk && eng.chunk_cap != chunk)
             throw std::runtime_error("--chunk " + std::to_string(chunk) + " does not fit, there is room for " +
@@ -306,6 +309,7 @@ int main(int argc, char** argv) {
         hash.update(ids.data(), ids.size() * sizeof(uint32_t));
         printf("[quality] %s K/V, ctx %d, start %zu, %zu positions (%zu..%zu), %s\n",
                kv_mode_name(kv), ctx, start, count, start, ids.size() - 1, how.c_str());
+        if (int8_passes) printf("[quality] INT8 attention projections in the last %d passes\n", int8_passes);
         printf("[quality] Mean NLL %.12g nats, perplexity %.12g, top-1 accuracy %.2f%% (%zu/%zu)\n",
                sum / count, std::exp(sum / count), 100.0 * correct / count, correct, count);
         printf("[quality] %zu token IDs, ID hash %016llx, model identity %016llx\n",

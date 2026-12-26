@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
         int n_steps = 8;
         bool do_profile = false;
         bool compare = false, no_graph = false, have_ids = false;
-        int kv_rows = 0;
+        int kv_rows = 0, int8_passes = 0;
         size_t limit = 0;
         std::string dump_path;
         std::vector<uint32_t> chunks = { 64 };  // prefill chunk sizes; --compare checks each of them
@@ -163,6 +163,7 @@ int main(int argc, char** argv) {
             }
             else if (a == "--dump-logits") dump_path = next();
             else if (a == "--kv-vram-ctx") number(kv_rows);
+            else if (a == "--int8-passes") int8_passes = Neutrino2Engine::parse_int8_passes(next());
             else if (a == "--no-graph") no_graph = true;
             else if (a == "--profile") do_profile = true;
             else if (a == "--chunk") chunks = parse_id_list(next());
@@ -194,9 +195,11 @@ int main(int argc, char** argv) {
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
         eng.kv_vram_rows = kv_rows;
+        eng.int8_passes = int8_passes;
         eng.max_chunk = eng.prefill_chunk = (int)*std::max_element(chunks.begin(), chunks.end());
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights, ctx, kv, cap_mib, 0, false);
+        if (eng.int8_count()) printf("[int8] attention projections in the last %d of %d passes\n", eng.int8_count(), eng.NUM_PASSES);
         if (*std::max_element(chunks.begin(), chunks.end()) > (uint32_t)std::max(eng.chunk_cap, 1))
             throw std::runtime_error("requested --chunk exceeds the allocated capacity, check --cap and --ctx");
         if (compare) {

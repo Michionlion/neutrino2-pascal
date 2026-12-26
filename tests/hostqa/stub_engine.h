@@ -59,6 +59,9 @@ struct Neutrino2Engine {
     int max_seq = 0, kv_vram_rows = 0, pos = 0, last_start = 0, prefill_chunk = 1024, max_chunk = 1024, min_chunk = 16, chunk_cap = 1024, small_t = SMALL_T, picture_tokens = 0;
     size_t extra_reserve = 0, kv_bytes_total = 0, scratch_bytes_total = 0;
     bool use_cuda_graphs = true, draft_on = false;
+    int int8_passes = 0;        // built like Blackwell, which has none
+    static int parse_int8_passes(const std::string& n) { if (n != "0") throw std::runtime_error("--int8-passes needs the Pascal build"); return 0; }
+    static int int8_count() { return 0; }
     KvTail tail;
     struct { int cap = 0; } wide;
     size_t decode_graph_launches() const { return 0; }

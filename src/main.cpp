@@ -113,6 +113,10 @@ static void print_help() {
         "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 512, less if VRAM is tight,\n"
         "                         up to 1024 while buffers for K/V in RAM are idle)\n"
 #endif
+#if !defined(N2_BLACKWELL) && !defined(N2_POLARIS)
+        "  --int8-passes <N>      Experimental: INT8 attention projections in the last N of 48 passes (default: 0)\n"
+        "                         Reads prompts faster. Answers can change. Each N keeps its own --cache-dir entries\n"
+#endif
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
         "  --device <idx>         GPU index (default: 0)\n"
         "  --no-graph             Disable GPU graph capture\n\n"
@@ -329,6 +333,7 @@ int main(int argc, char** argv) {
         std::string weights_path, tok_path, single_prompt, encode_text;
         std::string kv_str = "q8", draft_path, vision_path;
         int image_tokens = 1024;
+        int int8_passes = 0;
         std::string effort = "medium";
         int ctx = 0;
         int prefill_chunk = BLACKWELL ? 1024 : 512, max_chunk = Neutrino2Engine::MAX_CHUNK, kv_vram_rows = -1;
@@ -373,6 +378,7 @@ int main(int argc, char** argv) {
             else if (a == "--ctx" && i + 1 < argc) ctx = int_arg(a, argv[++i]);
             else if (a == "--kv-vram-ctx" && i + 1 < argc) kv_vram_rows = int_arg(a, argv[++i]);
             else if (a == "--prefill-chunk" && i + 1 < argc) max_chunk = prefill_chunk = std::max(1, int_arg(a, argv[++i]));
+            else if (a == "--int8-passes" && i + 1 < argc) int8_passes = Neutrino2Engine::parse_int8_passes(argv[++i]);
             else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = (uint64_t)std::max(0, int_arg(a, argv[++i]));
             else if (a == "--device" && i + 1 < argc) dev_idx = int_arg(a, argv[++i]);
             else if (a == "--port" && i + 1 < argc) port = int_arg(a, argv[++i]);
@@ -507,6 +513,7 @@ int main(int argc, char** argv) {
         eng.prefill_chunk = prefill_chunk; eng.max_chunk = max_chunk;
         if (!vision_path.empty()) eng.min_chunk = eng.min_vision_chunk(image_tokens);    // the encoder borrows chunk scratch
         eng.kv_vram_rows = kv_vram_rows;
+        eng.int8_passes = int8_passes;
         if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false, slots);
@@ -514,6 +521,8 @@ int main(int argc, char** argv) {
         printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, GPU Graphs %s)\n",
                load_s, eng.gpu.vram_peak / 1048576.0,
                (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "available" : "disabled");
+
+        if (eng.int8_count()) printf("[startup] Experimental INT8 attention projections in the last %d of %d passes\n", eng.int8_count(), eng.NUM_PASSES);
 
         // Initialize and capture on one thread before publishing the listener.
         // Extra sessions must drain before the first engine destroys the context.
@@ -555,6 +564,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < slots; ++i) {
             auto next = std::make_unique<Neutrino2Engine>();
             next->use_cuda_graphs = eng.use_cuda_graphs;
+            next->int8_passes = eng.int8_passes;
             next->attach_session(eng.gpu, eng.W, ctx, kv, eng.prefill_chunk, eng.attached_budget() + checkpoint_bytes);
             warm(*next);
             extra.push_back(std::move(next));

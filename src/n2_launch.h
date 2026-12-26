@@ -74,4 +74,7 @@ constexpr int o_warps(int tokens) { return BLACKWELL ? (tokens <= 2 ? 24 : 12) :
 constexpr int HeadTokens = POLARIS ? 4 : 8;
 constexpr int HeadTiles = POLARIS ? 4 : 8, HeadTiles8 = POLARIS ? 4 : 16;
 constexpr int DraftRows = POLARIS ? 1 : 2, DraftWarps = POLARIS ? 8 : 4;
+// Optional INT8 attention projections (--int8-passes), Pascal only. Q and O decode a weight once for 16 tokens, K and V for 13.
+// One token uses a warp per 384 columns. Enumerators, so that the other targets' modules stay the same.
+enum : int { I8Rows = 2, I8Tokens = 16, I8KVTokens = 13, I8DecodeWarps = 6 };
 }

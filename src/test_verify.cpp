@@ -1,5 +1,5 @@
 // Compare every verification row with single-token decoding, including partial commits.
-// test_verify WEIGHTS DRAFTER [KV [VRAM_ROWS]] [--require-graphs]
+// test_verify WEIGHTS DRAFTER [KV [VRAM_ROWS]] [--require-graphs] [--int8-passes N]
 // test_verify --self-test    (no GPU or weights needed, also run with UBSan)
 #include "n2_engine.h"
 #include <climits>
@@ -229,15 +229,22 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
+        int int8_passes = 0;
+        if (argc > 2 && std::string(argv[argc - 2]) == "--int8-passes") {
+            int8_passes = Neutrino2Engine::parse_int8_passes(argv[argc - 1]);
+            argc -= 2;
+        }
         const bool strict = argc > 1 && std::string(argv[argc - 1]) == "--require-graphs";
         if (strict) --argc;
-        if (argc < 3 || argc > 5) throw std::runtime_error("usage: test_verify WEIGHTS DRAFTER [KV [VRAM_ROWS]] [--require-graphs]");
+        if (argc < 3 || argc > 5) throw std::runtime_error("usage: test_verify WEIGHTS DRAFTER [KV [VRAM_ROWS]] [--require-graphs] [--int8-passes N]");
         KvMode kv = KV_Q8;
         if (argc > 3 && !parse_kv_mode(argv[3], kv)) throw std::runtime_error("invalid KV mode");
         Neutrino2Engine e;
         e.kv_vram_rows = argc > 4 ? std::stoi(argv[4]) : 0;
+        e.int8_passes = int8_passes;
         e.extra_reserve = e.draft_reserve(e.prefill_chunk);
         e.init(argv[1], 2048, kv);
+        if (e.int8_count()) printf("[int8] attention projections in the last %d of %d passes\n", e.int8_count(), e.NUM_PASSES);
         if constexpr (POLARIS) check_moe_split(e);
         e.load_drafter(argv[2]);
         e.warm_up(true);
