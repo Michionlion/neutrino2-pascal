@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
         for (int module = 0; module < 2; ++module) {
             load_module(e, argv[3 + module]);
             DraftHead d;
-            d.load(e.gpu, argv[2], batch, e.VOCAB, scratch);
+            d.load(e.gpu, argv[2], batch, scratch);
             seed(e.gpu, d);
             size_t index = 0;
             for (int pos : anchors) {

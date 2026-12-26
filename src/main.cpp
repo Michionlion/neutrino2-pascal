@@ -528,7 +528,10 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("less than 2 GiB free after slot warmup. Reduce --ctx or --slots.");
         };
         auto warm = [&](Neutrino2Engine& session) {
-            if (!draft_path.empty()) session.load_drafter(draft_path);
+            if (!draft_path.empty()) {
+                if (&session == &eng) session.load_drafter(draft_path);
+                else session.attach_drafter(eng.draft);
+            }
             if (!vision_path.empty()) session.load_vision(vision_path, image_tokens);
             // Prefer the requested model, context and scratch to checkpoints.
             // Reserve the same number of snapshots for every slot, or use
@@ -537,7 +540,7 @@ int main(int argc, char** argv) {
                 !eng.W.offloaded_moe_layers && !eng.kv_vram_rows) {
                 const uint64_t wanted = PrefixCache::checkpoint_bytes(eng) * checkpoints;
                 const uint64_t free = eng.gpu.info.free_vram;
-                const uint64_t reserved = (slots - 1) * eng.session_budget() +
+                const uint64_t reserved = (slots - 1) * eng.attached_budget() +
                     Neutrino2Engine::SLOT_HEADROOM + slots * (96ULL << 20);
                 const uint64_t cap = std::min<uint64_t>(eng.gpu.vram_cap_bytes, free > reserved ? free - reserved : 0);
                 if (eng.gpu.vram_allocated + slots * wanted <= cap) checkpoint_bytes = wanted;
@@ -552,7 +555,7 @@ int main(int argc, char** argv) {
         for (int i = 1; i < slots; ++i) {
             auto next = std::make_unique<Neutrino2Engine>();
             next->use_cuda_graphs = eng.use_cuda_graphs;
-            next->attach_session(eng.gpu, eng.W, ctx, kv, eng.prefill_chunk, eng.session_budget() + checkpoint_bytes);
+            next->attach_session(eng.gpu, eng.W, ctx, kv, eng.prefill_chunk, eng.attached_budget() + checkpoint_bytes);
             warm(*next);
             extra.push_back(std::move(next));
         }

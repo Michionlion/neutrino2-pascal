@@ -130,6 +130,53 @@ int main(int argc, char** argv) {
                 if (Engine::draft_reserve(requested) != limit)
                     throw std::runtime_error("draft reserve exceeds the chunk layout limit");
             printf("PASS oversized drafter chunk requests\n");
+            // The slots pay for the drafter's weights once, together with the model's. One byte less than
+            // everything needs is refused, and what the attached slots take stays out of the first one's cap.
+            constexpr uint64_t shared = DraftWeights::vram_bytes();
+            for (int slots : {2, 4, 8}) for (bool draft : {false, true}) {
+                constexpr uint64_t file = 4700ULL << 20, model = POLARIS ? Engine::resident_weights(file) : file;
+                Engine e;
+                e.max_seq = 8192;
+                e.prefill_chunk = e.min_chunk = Engine::SMALL_T;    // nothing left to shrink
+                e.extra_reserve = draft ? Engine::draft_reserve(Engine::SMALL_T) : 0;
+                e.gpu.info.free_vram = 32768ULL << 20;
+                const uint64_t first = e.session_budget(), other = first - (draft ? shared : 0), total = model + first + (slots - 1) * other;
+                e.gpu.vram_cap_bytes = total;
+                e.reserve_slots(file, slots, true);
+                if (e.attached_budget() != other || e.session_budget() != first || e.gpu.vram_cap_bytes != model + first)
+                    throw std::runtime_error("incorrect shared drafter budget");
+                std::string refusal;
+                e.gpu.vram_cap_bytes = total - 1;
+                try { e.reserve_slots(file, slots, true); } catch (const std::runtime_error& ex) { refusal = ex.what(); }
+                if (refusal.empty()) throw std::runtime_error("accepted a budget that is one byte short");
+                const std::string weights = std::to_string((model + (draft ? shared : 0) + 1048575) >> 20) + " MiB of weights" + (draft ? " (129 MiB for the drafter)" : " and");
+                if (refusal.find(weights) == std::string::npos) throw std::runtime_error("unclear refusal: " + refusal);
+            }
+            printf("PASS drafter weights counted once for all slots\n");
+#ifndef N2_POLARIS
+            {   // Without a GPU: a session's stream does not wait for the descriptors that it uploads when it gets the drafter.
+                static bool arrived;
+                Engine e;
+                auto& cu = e.gpu.cu;
+                cu.cuMemAlloc_v2 = [](CUdeviceptr* p, size_t n) { static CUdeviceptr next = 4096; *p = next; next += n; return 0; };
+                cu.cuMemHostAlloc = [](void** p, size_t n, unsigned) { *p = calloc(1, n); return 0; };
+                cu.cuMemHostGetDevicePointer_v2 = [](CUdeviceptr* d, void* p, unsigned) { *d = (CUdeviceptr)p; return 0; };
+                cu.cuModuleGetFunction = [](CUfunction*, CUmodule, const char*) { return 0; };
+                cu.cuMemsetD8Async = [](CUdeviceptr, unsigned char, size_t, CUstream) { return 0; };
+                cu.cuMemsetD32Async = [](CUdeviceptr, unsigned, size_t, CUstream) { return 0; };
+                cu.cuMemcpyHtoD_v2 = [](CUdeviceptr, const void*, size_t) { arrived = false; return 0; };
+                cu.cuStreamSynchronize = [](CUstream s) { if (!s) arrived = true; return 0; };
+                e.gpu.stream = &e;      // null is the stream that synchronous copies use
+                e.chunk_cap = Engine::SMALL_T;
+                DraftWeights owner;
+                owner.identity = 1;
+                arrived = true;
+                e.attach_drafter(owner);
+                for (auto& h : e.gpu.host_allocs) free(h.host);
+                if (!e.spec_buf.descs || !arrived) throw std::runtime_error("the drafter is ready before its descriptors have arrived");
+            }
+            printf("PASS draft descriptors arrive before use\n");
+#endif
             if constexpr (POLARIS) {
                 constexpr uint64_t model = 4500ULL << 20;
                 const uint64_t slot = Engine::estimate_kv_and_scratch_bytes(8192, KV_Q8) +
@@ -138,7 +185,7 @@ int main(int argc, char** argv) {
                 e.max_seq = 8192;
                 e.gpu.info.free_vram = 8192ULL << 20;
                 auto plan = [&] {
-                    e.gpu.vram_cap_bytes = model + 3 * slot;
+                    e.gpu.vram_cap_bytes = model + 3 * slot - 2 * shared;
                     e.prefill_chunk = 512;
                     e.extra_reserve = Engine::draft_reserve(512);
                     e.reserve_slots(model + (120ULL << 20), 3, true);
@@ -153,7 +200,7 @@ int main(int argc, char** argv) {
                         Engine::chunk_scratch_bytes(width) + (width == 1 ? 0 : Engine::draft_reserve(width));
                     e.prefill_chunk = 512;
                     e.extra_reserve = width == 1 ? 0 : Engine::draft_reserve(512);
-                    e.gpu.vram_cap_bytes = model + 2 * narrow;
+                    e.gpu.vram_cap_bytes = model + 2 * narrow - (width == 1 ? 0 : shared);
                     e.reserve_slots(model + (120ULL << 20), 2, true);
                     if (e.prefill_chunk != width || e.session_budget() != narrow)
                         throw std::runtime_error("missed a narrow resident slot budget");
@@ -172,7 +219,7 @@ int main(int argc, char** argv) {
                 // The draft reserve drops when verification fits inside the chunk.
                 // A halving search misses this capacity between 64 and 128.
                 e.gpu.vram_cap_bytes = model + 2 * (Engine::estimate_kv_and_scratch_bytes(8192, KV_Q8) +
-                    Engine::chunk_scratch_bytes(120) + Engine::draft_reserve(120));
+                    Engine::chunk_scratch_bytes(120) + Engine::draft_reserve(120)) - shared;
                 e.prefill_chunk = 512;
                 e.extra_reserve = Engine::draft_reserve(512);
                 e.reserve_slots(model + (120ULL << 20), 2, true);

@@ -407,6 +407,9 @@ struct Neutrino2Engine {
         return estimate_kv_and_scratch_bytes(max_seq, kv_mode, std::max(0, kv_vram_rows)) +
                chunk_scratch_bytes(std::min(prefill_chunk, MAX_CHUNK)) + extra_reserve;
     }
+    // The first session loads the drafter's weights, the others only read them.
+    uint64_t shared_budget() const { return extra_reserve ? DraftWeights::vram_bytes() : 0; }
+    uint64_t attached_budget() const { return session_budget() - shared_budget(); }
 
     static int vision_floor(int limit) { return POLARIS ? std::min(64, limit) : 64; }
 
@@ -440,7 +443,8 @@ struct Neutrino2Engine {
     }
 
     void reserve_slots(uint64_t file_bytes, int slots, bool quiet) {
-        const uint64_t model = POLARIS ? resident_weights(file_bytes) : file_bytes;
+        const uint64_t shared = shared_budget();
+        const uint64_t model = (POLARIS ? resident_weights(file_bytes) : file_bytes) + shared;
         // On gfx803 warmed HIP modules and graphs take ~275-320 MiB outside our
         // allocation cap. Each session budget already includes 16 MiB of slack.
         constexpr uint64_t leave = SLOT_HEADROOM + (POLARIS ? 288ULL << 20 : 0);
@@ -450,13 +454,14 @@ struct Neutrino2Engine {
         kv_vram_rows = 0;
         // Multiple sessions require resident weights, so try every usable
         // width before rejecting them. Verification needs all SMALL_T rows.
-        if constexpr (POLARIS) fit_prefill_chunk(share, quiet, extra_reserve ? SMALL_T : 1);
-        const uint64_t per = session_budget();
+        if constexpr (POLARIS) fit_prefill_chunk(share + shared, quiet, extra_reserve ? SMALL_T : 1);
+        const uint64_t per = attached_budget();
         if (per > share)
-            throw std::runtime_error("insufficient VRAM for resident weights and " + std::to_string(slots) +
-                " slots (" + std::to_string((per + 1048575) >> 20) + " MiB per slot at prefill chunk " +
-                std::to_string(prefill_chunk) + ", " + std::to_string(cap >> 20) +
-                " MiB total budget after headroom). Reduce --ctx or --slots.");
+            throw std::runtime_error("insufficient VRAM: " + std::to_string(slots) + " slots share " +
+                std::to_string((model + 1048575) >> 20) + " MiB of weights" +
+                (shared ? " (" + std::to_string(shared >> 20) + " MiB for the drafter)" : "") + " and need " +
+                std::to_string((per + 1048575) >> 20) + " MiB each at prefill chunk " + std::to_string(prefill_chunk) +
+                ", with " + std::to_string(cap >> 20) + " MiB in total after headroom. Reduce --ctx or --slots.");
         gpu.vram_cap_bytes = cap - (slots - 1) * per;
     }
 
@@ -808,9 +813,17 @@ struct Neutrino2Engine {
 
     // Load the drafting head. Call after init().
     void load_drafter(const std::string& path) {
+        add_drafter([&] { draft.load(gpu, path, chunk_cap, C.shared); });
+    }
+    // Call after attach_session() to use the drafter of the session that owns the context.
+    void attach_drafter(const DraftWeights& owner) {
+        add_drafter([&] { draft.attach(gpu, owner, chunk_cap, C.shared); });
+    }
+
+    template <class Load> void add_drafter(Load load) {
         if (chunk_cap < SMALL_T) throw std::runtime_error("the drafter needs --prefill-chunk 8 or more");
         const uint64_t before = gpu.vram_allocated;
-        draft.load(gpu, path, chunk_cap, VOCAB, C.shared);
+        load();
         // Checking drafts takes 17 MiB: usually the end of the chunk buffers, which small chunks leave alone.
         const bool fits = chunk_bytes_total - C.small_end >= spec_bytes();
         CUdeviceptr at = fits ? C.start + ((C.small_end + 255) & ~(size_t)255) : gpu.alloc(spec_bytes(), "spec");
@@ -838,6 +851,7 @@ struct Neutrino2Engine {
         }
         spec_buf.descs = gpu.alloc(NUM_PASSES * sizeof(SpecCommitDesc), "s_descs");
         gpu.cu.check(gpu.cu.cuMemcpyHtoD_v2(spec_buf.descs, hd.data(), NUM_PASSES * sizeof(SpecCommitDesc)), "spec descs HtoD");
+        gpu.cu.check(gpu.cu.cuStreamSynchronize(nullptr), "spec descs");      // like the weights: this session's stream does not wait for the copy
         draft_on = true;
         reset_cache();
         printf("[engine] Drafter ready: %.1f MiB, VRAM allocated=%.1f MiB\n", (gpu.vram_allocated - before) / 1048576.0, gpu.vram_allocated / 1048576.0);

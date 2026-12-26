@@ -555,6 +555,8 @@ struct Neutrino2Weights {
             L.moe_dn_pay = upload_gpu(P + "moe.dn_pay", /*allow_spill=*/true);
             if (host_weight_bytes > before_host) offloaded_moe_layers++;
         }
+        // Copies from pageable memory can return before they arrive, and no session's stream waits for the one they are on.
+        gpu.cu.check(gpu.cu.cuStreamSynchronize(nullptr), "weights");
         identity = hash.finish();
 
         if (!quiet) {

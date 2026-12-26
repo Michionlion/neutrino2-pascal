@@ -71,6 +71,7 @@ struct Neutrino2Engine {
     image::Album* album = nullptr;
     std::vector<uint32_t> kv_tokens;
     uint64_t session_budget() const { return 1ull << 30; }
+    uint64_t attached_budget() const { return session_budget(); }
 
     void init(const std::string&, int ctx, KvMode m, uint64_t cap_mib, int, bool, int) {
         fprintf(stderr, "STUB: GPU INIT\n");
@@ -102,6 +103,11 @@ struct Neutrino2Engine {
         draft.fin = gpu.alloc(HIDDEN * 4);
         for (int cap : { 1024, 1024, 8192 }) { const auto k = gpu.alloc((size_t)cap * 2048), v = gpu.alloc((size_t)cap * 2048); draft.L.push_back({ cap, k, v }); }
         draft_on = true;
+    }
+    void attach_drafter(const Draft& owner) {
+        if (!owner.fin) throw std::logic_error("STUB: no owner drafter");
+        load_drafter({});  // Each session keeps its own input and rings.
+        draft.identity = owner.identity;
     }
     void load_vision(const std::string&, int n) { vision = std::make_unique<VisionEncoder>(); picture_tokens = n; }
     void warm_up(bool) { gpu.sealed = true; }
