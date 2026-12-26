@@ -24,7 +24,11 @@ Use one slot (the default) to minimize latency for one user. Try four on a 16 Gi
 - With multiple slots, Polaris defaults to 8,192 tokens for Q8, 16,384 for Q4 or Q8Q4, and 4,096 for FP16. With one slot it defaults to 131,072 tokens, or 65,536 for FP16. The prefill chunk starts at 512. Under memory pressure the engine shrinks it, which can reduce prompt throughput and picture resolution. The startup log reports both the selected chunk and picture limit. Drafting needs a chunk of at least eight.
 - Multiple slots require resident weights and K/V. The server reserves at least 2 GiB for other use, checks free memory after warmup, and refuses a configuration that cannot fit. Reduce `--ctx` or `--slots` if necessary. Only the single-slot path supports K/V offload. `--vram-cap` limits explicit allocations across slots.
 - `--checkpoints` defaults to three per slot. Polaris keeps snapshots in system RAM. Blackwell uses spare VRAM for all slots' snapshots when they fit and falls back to system RAM. Use `--host-checkpoints` to force RAM on Blackwell. Use `--checkpoints 0` without a disk cache for unrelated cold prompts. This disables rewinding, while an exact continuation of the live conversation can still reuse it.
-- Disk caching is off by default. Give each server its own private `--cache-dir`. A multi-slot server writes a `slot-0`, `slot-1`, … subdirectory per slot and divides the total `--cache-size` budget equally. Single-slot servers use the directory directly. The limit covers saved states and their K/V rows in all of these directories (file sizes, including a state being written), whichever `--slots` made them. States of another layout stay until a slot needs their space, then the least recently used go first. A slot never holds more than its share: going from 2 to 4 slots halves what slots 0 and 1 keep. Files with other names, other directories and links are not counted or touched. If old states cannot be deleted, the server says so once and saves only what fits beside them. Preserve the layout and slot count for restart tests. Files contain unencrypted tokens. Host and VRAM snapshots use the same on-disk layout.
+- Disk caching is off by default. Use one private `--cache-dir` per server. Files contain unencrypted tokens. Host and VRAM snapshots use the same format. Keep the layout and slot count fixed when testing restoration of saved replies.
+- `--cache-size` limits the combined size of saved states, their K/V rows and temporary saves across all layouts. One slot uses the cache root. Multiple slots use `slot-0`, `slot-1` and so on, with equal shares. Changing from two slots to four halves what each of the first two may keep. The server evicts files from inactive layouts first when it needs the space.
+- Files outside the cache naming scheme, links and unrelated directories stay out of this budget. Files that the server cannot remove still count. If a state is unreadable at startup or comes from a newer format, the server also keeps and counts its possible K/V rows. The server can save only what fits in the remaining space.
+- One state that stays unreadable can cost more space with each restart. The server cannot tell which rows it needs, so it keeps every `.n2rows` file present at startup, even after evicting the readable state that used it. File times are not reliable evidence. The startup log names the `.n2state` file and the reason. Make it readable, or delete that file if you can do without it, but leave the `.n2rows` files alone. The server then frees the unneeded rows before its next save, or in an earlier layout's directory when it needs the space.
+- If a cache directory cannot be listed, nothing in it is cleaned up until a later attempt succeeds. If the file of a complete reply can be neither renamed nor deleted, the server tries again before each save and at shutdown. A reply file that is still held at that point can be replayed after a restart.
 
 ## Shutdown and restart regression
 
@@ -46,6 +50,20 @@ Run this CPU-only check in an x64 Visual Studio developer shell. It sends actual
 ```powershell
 cl.exe /nologo /std:c++20 /EHsc /W4 /WX src/test_console_stop.cpp user32.lib /Fo:build/test_console_stop.obj /Fe:build/test_console_stop.exe
 .\build\test_console_stop.exe
+```
+
+## One server per cache directory
+
+The server takes a directory lock before initializing the GPU. If another server holds the lock, wait until it finishes saving and exits, then retry. The lock applies across ports and slot counts. The operating system releases it on exit or after a crash. Windows keeps an empty `.neutrino2.lock` file in the directory.
+
+Use separate directories that do not contain each other. A lock on the parent does not reserve a child directory. Older builds lack the check. If the server warns that locking is unavailable, ensure only one instance uses that directory.
+
+`src/test_cache_lock.cpp` checks that a second process is refused, that a killed one leaves no stale lock, and that no existing file is changed. It is CPU only and writes to a new directory in `%TEMP%`. On Linux, `tests/hostqa/qa.py guard` also starts second servers with other `--slots` and ports.
+
+```powershell
+New-Item -ItemType Directory -Force build | Out-Null
+cl.exe /nologo /std:c++20 /O2 /EHsc /W3 /wd4996 /Isrc src/test_cache_lock.cpp /Fo:build/test_cache_lock.obj /Fe:build/test_cache_lock.exe
+.\build\test_cache_lock.exe
 ```
 
 ## System prefix in the first chunk

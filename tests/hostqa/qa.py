@@ -367,8 +367,62 @@ def g_disk():
         for i in range(6): ask(s.port, chat(f"long{i}", 3600))
         n = say(); s.term(); log = s.close(); shutil.rmtree(d); line = next((l for l in log.splitlines() if "no room to save" in l), "")
         check(short[0] == 0 and short[1] and n == log.count("no room to save") == 2 and "10 MiB per slot" in line, "chats too long for a slot's share are reported once per slot", f"{short} {n} {line}")
-    for e in par([tiny, there, back, kept, quiet, foreign, stuck, too_long], 3):
+    def unreadable():
+        if os.geteuid() == 0: return print("skip  a state without read permission (root may read anything)")
+        d = tmpdir(); fill(d, 1, 4096, 3, "x"); f = sorted(glob.glob(f"{d}/*.n2state"))[0]; os.chmod(f, 0); rows = lambda: len(glob.glob(f"{d}/*.n2rows")); had = rows()
+        s = Server("--cache-dir", d); s.term(); log = s.close(); line = next((l for l in log.splitlines() if "cannot read the saved state" in l), ""); kept = os.path.exists(f) and rows() >= had
+        check(kept and line.count(f) == 1 and "Permission denied" in line and "delete that .n2state file" in line, "a state without read permission stays with all rows, and the log says which it is and what helps", line)
+        s = Server("--cache-dir", d); os.unlink(f); ask(s.port, chat("y")); s.term(); s.close(); s = Server("--cache-dir", d); log = s.close(); shutil.rmtree(d)
+        check("cannot read" not in log, "deleting it while the server runs settles that", log[-200:])
+    def held_reply(slots, stop):
+        """The file of a reply can be neither renamed nor deleted when the reply is complete, as if another program had it open on Windows."""
+        if os.geteuid() == 0: return print("skip  a reply file that is held (root may delete anything)")
+        d = tmpdir(); story = msg("story @slow=8000; @len=400;", stream=True, temperature=.7, seed=3); s = Server("--slots", slots, "--cache-dir", d, env={"N2_STUB_INTERVAL": "1"}); k = open_req(s.port, story); t0 = time.time()
+        while not replies(d) and time.time() - t0 < 10: time.sleep(.02)
+        where = os.path.dirname((replies(d) + [f"{d}/x"])[0]); os.chmod(where, 0o500); want = parse(drain(k)); s.wait(0); held_now = len(replies(d)); os.chmod(where, 0o700)
+        if not stop: [ask(s.port, chat(f"next{i}")) for i in range(2 * slots)]        # every slot saves something
+        soon = stop or not replies(d); rc, _ = s.term(); left = len(replies(d)); s.close(); s = Server("--slots", slots, "--cache-dir", d); r = ask(s.port, story); again = resumed(s.text()); s.close(); shutil.rmtree(d)
+        check(held_now == 1 and soon and rc == 0 and left == 0 and again == 0 and key(r) == key(want), f"--slots {slots}: a complete reply whose file was held is not replayed after a restart, " + ("deleted at shutdown" if stop else "deleted at a later save"), f"files {held_now} -> {left}, resumed={again}")
+    for e in par([tiny, there, back, kept, quiet, foreign, stuck, too_long, unreadable] + [lambda n=n, t=t: held_reply(n, t) for n in (1, 2) for t in (True, False)], 3):
         if isinstance(e, Exception): check(False, "case ran", repr(e))
+
+def g_guard():
+    """A second server on a --cache-dir in use ends before it changes anything there, whatever its --slots and --port."""
+    def tree(d): return {os.path.join(p, f): (os.stat(os.path.join(p, f)).st_mtime_ns, open(os.path.join(p, f), "rb").read()) for p, _, fs in os.walk(d) for f in fs}
+    def second(d, slots, port=None, extra=()):
+        try: Server("--slots", slots, "--cache-dir", d, "--cache-size", 0, *extra, *(["--port", port] if port else [])).close(); return "started"
+        except RuntimeError as e: return str(e)
+    chat = msg("kept " + "k" * 1500 + " @len=5;")
+    for first, others in ((2, (1, 4, 2)), (1, (2, 1))):
+        d = tmpdir(); s = Server("--slots", first, "--cache-dir", d); want = ask(s.port, chat); s.term(); s.close(); s = Server("--slots", first, "--cache-dir", d)
+        for p in {d, d + ("/slot-0" if first > 1 else "")}:       # what the first server could have there in the middle of a save
+            for f in ("00000000000000aa.n2state.part", "00000000000000ab.n2rows"): open(f"{p}/{f}", "wb").write(b"unfinished")
+        before = tree(d); dirs = sorted(os.listdir(d))
+        said = [second(d, n) for n in others] + [second(d, others[0], s.port), second(d, others[0], extra=("--vram-cap", 100))]
+        check(all("is being used by another server" in x and "STUB: GPU INIT" not in x for x in said), f"--slots {first} runs: --slots {others} on other ports, the same port or with too little VRAM are refused before the GPU is touched", str([x[-200:] for x in said if "is being used" not in x]))
+        check(len(before) > 4 and tree(d) == before and sorted(os.listdir(d)) == dirs, "and no file is changed, although their --cache-size is 0", f"{len(before)} files")
+        r = ask(s.port, chat); check(r["cached"] > 1400 and key(r) == key(want), "the first server goes on with its files", str(r["cached"])); rc, _ = s.term(); s.close()
+        s = Server("--slots", first, "--cache-dir", d); r = ask(s.port, chat); s.p.kill(); s.p.wait(); s.close(); left = tree(d)
+        s = Server("--slots", first, "--cache-dir", d); r2 = ask(s.port, chat); s.close(); shutil.rmtree(d)
+        check(rc == 0 and r["cached"] > 1400 and r2["cached"] > 1400 and left, "it can be started again after a normal end and after SIGKILL", f"cached={r['cached']},{r2['cached']}")
+    # Overlapping restart: the old server is still saving.
+    for n in (1, 2):
+        d = tmpdir(); s = Server("--slots", n, "--cache-dir", d, env={"N2_STUB_COPY_US": "150000"}); want = ask(s.port, chat); ended = []; t = threading.Thread(target=lambda: ended.append(s.term()[0])); t.start(); time.sleep(.05); x = second(d, n); saving = not ended
+        t.join(); rc = ended[0]; s.close(); s = Server("--slots", n, "--cache-dir", d); r = ask(s.port, chat); s.close(); shutil.rmtree(d)
+        check(saving and "may still be shutting down" in x and "STUB: GPU INIT" not in x and rc == 0 and r["cached"] > 1400, f"--slots {n}: a restart that overlaps the last save is refused, the next one finds what it saved", f"saving={saving} rc={rc} cached={r['cached']} {x[-150:]}")
+    # An error after the lock, and what does not use the cache.
+    d = tmpdir(); x = second(d, 1, extra=("--vram-cap", 100)); s = Server("--slots", 1, "--cache-dir", d); check("STUB: OUT OF VRAM" in x and "another server" not in x, "a failed start reports its own error and leaves the directory free", x[-150:])
+    run = lambda *a: subprocess.run([f"{HERE}/{BIN}", "--weights", f"{HERE}/weights.bin", "--tokenizer", f"{HERE}/tok.json", "--ctx", "4096", *a], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ENV, cwd=RUN, timeout=60, text=True)
+    for where in (d, f"{d}/unused"):
+        rs = {a[0]: run(*a, "--cache-dir", where) for a in (("--prompt", "hi @len=5;"), ("--cli",), ("--bench",), ("--encode", "hi"), ("--download",))}
+        check(all(r.returncode == 0 and "cannot lock" not in r.stdout and "another server" not in r.stdout for r in rs.values()) and not os.path.exists(f"{d}/unused"), "other modes ignore --cache-dir, in use or missing", str({k: (r.returncode, r.stdout[-120:]) for k, r in rs.items() if r.returncode}))
+    r = run("--serve", "--kv", "none", "--cache-dir", f"{d}/unused"); check(r.returncode == 1 and "unknown --kv" in r.stdout and not os.path.exists(f"{d}/unused"), "a wrong option is reported before the directory is created", r.stdout[-150:]); s.close()
+    if os.geteuid() != 0:
+        os.chmod(d, 0o300); s = Server("--slots", 1, "--cache-dir", d); r = [ask(s.port, chat) for _ in range(2)]; s.term(); log = s.close(); os.chmod(d, 0o700)
+        check(log.count("cannot lock") == 1 and key(r[1]) == key(want) and glob.glob(f"{d}/*.n2state"), "a directory that cannot be locked gives one warning and is used as before", log[-300:])
+        os.chmod(d, 0o500); x = second(d, 1); os.chmod(d, 0o700); check("not writable" in x and "cannot lock" not in x, "a read-only one is reported as such", x[-150:])
+    shutil.rmtree(d); a, b = Server("--slots", 1), Server("--slots", 1); x, y = ask(a.port, chat), ask(b.port, chat); logs = a.close() + b.close()
+    check(key(x) == key(y) == key(want) and "cannot lock" not in logs, "servers without --cache-dir run side by side")
 
 def g_affinity():
     sysm = "You are Neutrino. " + "s" * 700; res = {}

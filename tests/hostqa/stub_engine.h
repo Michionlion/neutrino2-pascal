@@ -72,7 +72,9 @@ struct Neutrino2Engine {
     std::vector<uint32_t> kv_tokens;
     uint64_t session_budget() const { return 1ull << 30; }
 
-    void init(const std::string&, int ctx, KvMode m, uint64_t, int, bool, int) {
+    void init(const std::string&, int ctx, KvMode m, uint64_t cap_mib, int, bool, int) {
+        fprintf(stderr, "STUB: GPU INIT\n");
+        if (cap_mib && cap_mib < 1024) throw std::runtime_error("STUB: OUT OF VRAM");
         stub::bind(gpu.cu);
         gpu.ctx = (void*)1; gpu.mod = (void*)1; gpu.info.name = "HOST STUB"; gpu.info.total_vram = 96ull << 30; gpu.info.free_vram = gpu.vram_cap_bytes = 90ull << 30;
         gpu.cu.cuStreamCreate(&gpu.stream, 1);
