@@ -18,6 +18,8 @@ struct PrefixCache {
     enum Kind : uint32_t { CHAT, STATE, DRAFT, SHARED, READING, REPLY };
 
     Neutrino2Engine& eng;
+    std::vector<StateStore::Section> live_labels;
+    StateStore::Prefix current() const { return {eng.kv_tokens, live_labels}; }
     std::unique_ptr<StateStore> store;
     size_t min_save = 1024;                         // tokens whose reading is worth a file (about 5 s on a GTX 1060)
     std::vector<uint8_t> buf;                       // file <-> GPU
@@ -40,6 +42,9 @@ struct PrefixCache {
     void open(const std::string& dir, uint64_t max_bytes, const std::string& weights, const std::string& drafter = {}) {
         uint64_t id = 2 /* layout or arithmetic changed: raise it */ * 1000 + (uint64_t)eng.kv_mode * 10 + (eng.draft_on ? 1 : 0);
         auto mix = [&](uint64_t x) { id = (id ^ x) * 0x9E3779B97F4A7C15ULL; id ^= id >> 32; };
+        // Vendor math functions round differently. Preserve existing CUDA checkpoints.
+        if (POLARIS) mix(0x67667838303301ULL);  // gfx803, native FP32 MAC
+        if (BLACKWELL) mix(0x736d31323001ULL);  // sm_120, do not assume identical math across GPU targets
         for (const auto* path : { &weights, &drafter }) if (!path->empty()) {
             std::ifstream f(*path, std::ios::binary | std::ios::ate);
             if (!f || f.tellg() <= 0) throw std::runtime_error("cannot identify weights " + *path);
@@ -60,9 +65,21 @@ struct PrefixCache {
                    const std::function<bool()>& keep_going = {}, uint64_t key = 0) {
         unfinished.reset();
         reply_key = key;
+        // Picture IDs locate embeddings in one request. Different pictures can
+        // have the same 32-bit IDs in two albums, even with different encoders.
+        std::vector<StateStore::Section> labels;
+        if (eng.album && !eng.album->pictures.empty()) {
+            for (size_t i = 0; i < prompt.size();) {
+                if (prompt[i] < image::FIRST_ID) { ++i; continue; }
+                const auto& p = eng.album->of(prompt[i]);
+                labels.push_back({StateStore::LABEL, (uint32_t)i, 0, 0, p.digest});
+                i += p.tokens();
+            }
+        }
+        const StateStore::Prefix incoming{prompt, labels};
         if (eng.kv_tokens.empty()) work = 0;   // a follow-up may continue a long read made up of short requests
         if (store) for (const auto& e : std::vector(store->entries)) {
-            if (!e->unfinished() || e->tokens.size() >= (size_t)eng.max_seq || same(e->tokens, prompt) != prompt.size()) continue;
+            if (!e->unfinished() || e->tokens.size() >= (size_t)eng.max_seq || e->prefix().common(incoming) != prompt.size()) continue;
             const auto* meta = e->find(REPLY, (uint32_t)prompt.size());
             if (!meta) continue;
             if (meta->bytes > 16384 || !store->load(*e, *meta, buf.data(), buf.size(), [](size_t) {})) { store->remove(e); continue; }
@@ -72,15 +89,17 @@ struct PrefixCache {
             if (saved_key != key) continue;
             // Claim before loading so a crash in the GPU or parser cannot keep replaying this reply.
             if (!store->consume(e) || !load_file(e, e->tokens.size())) continue;
+            live_labels = std::move(labels);
             prompt_end = prompt.size();
             if (reused) *reused = prompt_end;
             dec.rng = rng;
             fprintf(stderr, "[cache] resuming at %zu prompt and %zu reply tokens\n", prompt_end, e->tokens.size() - prompt_end + 1);
             return dec.resume(prompt_end, next);
         }
-        const size_t common = restore(prompt);
+        const size_t common = restore(incoming);
         if (store) for (const auto& e : std::vector(store->entries))       // a long chat uses its system message all the time
-            if (e->find(SHARED, 0) && same(e->tokens, prompt) == e->tokens.size()) store->touch(e);
+            if (e->find(SHARED, 0) && e->prefix().common(incoming) == e->tokens.size()) store->touch(e);
+        live_labels = std::move(labels);
         const size_t from = eng.kv_tokens.size(), last = prompt.size() - 1;
         if (system_end <= from || system_end > last) system_end = 0;
         // Where an earlier prompt with the same beginning went another way, a third one may do so too.
@@ -122,7 +141,7 @@ struct PrefixCache {
         const size_t end = std::min(prompt_end, live.size());
         if (!store || end < covered + min_save) return;
         for (const auto& e : store->entries)
-            if (const size_t at = best_state(*e, same(e->tokens, live)); at + min_save > end) return;
+            if (const size_t at = best_state(*e, e->prefix().common(current())); at + min_save > end) return;
         save(CHAT);
     }
 
@@ -130,9 +149,6 @@ private:
     struct Span { CUdeviceptr dev; uint8_t* host; size_t n; };          // in VRAM or, for the K/V beyond it, in RAM
     using Spans = std::vector<Span>;
     static size_t bytes(const Spans& s) { size_t n = 0; for (const auto& x : s) n += x.n; return n; }
-    static size_t same(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
-        return (size_t)(std::mismatch(a.begin(), a.begin() + (ptrdiff_t)std::min(a.size(), b.size()), b.begin()).first - a.begin());
-    }
     static size_t best_state(const StateStore::Entry& e, size_t limit) {
         size_t at = 0; for (const auto& s : e.sections) if (s.kind == STATE && s.index <= limit) at = std::max<size_t>(at, s.index); return at;
     }
@@ -223,7 +239,7 @@ private:
         eng.tail.sync();
         const auto& toks = eng.kv_tokens;
         const size_t pos = toks.size();
-        auto secs = store->shared_rows(toks);
+        auto secs = store->shared_rows(toks, live_labels);
         const size_t shared = secs.empty() ? 0 : secs.back().index;
         std::vector<Spans> from(secs.size());
         auto add = [&](uint32_t k, size_t index, Spans s) {
@@ -245,7 +261,7 @@ private:
             add(REPLY, prompt_end, { { 0, (uint8_t*)reply.data(), reply.size() } });
         } else {
             for (const auto& e : store->entries)
-                if (e != store->in_use && e->find(READING, 0) && same(e->tokens, toks) == e->tokens.size()) { replace = e; break; }
+                if (e != store->in_use && e->find(READING, 0) && e->prefix().common(current()) == e->tokens.size()) { replace = e; break; }
             if (kind != CHAT) add(kind, 0, {});
         }
         Checkpoint* last = nullptr;
@@ -254,6 +270,7 @@ private:
         if (last) add(STATE, last->pos, { { 0, last->data.data(), last->data.size() } });
         add(STATE, pos, state());
         if (eng.draft_on) add(DRAFT, 0, draft_ring());
+        for (const auto& label : live_labels) if (label.index < pos) secs.push_back(label);
         work = 0;      // don't try on every token when the disk is full
         eng.wait_embed();                           // the last chunk has begun, so those before it are done
         const auto now = store->save(toks, secs, [&](size_t i, const StateStore::Put& put) {
@@ -274,7 +291,7 @@ private:
         if (kind == REPLY) unfinished = now;
         for (const auto& e : std::vector(store->entries)) {
             if (e == now || e == store->in_use || e->unfinished() || e->find(SHARED, 0)) continue;
-            const size_t common = same(e->tokens, toks);
+            const size_t common = e->prefix().common(current());
             if ((kind == CHAT && common >= first_state(*e)) ||
                 (kind == READING && common == e->tokens.size()) ||
                 (kind == REPLY && e->find(REPLY, (uint32_t)prompt_end) && common >= prompt_end)) store->remove(e);
@@ -300,7 +317,7 @@ private:
     }
 
     bool load_file(const StateStore::EntryPtr& file, size_t to) {
-        const size_t kept = std::min(same(eng.kv_tokens, file->tokens), to);
+        const size_t kept = std::min(current().common(file->prefix()), to);
         store->touch(file);
         store->in_use = file;
         struct Clear { StateStore& s; ~Clear() { s.in_use.reset(); } } clear{ *store };
@@ -335,10 +352,11 @@ private:
 
     // Bring the engine to the longest beginning of the prompt for which there is a state. At least one token is left to read.
     // Returns how much of the prompt has been seen before, state or not.
-    size_t restore(const std::vector<uint32_t>& prompt) {
+    size_t restore(StateStore::Prefix incoming) {
+        const auto& prompt = incoming.tokens;
         for (;;) {
             const auto& live = eng.kv_tokens;
-            const size_t match = same(live, prompt), limit = prompt.size() - 1;
+            const size_t match = current().common(incoming), limit = prompt.size() - 1;
             size_t common = match, best = live.size() == match && match <= limit ? match : 0;
             for (auto& c : points) if (c.pos > live.size()) c.pos = 0;      // from before an error
             const Checkpoint* point = nullptr;
@@ -347,7 +365,7 @@ private:
             size_t file_at = 0;
             if (store) for (const auto& e : store->entries) {
                 if (e->tokens.size() > (size_t)eng.max_seq) continue;
-                const size_t m = same(e->tokens, prompt), at = best_state(*e, std::min(m, limit));
+                const size_t m = e->prefix().common(incoming), at = best_state(*e, std::min(m, limit));
                 common = std::max(common, m);
                 if (at > file_at) { file_at = at; file = e; }
             }

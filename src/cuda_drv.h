@@ -1,4 +1,5 @@
 #pragma once
+#include "n2_launch.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -17,6 +18,9 @@
 #include <chrono>
 #include <thread>
 
+#ifdef N2_POLARIS
+#include "hip_drv.h"
+#else
 // Minimal CUDA Driver API types (zero CUDA Toolkit headers needed at compile or runtime!)
 typedef int CUresult;
 typedef int CUdevice;
@@ -32,6 +36,7 @@ typedef uint64_t CUdeviceptr;
 
 enum {
     CUDA_SUCCESS = 0,
+    CUDA_ERROR_NOT_READY = 600,
     CU_STREAM_CAPTURE_MODE_GLOBAL = 0,
     CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1,
     CU_STREAM_CAPTURE_MODE_RELAXED = 2,
@@ -224,6 +229,7 @@ struct CudaDriver {
         }
     }
 };
+#endif
 
 struct GpuInfo {
     int device_index = 0;
@@ -235,12 +241,24 @@ struct GpuInfo {
     size_t total_vram = 0;
     size_t free_vram = 0;
     double est_bw_gbs = 0.0;
+
+    std::string arch() const {
+#ifdef N2_POLARIS
+        return "gfx803";
+#else
+        return "sm_" + std::to_string(cc_major) + std::to_string(cc_minor);
+#endif
+    }
 };
 
 struct GpuContext {
+#ifdef N2_POLARIS
+    HipDriver cu;
+#else
     CudaDriver cu;
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
+#endif
     CUstream stream = nullptr;
     CUmodule mod = nullptr;                 // the model\'s kernels
     std::vector<CUmodule> modules;
@@ -260,6 +278,15 @@ struct GpuContext {
     std::vector<HostRec> host_allocs;
 
     void init(int dev_idx = 0, uint64_t cap_mib = 0) {
+#ifdef N2_POLARIS
+        const auto p = cu.init(dev_idx);
+        info.device_index = dev_idx;
+        info.name = p.name;
+        info.sm_count = p.multiProcessorCount;
+        cu.check(hipDriverGetVersion(&info.driver_version), "hipDriverGetVersion");
+        // ROCm reports the GDDR5 command clock on Polaris (four transfers per cycle).
+        info.est_bw_gbs = p.memoryClockRate * 4.0 * (p.memoryBusWidth / 8.0) / 1e6;
+#else
         cu.init();
         int count = 0;
         cu.check(cu.cuDeviceGetCount(&count), "cuDeviceGetCount");
@@ -287,6 +314,7 @@ struct GpuContext {
 
         // The CPU sleeps while it waits. In a laptop it shares a cooler with the GPU, and a core that spins costs the GPU its clocks.
         cu.check(cu.cuCtxCreate_v2(&ctx, CU_CTX_SCHED_BLOCKING_SYNC | CU_CTX_MAP_HOST, dev), "cuCtxCreate");
+#endif
         cu.check(cu.cuMemGetInfo_v2(&info.free_vram, &info.total_vram), "cuMemGetInfo");
         cu.check(cu.cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
 
@@ -298,16 +326,24 @@ struct GpuContext {
         }
     }
 
-    void load_module(const unsigned char* cubin, size_t cubin_sz, const unsigned char* ptx, size_t ptx_sz) {
-        mod = open_module(cubin, cubin_sz, ptx, ptx_sz);
+    void load_module(const unsigned char* native, size_t native_sz, const unsigned char* ptx, size_t ptx_sz) {
+        mod = open_module(native, native_sz, ptx, ptx_sz);
     }
 
-    CUmodule open_module(const unsigned char* cubin, size_t cubin_sz, const unsigned char* ptx, size_t ptx_sz) {
+    CUmodule open_module(const unsigned char* native, size_t native_sz, const unsigned char* ptx, size_t ptx_sz) {
         CUmodule m = nullptr;
-        // On Pascal sm_61 (GTX 1060 / 1070 / 1080 / Titan X), load native CUBIN directly (0 ms JIT!)
-        // On newer GPUs (sm_70..sm_120, e.g., RTX 4070 Ti), JIT from embedded compute_61 PTX!
-        if (info.cc_major == 6 && info.cc_minor == 1 && cubin && cubin_sz > 0) {
-            CUresult rc = cu.cuModuleLoadData(&m, cubin);
+#ifdef N2_POLARIS
+        if (!native || !native_sz) throw std::runtime_error("Missing embedded gfx803 code object.");
+        cu.check(cu.cuModuleLoadData(&m, native), "hipModuleLoadData(gfx803)");
+        modules.push_back(m);
+        return m;
+#else
+        // Use the native module on the selected target. Keep PTX for newer devices.
+        const int cc = 10 * info.cc_major + info.cc_minor;
+        if (BLACKWELL && cc < 120)
+            throw std::runtime_error("Blackwell build requires sm_120 or newer. Use the Pascal build on earlier GPUs.");
+        if (cc == (BLACKWELL ? 120 : 61) && native && native_sz > 0) {
+            CUresult rc = cu.cuModuleLoadData(&m, native);
             if (rc == CUDA_SUCCESS) { modules.push_back(m); return m; }
         }
         if (ptx && ptx_sz > 0) {
@@ -318,21 +354,77 @@ struct GpuContext {
             modules.push_back(m);
             return m;
         }
-        throw std::runtime_error("Failed to load embedded CUDA sm_61 module.");
+        throw std::runtime_error("Failed to load embedded CUDA module.");
+#endif
+    }
+
+    // One slot per launch shape. An attempted capture without an executable falls
+    // back to ordinary launches for the rest of the session.
+    struct Graph {
+        GpuContext* owner = nullptr;
+        CUgraphExec exec = nullptr;
+        size_t launches = 0;
+        Graph() = default;
+        Graph(const Graph&) = delete;
+        Graph& operator=(const Graph&) = delete;
+        ~Graph() { if (exec) owner->cu.cuGraphExecDestroy(exec); }
+    };
+
+    template<class Emit>
+    bool replay(Graph& slot, Emit emit) {
+        if (!cu.has_graphs) return false;
+        if (!slot.owner) {
+            slot.owner = this;
+            cu.check(cu.cuStreamSynchronize(stream), "pre-capture sync");
+            if (cu.cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) != CUDA_SUCCESS) return false;
+            CUgraph g = nullptr;
+            try { emit(); }
+            catch (...) {
+                cu.cuStreamEndCapture(stream, &g);
+                if (g) cu.cuGraphDestroy(g);
+                throw;
+            }
+            CUresult rc = cu.cuStreamEndCapture(stream, &g);
+            if (rc == CUDA_SUCCESS && g) {
+                // A driver may set a non-null handle even when instantiation fails.
+                CUgraphExec exec = nullptr;
+                rc = cu.cuGraphInstantiateWithFlags ? cu.cuGraphInstantiateWithFlags(&exec, g, 0ULL)
+                                                    : cu.cuGraphInstantiate_v2(&exec, g, nullptr, nullptr, 0);
+                if (rc == CUDA_SUCCESS) slot.exec = exec;
+            }
+            if (g) cu.cuGraphDestroy(g);
+        }
+        if (!slot.exec) return false;
+        const CUresult rc = cu.cuGraphLaunch(slot.exec, stream);
+        if (rc != CUDA_SUCCESS) {
+            // The failing stream may have done work. Propagate this error and
+            // use ordinary launches for subsequent requests on this slot.
+            cu.cuGraphExecDestroy(slot.exec);
+            slot.exec = nullptr;
+            cu.check(rc, "graph launch");
+        }
+        ++slot.launches;
+        return true;
     }
 
     // Needed once on every other thread that uses the engine: allocations act on the calling thread's context.
-    void make_current() { cu.check(cu.cuCtxSetCurrent(ctx), "cuCtxSetCurrent"); }
+    CUresult set_current() {
+#ifdef N2_POLARIS
+        return hipSetDevice(info.device_index);
+#else
+        return cu.cuCtxSetCurrent(ctx);
+#endif
+    }
+    void make_current() { cu.check(set_current(), "set current GPU"); }
 
     // After some errors (an illegal access, a launch timeout) every later call in the context fails too.
-    bool lost() { return cu.cuCtxSetCurrent(ctx) != CUDA_SUCCESS || cu.cuStreamSynchronize(stream) != CUDA_SUCCESS; }
+    bool lost() { return set_current() != CUDA_SUCCESS || cu.cuStreamSynchronize(stream) != CUDA_SUCCESS; }
 
     // Wait until everything in the stream is done.
     void wait(CUstream s, const char* what) {
 #ifndef _WIN32      // Short naps are over sooner after the end than the driver's sleep. On Windows they are too long.
-        static constexpr CUresult NOT_READY = 600;
         CUresult r;
-        while ((r = cu.cuStreamQuery(s)) == NOT_READY) std::this_thread::sleep_for(std::chrono::microseconds(20));
+        while ((r = cu.cuStreamQuery(s)) == CUDA_ERROR_NOT_READY) std::this_thread::sleep_for(std::chrono::microseconds(20));
         cu.check(r, what);
 #else
         cu.check(cu.cuStreamSynchronize(s), what);
@@ -367,9 +459,10 @@ struct GpuContext {
         }
         CUdeviceptr p = 0;
         cu.check(cu.cuMemAlloc_v2(&p, bytes), tag);
+        try { allocs.push_back({p, bytes, tag}); }
+        catch (...) { cu.cuMemFree_v2(p); throw; }
         vram_allocated += bytes;
         if (vram_allocated > vram_peak) vram_peak = vram_allocated;
-        allocs.push_back({p, bytes, tag});
         return p;
     }
 
@@ -381,15 +474,25 @@ struct GpuContext {
         void* hptr = nullptr;
         cu.check(cu.cuMemHostAlloc(&hptr, bytes, CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE), tag);
         CUdeviceptr dptr = 0;
-        cu.check(cu.cuMemHostGetDevicePointer_v2(&dptr, hptr, 0), "cuMemHostGetDevicePointer");
+        const CUresult rc = cu.cuMemHostGetDevicePointer_v2(&dptr, hptr, 0);
+        if (rc != CUDA_SUCCESS) {
+            cu.cuMemFreeHost(hptr);
+            cu.check(rc, "cuMemHostGetDevicePointer");
+        }
+        try { host_allocs.push_back({hptr, dptr, bytes, tag}); }
+        catch (...) { cu.cuMemFreeHost(hptr); throw; }
         host_pinned_allocated += bytes;
-        host_allocs.push_back({hptr, dptr, bytes, tag});
         if (out_host) *out_host = hptr;
         return dptr;
     }
 
     void free_all() {
+#ifdef N2_POLARIS
+        if (!stream) return;
+        (void)set_current();
+#else
         if (!ctx) return;
+#endif
         if (stream) cu.cuStreamSynchronize(stream);
         for (auto& a : allocs) cu.cuMemFree_v2(a.ptr);
         allocs.clear();
@@ -400,8 +503,10 @@ struct GpuContext {
         for (CUmodule m : modules) cu.cuModuleUnload(m);
         modules.clear(); mod = nullptr;
         if (stream) { cu.cuStreamDestroy_v2(stream); stream = nullptr; }
+#ifndef N2_POLARIS
         cu.cuCtxDestroy_v2(ctx);
         ctx = nullptr;
+#endif
     }
 
     ~GpuContext() { free_all(); }

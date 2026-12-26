@@ -27,13 +27,31 @@
 #endif
 
 struct StateStore {
-    static constexpr uint32_t ROWS = ~0u;
+    static constexpr uint32_t ROWS = ~0u, LABEL = ~1u;
     struct Section { uint32_t kind = 0, index = 0; uint64_t bytes = 0, offset = 0, hash = 0; };
+    // A token can stand for an external input. LABEL sections carry its full
+    // fingerprint at the first affected position, in order, in the checked header.
+    struct Prefix {
+        const std::vector<uint32_t>& tokens;
+        const std::vector<Section>& sections;
+        size_t common(Prefix other) const {
+            const size_t n = std::mismatch(tokens.begin(), tokens.end(), other.tokens.begin(), other.tokens.end()).first - tokens.begin();
+            auto a = sections.begin(), b = other.sections.begin();
+            for (;;) {
+                while (a != sections.end() && a->kind != LABEL) ++a;
+                while (b != other.sections.end() && b->kind != LABEL) ++b;
+                const size_t i = a == sections.end() ? n : a->index, j = b == other.sections.end() ? n : b->index;
+                if (i >= n || j >= n || i != j || a->hash != b->hash) return std::min({n, i, j});
+                ++a; ++b;
+            }
+        }
+    };
     struct Entry {
         std::string path;
         uint64_t bytes = 0;                       // size of the state file alone
         std::vector<uint32_t> tokens;
         std::vector<Section> sections;
+        Prefix prefix() const { return { tokens, sections }; }
         std::filesystem::file_time_type used;     // file mtime = last use
         const Section* find(uint32_t kind, uint32_t index) const {
             for (const auto& s : sections) if (s.kind == kind && s.index == index) return &s;
@@ -112,12 +130,12 @@ struct StateStore {
 
     std::string row_path(uint64_t id) const { return dir_ + "/" + hex(id) + ".n2rows"; }
 
-    // The headers already contain the exact tokens. Even a fork in the middle of a block can share its beginning.
-    std::vector<Section> shared_rows(const std::vector<uint32_t>& tokens) const {
+    // Even a fork in the middle of a block can share its beginning.
+    std::vector<Section> shared_rows(const std::vector<uint32_t>& tokens, const std::vector<Section>& labels = {}) const {
         std::vector<Section> out;
         size_t best = 0;
         for (const auto& e : entries) {
-            const size_t n = std::mismatch(tokens.begin(), tokens.end(), e->tokens.begin(), e->tokens.end()).first - tokens.begin();
+            const size_t n = e->prefix().common({tokens, labels});
             if (n <= best) continue;
             std::error_code ec;
             std::vector<Section> rows;
@@ -141,6 +159,7 @@ struct StateStore {
         const uint64_t hdr_size = 40ULL + 4ULL * tokens.size() + 32ULL * sections.size();
         uint64_t size = hdr_size, added = 0;
         for (auto& s : sections) {
+            if (s.kind == LABEL && (s.bytes || s.index >= tokens.size())) return nullptr;
             if (s.kind == ROWS) {
                 if (s.offset) continue;
                 if (s.bytes > UINT64_MAX - added) return nullptr;
@@ -181,6 +200,7 @@ struct StateStore {
             } else {
                 if (!f.write_zeros(s.offset - cur)) return fail("padding");
                 cur = s.offset + s.bytes;
+                if (s.kind == LABEL) continue;  // no payload, keep the fingerprint
             }
             Hash h;
             uint64_t written = 0;
@@ -416,6 +436,7 @@ private:
         uint32_t end = 0;
         for (uint32_t i = 0; i < n_sec; ++i, p += 32) {
             Section s{ get32(p), get32(p + 4), get64(p + 8), get64(p + 16), get64(p + 24) };
+            if (s.kind == LABEL && (s.bytes || s.index >= n_tok)) return false;
             if (!old && s.kind == ROWS) {
                 if (!s.offset || !s.bytes || s.index <= end || s.index > n_tok) return false;
                 end = s.index;

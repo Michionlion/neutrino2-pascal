@@ -22,6 +22,11 @@ int main(int argc, char** argv) {
         e.init(argv[1], 4096, kv, 0, 0, true);
         if (!drafter.empty()) e.load_drafter(drafter);
         e.warm_up();
+        // The text embedding table maps out-of-vocabulary IDs to token zero.
+        // A picture without an album must instead fail, even in tokenwise prefill.
+        bool rejected = false;
+        try { e.forward_1tok(image::FIRST_ID, false); } catch (const std::logic_error&) { rejected = true; }
+        check(rejected && e.kv_tokens.empty() && e.pos == 0, "one picture token cannot silently become text");
         size_t free0 = 0, free1 = 0, total = 0;
         e.gpu.cu.cuMemGetInfo_v2(&free0, &total);
 
@@ -45,6 +50,8 @@ int main(int argc, char** argv) {
             uint32_t t = cache->start(dec, p, sys.size(), &reused);
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             const auto it = fresh.find(&p);
+            // A successful GPU sample need not copy logits to the host.
+            if (it != fresh.end()) e.read_head(dec.logits.data());
             const bool same = it == fresh.end() || memcmp(it->second.data(), dec.logits.data(), e.VOCAB * sizeof(float)) == 0;
             check(reused == want && same, what + ": " + std::to_string(reused) + " of " + std::to_string(p.size()) + " tokens reused" +
                   (reused == want ? "" : ", expected " + std::to_string(want)) + (same ? "" : ", WRONG LOGITS") + " (" + std::to_string(s).substr(0, 4) + " s)");

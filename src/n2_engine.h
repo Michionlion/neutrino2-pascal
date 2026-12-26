@@ -1,5 +1,6 @@
 #pragma once
 #include "cuda_drv.h"
+#include "n2_launch.h"
 #include "fv51_weights.h"
 #include "embedded_kernels.h"
 #include <filesystem>
@@ -66,7 +67,7 @@ struct Neutrino2Engine {
     static constexpr int NUM_PASSES = 48;
     static constexpr int SLIDING_WINDOW = 1024;
     // Tokens per block in the batched projections (N2_DENSE_NT, N2_KV_BATCH, N2_O_NT).
-    static constexpr int DENSE_NT = 8, KV4_NT = 7, KV5_NT = 13, O_NT = 10;
+    static constexpr int DENSE_NT = n2_launch::QTokens, KV4_NT = n2_launch::KV4Tokens, KV5_NT = n2_launch::KV5Tokens, O_NT = n2_launch::OTokens;
     static constexpr int F16_NT = 4;    // the same in the message gates and the router (N2_F16_NT)
     static constexpr int SMALL_T = 8;   // chunks up to this size use the small-batch kernels
     static constexpr int STACK_SLOTS = 4;   // earlier states kept for the residual mix
@@ -145,6 +146,7 @@ struct Neutrino2Engine {
     // buffers (~0.2 MiB per token and 15-35 MiB for the attention) and halves it while they would push MoE layers
     // out of VRAM. Lowering it after init() is fine.
     int prefill_chunk = 512;
+    int min_chunk = 16;      // floor when trading chunk scratch for resident weights
     int chunk_cap = 0;       // chunk buffers allocated at init for this many tokens
     struct ChunkBufs {
         CUdeviceptr taps = 0, prelude_h = 0, bank0 = 0, hidden = 0, stack = 0, msgs = 0, mg_g = 0, eora_u = 0, n_segs = 0, seg_info = 0;
@@ -248,10 +250,7 @@ struct Neutrino2Engine {
 
     int small_t = SMALL_T;                                 // 0 turns the small-batch kernels off (benchmarks)
 
-    // CUDA Graph execs (eliminates ~800 Windows WDDM kernel launches per token & speculative verify round!)
-    CUgraphExec graph_decode_exec = nullptr;
-    CUgraphExec graph_body_exec = nullptr;
-    CUgraphExec graph_spec_exec[SMALL_T + 1] = {};         // per-width T=2..SMALL_T speculative verify graphs!
+    GpuContext::Graph graph_decode, graph_body, graph_spec[SMALL_T + 1];
     bool use_cuda_graphs = true;
 
     // Per-pass KV & short-conv states (48 passes)
@@ -372,13 +371,13 @@ struct Neutrino2Engine {
 
         gpu.init(dev_idx, vram_cap_mib);
         if (!quiet) {
-            printf("[gpu] %s (sm_%d%d, %d SMs, %.0f MiB total, %.0f MiB free, ~%.0f GB/s, cap=%.0f MiB)\n",
-                   gpu.info.name.c_str(), gpu.info.cc_major, gpu.info.cc_minor, gpu.info.sm_count,
+            printf("[gpu] %s (%s, %d %s, %.0f MiB total, %.0f MiB free, ~%.0f GB/s, cap=%.0f MiB)\n",
+                   gpu.info.name.c_str(), gpu.info.arch().c_str(), gpu.info.sm_count, POLARIS ? "CUs" : "SMs",
                    gpu.info.total_vram / 1048576.0, gpu.info.free_vram / 1048576.0,
                    gpu.info.est_bw_gbs, gpu.vram_cap_bytes / 1048576.0);
         }
 
-        gpu.load_module(g_n2_sm61_cubin, g_n2_sm61_cubin_len, g_n2_compute61_ptx, g_n2_compute61_ptx_len);
+        gpu.load_module(g_n2_native, g_n2_native_len, g_n2_ptx, g_n2_ptx_len);
         for (int i = 0; i < 4; ++i) {
             fn_block_attn_res[i] = gpu.get_fn(("n2_block_attn_res_s" + std::to_string(i + 2)).c_str());
             fn_res_rmsnorm[i]    = gpu.get_fn(("n2_res_rmsnorm_r51_s" + std::to_string(i + 2)).c_str());
@@ -400,7 +399,7 @@ struct Neutrino2Engine {
             fn_eora_b[i]        = gpu.get_fn(i ? "n2_eora_b_t4" : "n2_eora_b_t1");
             fn_router_logits[i] = gpu.get_fn(i ? "n2_router_logits_t4" : "n2_router_logits_t1");
             for (int t = 1; t <= SMALL_T; ++t)      // no kernel of its own for 7 tokens
-                fn_qkv[i][t] = gpu.get_fn(((i ? "n2_attn_qkv_nf5_t" : "n2_attn_qkv_nf4_t") + std::to_string(t == 7 ? 8 : t)).c_str());
+                fn_qkv[i][t] = gpu.get_fn(((i ? "n2_attn_qkv_nf5_t" : "n2_attn_qkv_nf4_t") + std::to_string(!POLARIS && t == 7 ? 8 : t)).c_str());
         }
         for (int t = 1; t <= 4; ++t) fn_oproj[t] = gpu.get_fn(("n2_oproj_t" + std::to_string(t)).c_str());
         fn_kv_qkv_prep_1tok   = gpu.get_fn("n2_kv_qkv_prep_1tok");
@@ -483,7 +482,8 @@ struct Neutrino2Engine {
         if (gpu.vram_cap_bytes > 0 && prefill_chunk > 1) {
             const uint64_t fixed = weight_bytes + estimate_kv_and_scratch_bytes(max_seq, kv_mode, kv_vram_rows) + extra_reserve;
             const int asked = prefill_chunk;
-            while (prefill_chunk > 16 && fixed + chunk_scratch_bytes(prefill_chunk) > gpu.vram_cap_bytes) prefill_chunk /= 2;
+            while (prefill_chunk > min_chunk && fixed + chunk_scratch_bytes(prefill_chunk) > gpu.vram_cap_bytes)
+                prefill_chunk = std::max(min_chunk, prefill_chunk / 2);
             if (prefill_chunk != asked && !quiet)
                 printf("[engine] Prefill chunk %d -> %d tokens to keep the weights in VRAM\n", asked, prefill_chunk);
             if (extra_reserve) extra_reserve = std::max(extra_reserve, draft_reserve(prefill_chunk));       // small chunks have less room for it
@@ -599,7 +599,7 @@ struct Neutrino2Engine {
 
         reset_cache();
         if (!quiet) {
-            const char* kvl = (kv_mode == KV_FP16) ? "FP16" : (kv_mode == KV_Q8 ? "Q8_0 (INT8 dp4a)" : kv_mode == KV_Q4 ? "Q4_0 (INT4 dp4a)" : "Q8 sliding + Q4 global");
+            const char* kvl = kv_mode == KV_FP16 ? "FP16" : kv_mode == KV_Q8 ? "Q8_0" : kv_mode == KV_Q4 ? "Q4_0" : "Q8 sliding + Q4 global";
             printf("[engine] Ready! VRAM allocated=%.1f MiB (weights=%.1f, KV[%s@%d]=%.1f, scratch=%.1f, prefill chunk %d=%.1f)\n",
                    gpu.vram_allocated / 1048576.0,
                    W.gpu_weight_bytes / 1048576.0, kvl, max_seq,
@@ -609,14 +609,7 @@ struct Neutrino2Engine {
         }
     }
 
-    void destroy_graphs() {
-        if (graph_decode_exec) { gpu.cu.cuGraphExecDestroy(graph_decode_exec); graph_decode_exec = nullptr; }
-        if (graph_body_exec)   { gpu.cu.cuGraphExecDestroy(graph_body_exec);   graph_body_exec = nullptr; }
-        for (auto& g : graph_spec_exec) if (g) { gpu.cu.cuGraphExecDestroy(g); g = nullptr; }
-    }
-
     ~Neutrino2Engine() {
-        destroy_graphs();
         for (CUevent e : { pace[0], pace[1], embed_read }) if (e) gpu.cu.cuEventDestroy_v2(e);
     }
 
@@ -913,7 +906,9 @@ struct Neutrino2Engine {
         };
         CUfunction mid = down ? fn_moe_dn_grouped : fn_moe_gu_grouped;
         CUfunction tail = down ? fn_moe_dn_small : fn_moe_gu_small;
-        project(0, std::min(128, T * 8), small_t ? tail : mid);
+        // Only short chunks split runs into pairs. Longer chunks can have eight-entry tails.
+        const bool use_tail = small_t && (n2_launch::SmallMoE == SMALL_T || T <= small_t);
+        project(0, std::min(128, T * 8), use_tail ? tail : mid);
         if (T > SMALL_T) project(1, std::min(128, T * 8 / (SMALL_T + 1)), mid);
         if (T > MOE_MID) project(2, T * 8 / (MOE_MID + 1), down ? fn_moe_dn_large : fn_moe_gu_large);
     }
@@ -940,17 +935,17 @@ struct Neutrino2Engine {
     // Saves 72 launches/tok vs separate block_attn_res + msg_gate_down + apply.
     void msg_gate_prep_rmsnorm_1tok(const LayerWeights& L, int first, int n,
                                     CUdeviceptr x_stack, int stack_len, CUdeviceptr x_cur, CUdeviceptr x_queries,
-                                    int x_is_3stream, int x_mix, CUdeviceptr bank, CUdeviceptr msg_queries,
+                                    int x_is_3stream, CUdeviceptr bank, CUdeviceptr msg_queries,
                                     CUdeviceptr g, CUdeviceptr gated_out, CUdeviceptr nw0, CUdeviceptr nw1, CUdeviceptr nw2,
                                     CUdeviceptr sg, CUdeviceptr q9, CUdeviceptr x_norm, CUdeviceptr x_rot, bool is_i8) {
         CUdeviceptr d[3], f[3], w[3];
         for (int i = 0; i < 3; ++i) { const int m = first + std::min(i, n - 1); d[i] = L.mg_down[m]; f[i] = L.mg_forget[m]; w[i] = L.mg_gain[m]; }
         float eps = 1e-6f; const uint32_t ng = (uint32_t)n; int os = n * HIDDEN;
-        int i3 = x_is_3stream, ix = x_mix;
+        int i3 = x_is_3stream;
         if (stack_len < 1 || stack_len > 4) throw std::runtime_error("msg_gate_prep: bad stack");
         void* a[] = { &x_stack, &x_cur, &x_queries, &bank, &msg_queries, &d[0], &d[1], &d[2],
-                      &g, &d_attn_mix, &d_msgs, &i3, &first, &ix, &eps };
-        launch_b(1, fn_msg_gate_prep[stack_len - 1], 4, ng, 1, 256, 1, 1, a);
+                      &g, &d_attn_mix, &d_msgs, &i3, &first, &eps };
+        launch_b(1, fn_msg_gate_prep[stack_len - 1], 8 / n2_launch::MSG_GATE_ROWS, ng, 1, 256, 1, 1, a);
         void* b[] = { &d_attn_mix, &d_msgs, &g, &f[0], &f[1], &f[2], &w[0], &w[1], &w[2], &gated_out, &i3, &first,
                       &nw0, &nw1, &nw2, &sg, &q9, &x_norm, &x_rot, &os, &eps, &d_sync_cnt };
         launch_b(1, fn_msg_gate_apply_rmsnorm[is_i8 ? 1 : 0], 9, ng, 1, 256, 1, 1, b);
@@ -1052,7 +1047,7 @@ struct Neutrino2Engine {
                 } else if (has_msg) {
                     n_attn_streams = L.is_sliding ? 1 : 3;
                     msg_gate_prep_rmsnorm_1tok(L, 0, 3, d_stack, stack_len, d_hidden, L.attn_res_q,
-                                               n_attn_streams == 3, 1, d_bank, msg_queries,
+                                               n_attn_streams == 3, d_bank, msg_queries,
                                                d_mg_g, d_gated, nw0, nw1, nw2, sg, q9, d_x_norm, d_x_rot, false);
                     n_attn_streams = 3;
                 } else {
@@ -1083,7 +1078,7 @@ struct Neutrino2Engine {
                                  &d_x_rot, &ea, &eu,
                                  &d_q_raw, &d_og_raw, &d_rel_raw, &d_k_raw, &d_v_raw,
                                  &shared_qkv, &xs, &one };
-                launch_b(4, fn_qkv[L.kv_is_nf5][1], 136, 1, 1, 64, 1, 1, args);
+                launch_b(4, fn_qkv[L.kv_is_nf5][1], 272 / n2_launch::QRows, 1, 1, 32 * n2_launch::QWarps, 1, 1, args);
             }
 
             // ---- Q/REL/SINK Prep + K/V Short-Conv + KV Cache Store (reads device d_pos!) ----
@@ -1136,7 +1131,7 @@ struct Neutrino2Engine {
                 void* args[] = { &op, &os, &d_o_rot, &ea, &eu,
                                  &pac, &kv.o_sconv,
                                  &d_hidden, &d_resid, &push_dst, &rep };
-                launch_b(7, fn_oproj_sconv_resid, 36, 1, 1, 256, 1, 1, args);
+                launch_b(7, fn_oproj_sconv_resid, 72 / n2_launch::ORows, 1, 1, 256, 1, 1, args);
                 if (rep) stack_len++;
             }
 
@@ -1147,7 +1142,7 @@ struct Neutrino2Engine {
                             d_x_norm, d_x_rot, 1, HIDDEN, 1, true);
             } else {
                 msg_gate_prep_rmsnorm_1tok(L, 3, 1, d_stack, stack_len, d_resid, L.ffn_res_q,
-                                           0, 1, d_bank, msg_queries,
+                                           0, d_bank, msg_queries,
                                            d_mg_g, d_gated, L.post_attn_norm, L.post_attn_norm, L.post_attn_norm,
                                            L.sg_gu, L.Q_gu, d_x_norm, d_x_rot, true);
             }
@@ -1163,7 +1158,7 @@ struct Neutrino2Engine {
                 CUdeviceptr dsg = L.sg_dn, dq9 = L.Q_dn;
                 void* args[] = { &gup, &gua, &meta, &d_top8_ids, &d_x_rot, &W.exp_lut_i8,
                                  &d_moe_gu, &dsg, &dq9, &d_moe_dn_rot, &d_sync_cnt };
-                launch_b(9, fn_moe_gu_swiglu, 36, 8, 1, 128, 1, 1, args);
+                launch_b(9, fn_moe_gu_swiglu, 72 / n2_launch::GateUpTiles, 8, 1, 128, 1, 1, args);
             }
 
             // ---- Fused MoE Down Trellis + Reduce + Post-MLP Short-Conv + Residual ----
@@ -1186,36 +1181,12 @@ struct Neutrino2Engine {
         lm_head(d_x_norm, d_x_rot, 1, head_out, d_pos);
     }
 
-    CUgraphExec capture_1tok_graph(bool compute_head) {
-        auto& cu = gpu.cu;
-        CUstream st = gpu.stream;
-        cu.check(cu.cuStreamSynchronize(st), "pre-capture sync");
-        CUresult rc = cu.cuStreamBeginCapture_v2(st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
-        if (rc != CUDA_SUCCESS) return nullptr;
-        CUgraph g = nullptr;
-        try {
-            emit_1tok_kernels(compute_head);
-        } catch (...) {
-            cu.cuStreamEndCapture(st, &g);
-            if (g) cu.cuGraphDestroy(g);
-            throw;
-        }
-        rc = cu.cuStreamEndCapture(st, &g);
-        if (rc != CUDA_SUCCESS || !g) return nullptr;
-        CUgraphExec exec = nullptr;
-        if (cu.cuGraphInstantiateWithFlags) {
-            rc = cu.cuGraphInstantiateWithFlags(&exec, g, 0ULL);
-        } else {
-            rc = cu.cuGraphInstantiate_v2(&exec, g, nullptr, nullptr, 0);
-        }
-        cu.cuGraphDestroy(g);
-        return (rc == CUDA_SUCCESS) ? exec : nullptr;
-    }
-
     // Run 1 token through all 48 passes (uses CUDA Graph automatically when available!)
     uint32_t forward_1tok(uint32_t tok_id, bool compute_head, float* out_logits_cpu = nullptr, bool sync_head = true) {
         if (pos >= max_seq) throw std::runtime_error("Context length exceeded max_seq.");
-        if (tail.on() && pos >= tail.vram_rows) return forward_chunk(&tok_id, 1, compute_head, out_logits_cpu);
+        // Tokenwise prefill can also encounter an image. Only the chunk path loads its embedding.
+        if (tok_id >= image::FIRST_ID || (tail.on() && pos >= tail.vram_rows))
+            return forward_chunk(&tok_id, 1, compute_head, out_logits_cpu);
         auto& cu = gpu.cu;
         CUstream st = gpu.stream;
         const float eps = 1e-6f;
@@ -1232,20 +1203,8 @@ struct Neutrino2Engine {
         last_start = pos;
 
         // 2. Execute 48 passes (+ optional LM head + argmax + d_pos++) via CUDA Graph or direct launch
-        if (use_cuda_graphs && cu.has_graphs && !prof) {
-            CUgraphExec& exec = compute_head ? graph_decode_exec : graph_body_exec;
-            if (!exec) {
-                exec = capture_1tok_graph(compute_head);
-                if (!exec) use_cuda_graphs = false;
-            }
-            if (exec) {
-                cu.check(cu.cuGraphLaunch(exec, st), "cuGraphLaunch");
-            } else {
-                emit_1tok_kernels(compute_head);
-            }
-        } else {
-            emit_1tok_kernels(compute_head);
-        }
+        auto emit = [&] { emit_1tok_kernels(compute_head); };
+        if (!use_cuda_graphs || prof || !gpu.replay(compute_head ? graph_decode : graph_body, emit)) emit();
 
         pos++;
         kv_tokens.push_back(tok_id);
@@ -1462,16 +1421,18 @@ struct Neutrino2Engine {
                 if (small) {
                     void* a_s[] = { &qp, &qs, &ogp, &ogs, &rp, &rs, &kp, &ks, &vp, &vs, &C.x_rot, &ea, &eu,
                                     &C.q_raw, &C.og_raw, &C.rel_raw, &C.k_raw, &C.v_raw, &shared_qkv, &xs, &iT };
-                    launch_b(4, fn_qkv[L.kv_is_nf5][T], T == 1 ? 136 : 34, 1, 1, T == 1 ? 64 : 128, 1, 1, a_s);
+                    const bool split = POLARIS || T == 1;
+                    launch_b(4, fn_qkv[L.kv_is_nf5][T], split ? 272 / n2_launch::QRows : 34, 1, 1,
+                             split ? 32 * n2_launch::QWarps : 128, 1, 1, a_s);
                 } else {
                     CUdeviceptr x = at(C.x_rot, q0, xs), q = at(C.q_raw, q0, 3072), og = at(C.og_raw, q0, 3072), rel = at(C.rel_raw, q0, 384);
                     if (eu) eu = at(eu, q0, 32);
                     int nq = T - q0;
                     void* args_q[] = { &qp, &qs, &ogp, &ogs, &rp, &rs, &x, &ea, &eu, &q, &og, &rel, &xs, &nq };
-                    launch_b(4, fn_attn_q_batch, (uint32_t)(nq + DENSE_NT - 1) / DENSE_NT, 17, 1, 128, 1, 1, args_q);
+                    launch_b(4, fn_attn_q_batch, (uint32_t)(nq + DENSE_NT - 1) / DENSE_NT, 204 / (n2_launch::DenseWarps * n2_launch::DenseRows), 1, n2_launch::DenseThreads, 1, 1, args_q);
                     void* args_kv[] = { &kp, &ks, &vp, &vs, &C.x_rot, &C.k_raw, &C.v_raw, &shared_qkv, &xs, &iT };
-                    if (L.kv_is_nf5) launch_b(4, fn_attn_kv_batch_nf5, (uT + KV5_NT - 1) / KV5_NT, 8, 1, 128, 1, 1, args_kv);
-                    else             launch_b(4, fn_attn_kv_batch_nf4, (uT + KV4_NT - 1) / KV4_NT, 4, 1, 128, 1, 1, args_kv);
+                    if (L.kv_is_nf5) launch_b(4, fn_attn_kv_batch_nf5, (uT + KV5_NT - 1) / KV5_NT, 64 / (n2_launch::DenseWarps * n2_launch::KV5Rows), 1, n2_launch::DenseThreads, 1, 1, args_kv);
+                    else             launch_b(4, fn_attn_kv_batch_nf4, (uT + KV4_NT - 1) / KV4_NT, 64 / (n2_launch::DenseWarps * n2_launch::KV4Rows), 1, n2_launch::DenseThreads, 1, 1, args_kv);
                 }
             }
 
@@ -1542,7 +1503,7 @@ struct Neutrino2Engine {
                     } else if (!small) {
                         p_first = (pos_base + o) & ~15; q_end = pos_base + o + n;
                         CUfunction fn = win ? fn_gqa_batch1_window : kv.mode == KV_Q4 ? fn_gqa_batch1_q4 : fn_gqa_batch1;
-                        launch_b(6, fn, 8, 16, (uint32_t)((q_end - p_first + 15) / 16), 128, 1, 1, ab);
+                        launch_b(6, fn, 8, 16, (uint32_t)((q_end - p_first + 15) / 16), n2_launch::GqaPromptThreads, 1, 1, ab);
                     } else {
                         pb = use_dpos ? 0 : pos_base;
                         p_first = pb; q_end = pb + T;
@@ -1572,10 +1533,10 @@ struct Neutrino2Engine {
                 CUdeviceptr rot = at(C.o_rot, q0, 3072), out = C.o_out;
                 if (eu) eu = at(eu, q0, 32);
                 void* args[] = { &op, &os, &rot, &ea, &eu, &out, &nq };
-                if (nq > small_t) launch_b(7, fn_oproj_batch, (uint32_t)(nq + O_NT - 1) / O_NT, 6, 1, 128, 1, 1, args);
+                if (nq > small_t) launch_b(7, fn_oproj_batch, (uint32_t)(nq + O_NT - 1) / O_NT, 72 / (n2_launch::DenseWarps * n2_launch::DenseRows), 1, n2_launch::DenseThreads, 1, 1, args);
                 else for (int t = 0, n; t < nq; t += n) {       // two launches for 5-8 tokens: 5 = 3 + 2, 6 = 3 + 3, 7 = 4 + 3, 8 = 4 + 4
                     n = t ? nq - t : nq > 4 ? (nq + 1) / 2 : nq;
-                    launch_b(7, fn_oproj[n], 36, 1, 1, 256, 1, 1, args);
+                    launch_b(7, fn_oproj[n], 72 / n2_launch::ORows, 1, 1, 256, 1, 1, args);
                     rot += (uint64_t)n * 3072 * sizeof(float); out += (uint64_t)n * HB; if (eu) eu += (uint64_t)n * 32 * sizeof(float);
                 }
 
@@ -1612,7 +1573,7 @@ struct Neutrino2Engine {
             }
             router(L, C.ffn_norm, C.router_scores, C.router_biased, C.top8_ids, C.top8_wts, uTe);
             {
-                int iT = Te, ntm = few ? SMALL_T : MOE_NT;
+                int iT = Te, ntm = few ? n2_launch::SmallMoE : MOE_NT;
                 void* a_g[] = { &C.top8_ids, &iT, &ntm, &C.n_segs, &C.seg_info, &C.seg_entries };
                 launch_b(8, fn_moe_group, 1, 1, 1, 256, 1, 1, a_g);
                 experts(L, Te, false);
@@ -1650,34 +1611,8 @@ struct Neutrino2Engine {
         }
         };
 
-        if (can_graph_spec) {
-            CUgraphExec& exec = graph_spec_exec[T];
-            if (!exec) {
-                cu.check(cu.cuStreamSynchronize(st), "pre-spec-capture sync");
-                CUresult rc = cu.cuStreamBeginCapture_v2(st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
-                if (rc == CUDA_SUCCESS) {
-                    CUgraph g = nullptr;
-                    try {
-                        emit_chunk_body(true);
-                    } catch (...) {
-                        cu.cuStreamEndCapture(st, &g);
-                        if (g) cu.cuGraphDestroy(g);
-                        throw;
-                    }
-                    rc = cu.cuStreamEndCapture(st, &g);
-                    if (rc == CUDA_SUCCESS && g) {
-                        if (cu.cuGraphInstantiateWithFlags) rc = cu.cuGraphInstantiateWithFlags(&exec, g, 0ULL);
-                        else rc = cu.cuGraphInstantiate_v2(&exec, g, nullptr, nullptr, 0);
-                        cu.cuGraphDestroy(g);
-                    }
-                }
-                C = C0;
-            }
-            if (exec) cu.check(cu.cuGraphLaunch(exec, st), "spec graph launch");
-            else emit_chunk_body(false);
-        } else {
+        if (!can_graph_spec || !gpu.replay(graph_spec[T], [&] { emit_chunk_body(true); C = C0; }))
             emit_chunk_body(false);
-        }
 
         auto finish = [&](int n) {      // the first n tokens are final
             for (int o = 0; o < n && first_tap < n; o += chunk_cap)     // the drafter's buffers have room for chunk_cap tokens

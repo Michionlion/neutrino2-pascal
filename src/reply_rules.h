@@ -20,6 +20,18 @@ struct ReplyRules {
     bool may_think = true;
     std::optional<JsonGuide> answer;
 
+    // JsonGuide matches object literals in const and enum in the order supplied.
+    // Distinguish these keys from old checkpoints that sorted every nested object.
+    static std::string replay_options(const json::Value& req) {
+        std::string out;
+        if (req.find("tools") || req.find("response_format")) out.push_back('\1');
+        for (const char* name : { "tools", "tool_choice", "response_format", "stop" }) {
+            if (const auto* v = req.find(name)) json::dump_to(out, *v, false);
+            out.push_back('\0');
+        }
+        return out;
+    }
+
     // Declare a tool. If its schema cannot be checked, any JSON object will do as arguments.
     void add_tool(const std::string& name, const json::Value* params) {
         if (params && (!params->is_object() || params->obj.empty())) params = nullptr;

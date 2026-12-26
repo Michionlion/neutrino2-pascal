@@ -2,15 +2,19 @@
 #include "bpe_tokenizer.h"
 #include "hf_downloader.h"
 #include "http_server.h"
+#include "state_store.h"
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #include <unistd.h>
@@ -63,7 +67,8 @@ static int int_arg(const std::string& option, const char* text) {
 
 static void print_banner() {
     printf("================================================================\n");
-    printf("  Neutrino-2 Pascal Edition v%s (GTX 1060 6GB Mobile Optimized)\n", APP_VERSION);
+    printf("  Neutrino-2 %s Edition v%s (%s)\n", n2_launch::Edition, APP_VERSION,
+           BLACKWELL ? "RTX 50 series, sm_120" : POLARIS ? "Radeon RX 580 2048SP, gfx803" : "GTX 1060 6GB Mobile Optimized");
     printf("  Powered by Neutrino, Fermion Research\n");
     printf("================================================================\n");
 }
@@ -77,14 +82,21 @@ static void print_help() {
         "  --cli                  Interactive streaming terminal chat\n"
         "  --prompt \"<text>\"      Run a single prompt and exit\n"
         "  --bench                Run prefill, decode & long-context benchmark\n"
+        "  --bench-runs <N>       Repeat --bench after one load and warm-up (default: 1)\n"
+        "  --bench-text <file>    Use text from a file for --bench (requires tokenizer.json)\n"
         "  --download             Download neutrino-2-mac.weights (4.51 GiB) and exit\n"
         "  --encode \"<text>\"      Encode text with tokenizer and print token IDs\n\n"
         "Hardware & Memory Options:\n"
-        "  --kv <fp16|q8|q8q4|q4> KV cache precision (default: q8 = 16K ctx in 4.95 GiB!)\n"
+        "  --kv <fp16|q8|q8q4|q4> KV cache precision (default: q8)\n"
         "                         q8q4 = q8 for the sliding-window layers, q4 for the global ones: long\n"
         "                         contexts at nearly q4 size, with far less drift\n"
-        "                         q4 supports 32K ctx in 4.97 GiB; fp16 for <=4K-8K\n"
-        "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4, 4096 for fp16)\n"
+#ifdef N2_BLACKWELL
+        "  --ctx <N>              Max context length (default: 131072)\n"
+#elif defined(N2_POLARIS)
+        "  --ctx <N>              Max context length (default: 131072, or 65536 for fp16)\n"
+#else
+        "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4/q8q4, 4096 for fp16)\n"
+#endif
         "  --kv-vram-ctx <N>      Keep the long-range KV cache of the first N tokens in VRAM and stream the rest from RAM\n"
         "                         (default: as many as fit; 0 = all). Shorter contexts run at full speed.\n"
         "  --draft <path>         Speculative decoding with Neutrino-2-Draft (neutrino-2-draft-mac-v4.weights).\n"
@@ -95,8 +107,8 @@ static void print_help() {
         "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 512, less if VRAM is tight,\n"
         "                         up to 1024 while buffers for K/V in RAM are idle)\n"
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
-        "  --device <idx>         CUDA GPU index (default: 0)\n"
-        "  --no-graph             Disable CUDA Graph capture\n\n"
+        "  --device <idx>         GPU index (default: 0)\n"
+        "  --no-graph             Disable GPU graph capture\n\n"
         "Generation & Server Options:\n"
         "  --port <N>             HTTP server port (default: 8080)\n"
         "  --no-browser           Do not auto-open browser on --serve\n"
@@ -167,62 +179,120 @@ static void stream_generate(Neutrino2Engine& eng, Neutrino2Tokenizer& tok,
     out_tps = (out_ntoks > 0 && dec_ms > 0.1) ? (out_ntoks * 1000.0 / dec_ms) : 0.0;
 }
 
-static void run_bench(Neutrino2Engine& eng) {
-    printf("\n================ Neutrino-2 Pascal Benchmark ================\n");
-    // 1. Warmup & capture CUDA graphs
-    eng.reset_cache();
-    uint32_t tok = eng.prefill({ 200002, 200004 }, nullptr, false);
-    for (int i = 0; i < 6; ++i) tok = eng.forward_1tok(tok, true, nullptr);
-
-    // 2. Prefill 128 tokens
-    eng.reset_cache();
-    std::vector<uint32_t> p128(128, 3575);
-    p128[0] = 200001; p128[1] = 200004;
-    auto tp0 = std::chrono::steady_clock::now();
-    tok = eng.prefill(p128, nullptr, false);
-    double pf128_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-
-    // 3. Short-context decode (64 tokens @ pos 128..192)
-    auto td0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < 64; ++i) tok = eng.forward_1tok(tok, true, nullptr);
-    double dec64_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-    double dec_tps = 64.0 * 1000.0 / dec64_ms;
-
-    // 4. Long-context prefill (2049 tokens if ctx >= 2200) and decode (32 tokens after it)
-    double long_tps = 0.0, pf2k_ms = 0.0;
-    if (eng.max_seq >= 2200) {
-        std::vector<uint32_t> p2k(2049, 3575);
-        p2k[0] = 200001; p2k[1] = 200004;
-        auto tl = std::chrono::steady_clock::now();
-        tok = eng.prefill(p2k, nullptr, false);
-        pf2k_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl).count();
-        auto tl0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 32; ++i) tok = eng.forward_1tok(tok, true, nullptr);
-        double dl_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
-        long_tps = 32.0 * 1000.0 / dl_ms;
+static std::vector<uint32_t> bench_ids(const std::string& path, const std::string& tok_path, int ctx) {
+    const size_t count = ctx > 0 && ctx < 2200 ? 128 : 2049;   // all default contexts fit both prompts
+    std::vector<uint32_t> ids{ 200001, 200004 };
+    if (path.empty()) {
+        ids.resize(count, 3575);
+        return ids;
     }
+    if (tok_path.empty()) throw std::runtime_error("--bench-text requires tokenizer.json (use --tokenizer)");
+    std::ifstream in(path, std::ios::binary);
+    std::string text, line;
+    while (std::getline(in, line)) {
+        if (!in.eof() && !line.empty() && line.back() == '\r') line.pop_back();
+        text += line;
+        if (!in.eof()) text += '\n';
+    }
+    if (!in.eof() || in.bad()) throw std::runtime_error("cannot read --bench-text file: " + path);
+    Neutrino2Tokenizer tok;
+    tok.load(tok_path, true);
+    const auto tokens = tok.encode(chat::literal(std::move(text)));
+    const size_t needed = count - ids.size();
+    if (tokens.size() < needed)
+        throw std::runtime_error("--bench-text needs at least " + std::to_string(needed) +
+                                 " text tokens, got " + std::to_string(tokens.size()));
+    ids.insert(ids.end(), tokens.begin(), tokens.begin() + needed);
+    for (size_t n : { 128, 2049 }) {
+        if (n > ids.size()) break;
+        StateStore::Hash hash;
+        hash.update(ids.data(), n * sizeof(uint32_t));
+        printf("[bench] Text prompt %zu tokens, ID hash %016llx\n", n, (unsigned long long)hash.finish());
+    }
+    return ids;
+}
 
+struct BenchTimes {
+    double prefill_ms, decode_ms;
+    size_t graphs;
+};
+
+// Token 0 is the prefill result. Keep every greedy choice and compare outside the timed loops.
+template<size_t N>
+static BenchTimes bench_prompt(Neutrino2Engine& eng, const std::vector<uint32_t>& prompt,
+                               int run, std::array<uint32_t, N>& first) {
+    using Clock = std::chrono::steady_clock;
+    using Millis = std::chrono::duration<double, std::milli>;
+    std::array<uint32_t, N> ids;
+    const auto p0 = Clock::now();
+    ids[0] = eng.prefill(prompt, nullptr, false);  // no prefix reuse, resets KV and short convolutions
+    const double prefill_ms = Millis(Clock::now() - p0).count();
+
+    const size_t before = eng.graph_decode.launches;
+    const auto d0 = Clock::now();
+    for (size_t i = 1; i < N; ++i) ids[i] = eng.forward_1tok(ids[i - 1], true, nullptr);
+    const double decode_ms = Millis(Clock::now() - d0).count();
+
+    if (run == 1) first = ids;
+    else for (size_t i = 0; i < N; ++i) {
+        if (ids[i] != first[i])
+            throw std::runtime_error("benchmark run " + std::to_string(run) + ", " + std::to_string(prompt.size()) +
+                "-token prompt, greedy token " + std::to_string(i) + " (0 = prefill): expected " +
+                std::to_string(first[i]) + " from run 1, got " + std::to_string(ids[i]));
+    }
+    return { prefill_ms, decode_ms, eng.graph_decode.launches - before };
+}
+
+static void print_bench(const Neutrino2Engine& eng, BenchTimes short_run, BenchTimes long_run) {
+    const auto [pf128_ms, dec64_ms, short_graphs] = short_run;
+    const auto [pf2k_ms, dl_ms, long_graphs] = long_run;
+    const double dec_tps = 64.0 * 1000.0 / dec64_ms;
+    const double long_tps = dl_ms > 0.0 ? 32.0 * 1000.0 / dl_ms : 0.0;
     double gtx1060_scale = (eng.gpu.info.est_bw_gbs > 10.0) ? (192.0 / eng.gpu.info.est_bw_gbs) : 1.0;
-    bool is_pascal_1060 = (eng.gpu.info.cc_major == 6 && eng.gpu.info.cc_minor == 1);
+    bool estimate = !POLARIS && !BLACKWELL && !(eng.gpu.info.cc_major == 6 && eng.gpu.info.cc_minor == 1);
 
-    printf("  GPU              : %s (sm_%d%d, %d SMs, ~%.0f GB/s)\n",
-           eng.gpu.info.name.c_str(), eng.gpu.info.cc_major, eng.gpu.info.cc_minor,
-           eng.gpu.info.sm_count, eng.gpu.info.est_bw_gbs);
+    printf("  GPU              : %s (%s, %d %s, ~%.0f GB/s)\n",
+           eng.gpu.info.name.c_str(), eng.gpu.info.arch().c_str(), eng.gpu.info.sm_count,
+           POLARIS ? "CUs" : "SMs", eng.gpu.info.est_bw_gbs);
     printf("  VRAM Peak        : %.1f MiB (Weights=%.1f, KV=%.1f, Scratch=%.1f)\n",
            eng.gpu.vram_peak / 1048576.0, eng.W.gpu_weight_bytes / 1048576.0,
            eng.kv_bytes_total / 1048576.0, eng.scratch_bytes_total / 1048576.0);
-    printf("  CUDA Graphs      : %s\n", (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "ENABLED (native)" : "disabled");
+    printf("  Decode via graph : %zu/64 short", short_graphs);
+    if (pf2k_ms > 0.0) printf(", %zu/32 long", long_graphs);
+    printf("\n");
     printf("  Prefill (128 tok): %.1f ms  (%.1f tok/s)\n", pf128_ms, 128.0 * 1000.0 / pf128_ms);
     if (pf2k_ms > 0.0) printf("  Prefill (2K tok) : %.1f ms  (%.1f tok/s)\n", pf2k_ms, 2049.0 * 1000.0 / pf2k_ms);
     printf("  Decode (pos 128) : %.2f ms/tok  (%.1f tok/s)", dec64_ms / 64.0, dec_tps);
-    if (!is_pascal_1060) printf("  [Est GTX 1060 6GB: ~%.1f tok/s]", dec_tps * gtx1060_scale);
+    if (estimate) printf("  [Est GTX 1060 6GB: ~%.1f tok/s]", dec_tps * gtx1060_scale);
     printf("\n");
     if (long_tps > 0.0) {
         printf("  Decode (pos 2048): %.2f ms/tok  (%.1f tok/s)", 1000.0 / long_tps, long_tps);
-        if (!is_pascal_1060) printf("  [Est GTX 1060 6GB: ~%.1f tok/s]", long_tps * gtx1060_scale);
+        if (estimate) printf("  [Est GTX 1060 6GB: ~%.1f tok/s]", long_tps * gtx1060_scale);
         printf("\n");
     }
     printf("=============================================================\n");
+}
+
+static void run_bench(Neutrino2Engine& eng, int runs, const std::vector<uint32_t>& prompt) {
+    const std::vector<uint32_t> p128(prompt.begin(), prompt.begin() + 128);
+    const bool have_long = prompt.size() > p128.size();
+    std::array<uint32_t, 1 + 64> short_ids{};
+    std::array<uint32_t, 1 + 32> long_ids{};
+    eng.kv_tokens.reserve(prompt.size() + (have_long ? 32 : 64));
+
+    // Warm up and capture decode graphs once.
+    uint32_t tok = eng.prefill({ 200002, 200004 }, nullptr, false);
+    for (int i = 0; i < 6; ++i) tok = eng.forward_1tok(tok, true, nullptr);
+    if (eng.draft_on) printf("[bench] Drafter loaded. Decode is still plain greedy, without speculation.\n");
+    for (int run = 1; run <= runs; ++run) {
+        printf("[bench] Run %d/%d, greedy decode after 128%s prompt tokens\n", run, runs, have_long ? " and 2049" : "");
+        printf("\n================ Neutrino-2 %s Benchmark ================\n", n2_launch::Edition);
+        const auto short_run = bench_prompt(eng, p128, run, short_ids);
+        BenchTimes long_run{};
+        if (have_long) long_run = bench_prompt(eng, prompt, run, long_ids);
+        print_bench(eng, short_run, long_run);
+        fflush(stdout);
+    }
 }
 
 int main(int argc, char** argv) {
@@ -237,6 +307,8 @@ int main(int argc, char** argv) {
 
     try {
         std::string mode = "serve";
+        int bench_runs = 0;
+        std::string bench_text;
         std::string weights_path, tok_path, single_prompt, encode_text;
         std::string kv_str = "q8", draft_path, vision_path;
         int image_tokens = 1024;
@@ -262,6 +334,14 @@ int main(int argc, char** argv) {
             else if (a == "--serve") mode = "serve";
             else if (a == "--cli") mode = "cli";
             else if (a == "--bench") mode = "bench";
+            else if (a == "--bench-runs" && i + 1 < argc) {
+                bench_runs = int_arg(a, argv[++i]);
+                if (bench_runs < 1) throw std::runtime_error("--bench-runs must be at least 1");
+            }
+            else if (a == "--bench-text" && i + 1 < argc) {
+                bench_text = argv[++i];
+                if (bench_text.empty()) throw std::runtime_error("--bench-text needs a file path");
+            }
             else if (a == "--download") { mode = "download"; auto_download = true; }
             else if (a == "--prompt" && i + 1 < argc) { mode = "prompt"; single_prompt = argv[++i]; }
             else if (a == "--encode" && i + 1 < argc) { mode = "encode"; encode_text = argv[++i]; }
@@ -298,6 +378,8 @@ int main(int argc, char** argv) {
         if (kv_vram_rows < -1) throw std::runtime_error("--kv-vram-ctx must be 0 or more");
         if (image_tokens < 1) throw std::runtime_error("--image-tokens must be at least 1");
         if (ctx != 0 && ctx < 256) throw std::runtime_error("--ctx must be at least 256");
+        if (bench_runs && mode != "bench") throw std::runtime_error("--bench-runs requires --bench");
+        if (!bench_text.empty() && mode != "bench") throw std::runtime_error("--bench-text requires --bench");
 
         fs::path exe_dir(get_exe_dir());
 #ifdef _WIN32
@@ -328,6 +410,8 @@ int main(int argc, char** argv) {
         }
 
         print_banner();
+        std::vector<uint32_t> bench_prompt_ids;
+        if (mode == "bench") bench_prompt_ids = bench_ids(bench_text, tok_path, ctx);
 
         // Locate or auto-download neutrino-2-mac.weights
         std::string default_dl_path = (exe_dir / "models" / "neutrino-2-mac.weights").string();
@@ -377,24 +461,27 @@ int main(int argc, char** argv) {
             if (mode == "download") return 0;
         }
 
-        // Resolve KV mode & sensible default context length for GTX 1060 6GB
+        // The 8 GiB Polaris card has room for the full Q8 context.
         KvMode kv = KV_Q8;
         if (!parse_kv_mode(kv_str, kv)) throw std::runtime_error("unknown --kv '" + kv_str + "' (use fp16, q8, q8q4 or q4)");
         if (ctx <= 0) {
-            ctx = (kv == KV_Q4 || kv == KV_Q8Q4) ? 32768 : (kv == KV_Q8 ? 16384 : 4096);
+            if (BLACKWELL) ctx = 131072;
+            else if (POLARIS) ctx = kv == KV_FP16 ? 65536 : 131072;
+            else ctx = (kv == KV_Q4 || kv == KV_Q8Q4) ? 32768 : (kv == KV_Q8 ? 16384 : 4096);
         }
 
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
         eng.prefill_chunk = prefill_chunk; eng.max_chunk = max_chunk;
+        if (!vision_path.empty()) eng.min_chunk = 64;    // the encoder borrows chunk scratch
         eng.kv_vram_rows = kv_vram_rows;
         if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, CUDA Graphs %s)\n",
+        printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, GPU Graphs %s)\n",
                load_s, eng.gpu.vram_peak / 1048576.0,
-               (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "ON" : "OFF");
+               (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "available" : "disabled");
 
         if (!draft_path.empty()) eng.load_drafter(draft_path);
         if (!vision_path.empty()) eng.load_vision(vision_path, image_tokens);
@@ -405,7 +492,7 @@ int main(int argc, char** argv) {
                eng.gpu.vram_allocated / 1048576.0, free_vram / 1048576.0, eng.gpu.host_pinned_allocated / 1048576.0);
 
         if (mode == "bench") {
-            run_bench(eng);
+            run_bench(eng, bench_runs ? bench_runs : 1, bench_prompt_ids);
             return 0;
         }
 

@@ -113,7 +113,7 @@ static inline std::vector<uint8_t> shrink(const std::vector<uint8_t>& src, int w
 
 struct Picture {
     std::string file;               // the picture as it was sent (PNG, JPEG, GIF or WebP)
-    uint64_t digest = 0;            // of the file and the limit: the same digest gives the same embeddings
+    uint64_t digest = 0;            // file, token limit and encoder identity
     int file_w = 0, file_h = 0;     // size in the file
     int width = 0, height = 0;      // size the encoder sees, before padding
     uint32_t first_id = 0;          // its tokens are first_id .. first_id + tokens() - 1, row by row
@@ -127,7 +127,7 @@ struct Picture {
     const float* embedding(uint32_t id, int width_of_model) const { return &embeddings.at((size_t)(id - first_id) * (size_t)width_of_model); }
 
     // Reads the sizes only.
-    static Picture from_url(const std::string& url, int max_tokens) {
+    static Picture from_url(const std::string& url, int max_tokens, uint64_t encoder = 0) {
         Picture p;
         const size_t comma = url.find(',');
         if (url.compare(0, 5, "data:") != 0) throw Error("pictures must be sent as base64 data URLs; this server does not fetch addresses");
@@ -158,6 +158,7 @@ struct Picture {
         StateStore::Hash hash;
         hash.update(p.file.data(), p.file.size());
         hash.update(&max_tokens, sizeof(max_tokens));
+        hash.update(&encoder, sizeof(encoder));
         p.digest = hash.finish();
         return p;
     }
@@ -207,8 +208,8 @@ private:
 struct Album {
     std::vector<Picture> pictures;
 
-    // Give the picture its token IDs and keep it. They depend on the picture and, should two overlap, on the ones before it, so the prefix cache
-    // recognizes a conversation by its token IDs alone.
+    // Keep IDs stable across requests and disjoint inside this album. The
+    // prefix cache verifies the full digest before reusing a picture's K/V.
     const Picture& add(Picture p) {
         for (const Picture& q : pictures) if (q.digest == p.digest) return q;
         const uint32_t n = (uint32_t)p.tokens(), room = ~0u - FIRST_ID - n;

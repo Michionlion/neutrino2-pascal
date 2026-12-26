@@ -107,7 +107,7 @@ static const char* EMBEDDED_WEB_UI = R"HTML(<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Neutrino-2 · GTX 1060 Pascal Edition</title>
+<title>Neutrino-2</title>
 <style>
 :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --user:#1f6feb; --think:#1c2128; }
 * { box-sizing:border-box; margin:0; padding:0; }
@@ -165,7 +165,7 @@ textarea:focus { outline:none; border-color:var(--accent); }
     <textarea id="prompt" rows="1" placeholder="Ask Neutrino-2 anything... (Enter to send, Shift+Enter for newline)"></textarea>
     <button id="send">Send</button>
   </div>
-  <div class="credit">Powered by Neutrino, Fermion Research · Pascal (sm_61) Standalone Engine · OpenAI API at /v1/chat/completions</div>
+  <div class="credit">Powered by Neutrino, Fermion Research · OpenAI API at /v1/chat/completions</div>
 </footer>
 <script>
 const chat = document.getElementById('chat');
@@ -408,7 +408,7 @@ struct HttpServer {
         } else if (method == "GET" && path == "/health") {
             const auto& info = eng.gpu.info;
             char mem[128];
-            snprintf(mem, sizeof(mem), "\"sm\":\"sm_%d%d\",\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f", info.cc_major, info.cc_minor,
+            snprintf(mem, sizeof(mem), "\"sm\":\"%s\",\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f", info.arch().c_str(),
                      eng.gpu.vram_allocated / 1048576.0, info.total_vram / 1048576.0);
             cs.respond("200 OK", "application/json",
                        "{\"status\":\"ok\",\"model\":\"neutrino-2\",\"gpu\":" + json::quote(info.name) + "," + mem + ",\"kv_mode\":\"" +
@@ -440,7 +440,7 @@ struct HttpServer {
     // Damaged pictures are to be found before the reply starts. Those of earlier turns come again with every request: they are decoded only if
     // the prefix cache no longer covers them.
     const image::Picture& add_picture(image::Album& album, const std::string& url) {
-        image::Picture p = image::Picture::from_url(url, eng.picture_tokens);
+        image::Picture p = image::Picture::from_url(url, eng.picture_tokens, cache.store ? eng.vision->cache_key() : 0);
         { std::lock_guard<std::mutex> lock(known_mu); if (known_pictures.count(p.digest)) return album.add(std::move(p)); }
         p.decode();
         if (album.pictures.size() >= 8) std::vector<uint8_t>().swap(p.rgb);     // many new ones at once: decode the later ones again when needed
@@ -577,13 +577,17 @@ struct HttpServer {
         do { if (cs.closed() || stopping) return; } while (!lock.try_lock_for(std::chrono::milliseconds(500)));
         if (stopping) return;
         eng.gpu.make_current();
-        struct UseAlbum { Neutrino2Engine& e; ~UseAlbum() { e.album = nullptr; } } use_album{ eng };     // released before the lock
         eng.album = &album;
         // A failed forward may have changed the rings. Only a saved state is trustworthy now.
-        struct DropCacheOnError {
+        struct Request {
             Neutrino2Engine& e; std::unique_lock<std::timed_mutex>& lock; int before = std::uncaught_exceptions();
-            ~DropCacheOnError() { if (lock.owns_lock() && std::uncaught_exceptions() > before) e.kv_tokens.clear(); }
-        } drop_cache_on_error{ eng, lock };
+            void release() { e.album = nullptr; lock.unlock(); }
+            ~Request() {
+                if (!lock.owns_lock()) return;
+                if (std::uncaught_exceptions() > before) e.kv_tokens.clear();
+                release();
+            }
+        } request{ eng, lock };
 
         std::mt19937_64 idrng((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count());
         const std::string resp_id = "chatcmpl-" + random_hex(idrng, 24);
@@ -658,11 +662,8 @@ struct HttpServer {
             mix(temp); mix(top_p); mix(top_k); mix(rep_penalty); mix(max_tok_d); mix(max_tokens);
             mix(seeded); if (seeded) mix(seed);
             mix(parallel_tool_calls); mix(chat::suppress_thinking(opts));
-            for (const char* name : { "tools", "tool_choice", "response_format", "stop" }) {
-                const auto* v = req.find(name);
-                const std::string s = v ? json::dump(*v, true) : "";
-                hash.update(s.c_str(), s.size() + 1);
-            }
+            const auto options = ReplyRules::replay_options(req);
+            hash.update(options.data(), options.size());
             key = hash.finish();
         }
 
@@ -719,6 +720,7 @@ struct HttpServer {
         emit_text("content", u8_content.flush());
         emit_text("reasoning_content", u8_reasoning.flush());
         cache.finish(dec, cur_tok, false);
+        request.release();      // let another request use the engine during the final socket write
         if (!calls.empty() && std::string(finish) == "stop") finish = "tool_calls";
 
         double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
@@ -743,7 +745,6 @@ struct HttpServer {
                        ",\"model\":\"neutrino-2\",\"choices\":[],\"usage\":" + usage + "}\n\n";
             }
             fin += "data: [DONE]\n\n";
-            lock.unlock();
             send_event(fin);
         } else {
             std::string msg = "{\"role\":\"assistant\",\"content\":";
@@ -762,7 +763,6 @@ struct HttpServer {
             std::string out = "{\"id\":\"" + resp_id + "\",\"object\":\"chat.completion\",\"created\":" + created +
                               ",\"model\":\"neutrino-2\",\"choices\":[{\"index\":0,\"message\":" + msg +
                               ",\"finish_reason\":\"" + finish + "\"}],\"usage\":" + usage + ",\"timings\":" + timings + "}";
-            lock.unlock();      // a slow client must not hold up the next request
             cs.respond("200 OK", "application/json", out);
         }
     }
@@ -810,7 +810,7 @@ struct HttpServer {
         listen(srv, 16);
 
         printf("\n================================================================\n");
-        printf("  Neutrino-2 Pascal Server Ready!\n");
+        printf("  Neutrino-2 %s Server Ready!\n", n2_launch::Edition);
         printf("  Web Chat UI : http://127.0.0.1:%d/\n", port);
         printf("  OpenAI API  : http://127.0.0.1:%d/v1/chat/completions\n", port);
         printf("  Press Ctrl+C to stop.\n");

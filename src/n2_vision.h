@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -67,11 +68,40 @@ struct VisionEncoder {
             need(layer(l, "mlp.c_proj.weight"), { WIDTH, MLP }); need(layer(l, "mlp.c_proj.bias"), { WIDTH });
             need(layer(l, "ls_1.gamma"), { WIDTH }); need(layer(l, "ls_2.gamma"), { WIDTH });
         }
-        const CUmodule mod = gpu.open_module(g_n2_vision_sm61_cubin, g_n2_vision_sm61_cubin_len, g_n2_vision_compute61_ptx, g_n2_vision_compute61_ptx_len);
+        const CUmodule mod = gpu.open_module(g_n2_vision_native, g_n2_vision_native_len, g_n2_vision_ptx, g_n2_vision_ptx_len);
         fn_linear = gpu.get_fn("n2v_linear", mod);
         fn_norm = gpu.get_fn("n2v_norm", mod);
         fn_rope = gpu.get_fn("n2v_rope", mod);
         fn_attention = gpu.get_fn("n2v_attention", mod);
+    }
+
+    // Used only for picture IDs in persistent caches. Every picture goes through
+    // this gate before inference, so the first read has the encoder file to itself.
+    std::once_flag identified;
+    uint64_t identity = 0;
+    uint64_t cache_key() {
+        std::call_once(identified, [&] {
+            StateStore::Hash h;
+            std::vector<char> buf(1u << 20);
+            // Some checkpoints contain an entire model. Read just the encoder, in file order.
+            std::vector<decltype(tensors)::const_iterator> order;
+            for (auto i = tensors.begin(); i != tensors.end(); ++i) order.push_back(i);
+            std::sort(order.begin(), order.end(), [](auto a, auto b) { return a->second.at < b->second.at; });
+            file.clear();
+            for (auto i : order) {
+                h.update(i->first.data(), i->first.size());
+                const Tensor& t = i->second;
+                file.seekg((std::streamoff)t.at);
+                for (size_t left = t.bytes; left;) {
+                    const size_t n = std::min(left, buf.size());
+                    if (!file.read(buf.data(), (std::streamsize)n)) throw std::runtime_error("cannot identify vision tensor " + i->first);
+                    h.update(buf.data(), n);
+                    left -= n;
+                }
+            }
+            identity = h.finish();
+        });
+        return identity;
     }
 
     // The largest picture that fits into so many bytes.

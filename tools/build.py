@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Build Neutrino-2 Pascal (sm_61) standalone Windows or Linux binary.
+"""Build Neutrino-2 Pascal (sm_61), Blackwell (sm_120) or Polaris (gfx803, Linux).
+
+--target blackwell builds native RTX 50-series kernels with CUDA 12.9 or later.
+--target polaris compiles the same device sources to native HIP code objects.
+The default CUDA build:
 
 1. Compiles src/n2_kernels.cu and src/n2_vision.cu -> compute_61 PTX using NVRTC 12.9
 2. Assembles PTX -> sm_61 SASS CUBIN using ptxas -arch=sm_61 -O3 -v
@@ -10,6 +14,7 @@
 import argparse
 import ctypes
 import glob
+import hashlib
 import os
 import pathlib
 import re
@@ -23,8 +28,15 @@ IS_WIN = (sys.platform == "win32")
 BUILD_DIR = ROOT / "build"
 
 
-def find_cuda_tools():
+def find_cuda_tools(sm):
     if IS_WIN:
+        if sm == 120 and os.environ.get("CUDA_PATH"):
+            toolkit = pathlib.Path(os.environ["CUDA_PATH"])
+            for dll_dir in (toolkit / "bin/x64", toolkit / "bin"):
+                libs = sorted(dll_dir.glob("nvrtc64_*.dll"))
+                if libs:
+                    return dll_dir, libs[-1], toolkit / "include", toolkit / "bin/ptxas.exe"
+            raise RuntimeError(f"Could not find NVRTC in {toolkit}")
         nv_root = ROOT / ".venv" / "Lib" / "site-packages" / "nvidia"
         nvrtc_bin = nv_root / "cuda_nvrtc" / "bin"
         nvrtc_lib = nvrtc_bin / "nvrtc64_120_0.dll"
@@ -65,9 +77,9 @@ def find_vcvars():
     raise RuntimeError("Could not find vcvars64.bat")
 
 
-def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin: pathlib.Path, maxreg: int = 64):
+def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin: pathlib.Path, maxreg: int = 64, sm: int = 61):
     t0 = time.perf_counter()
-    nvrtc_dir, nvrtc_lib, cuda_inc, ptxas_exe = find_cuda_tools()
+    nvrtc_dir, nvrtc_lib, cuda_inc, ptxas_exe = find_cuda_tools(sm)
     if IS_WIN:
         os.environ["PATH"] = str(nvrtc_dir) + ";" + os.environ.get("PATH", "")
     nvrtc = ctypes.CDLL(str(nvrtc_lib))
@@ -79,13 +91,16 @@ def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin
         raise RuntimeError(f"nvrtcCreateProgram failed: {rc}")
 
     opts_list = [
-        b"--gpu-architecture=compute_61",
+        f"--gpu-architecture=compute_{sm}".encode(),
         b"-std=c++17",
         b"--use_fast_math",
         b"--fmad=false",    # a * b + c stays two roundings unless written as __fmaf_rn: kernels for 1 and for many tokens must round alike
         b"-lineinfo",
         f"-I{cuda_inc}".encode(),
+        f"-I{cu_path.parent}".encode(),
     ]
+    if sm == 120:
+        opts_list.append(b"-DN2_BLACKWELL=1")
     opts = (ctypes.c_char_p * len(opts_list))(*opts_list)
     rc = nvrtc.nvrtcCompileProgram(prog, len(opts_list), opts)
 
@@ -110,9 +125,11 @@ def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin
     nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
     print(f"[build] NVRTC -> {out_ptx.name} ({len(ptx_bytes):,} bytes) in {time.perf_counter()-t0:.2f}s")
 
-    # Assemble to native Pascal sm_61 SASS cubin with verbose register/spill audit
+    # Assemble to a native SASS cubin with verbose register/spill audit.
     t1 = time.perf_counter()
-    cmd = [str(ptxas_exe), "-arch=sm_61", "-O3", "-v", str(out_ptx), "-o", str(out_cubin)]
+    cmd = [str(ptxas_exe), f"-arch=sm_{sm}", "-O3", "-v", str(out_ptx), "-o", str(out_cubin)]
+    if sm == 120:
+        cmd.insert(3, "--split-compile=3")
     if maxreg > 0:
         cmd.insert(3, f"--maxrregcount={maxreg}")
     p = subprocess.run(cmd, capture_output=True, text=True)
@@ -121,10 +138,10 @@ def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin
         print(p.stderr)
         raise RuntimeError(f"ptxas failed (rc={p.returncode})")
 
-    # Parse and display Pascal GP106 kernel audit
+    # Parse and display kernel audit.
     spills = []
     cur_k = ""
-    print("\n=== Pascal GP106 (sm_61) Register & Spill Audit ===")
+    print(f"\n=== sm_{sm} Register & Spill Audit ===")
     for line in (p.stderr + "\n" + p.stdout).splitlines():
         m = re.search(r"Compiling entry function '([^']+)'", line)
         if m:
@@ -136,20 +153,46 @@ def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin
                 spills.append((cur_k, line.strip()))
                 print(f"  [WARN SPILL] {cur_k}: {line.strip()}")
     cubin_bytes = out_cubin.read_bytes()
-    print(f"[build] ptxas sm_61 -> {out_cubin.name} ({len(cubin_bytes):,} bytes, spills={len(spills)}) in {time.perf_counter()-t1:.2f}s\n")
+    print(f"[build] ptxas sm_{sm} -> {out_cubin.name} ({len(cubin_bytes):,} bytes, spills={len(spills)}) in {time.perf_counter()-t1:.2f}s\n")
     return cubin_bytes, ptx_bytes
 
 
-def emit_embedded_header(out_h: pathlib.Path, out_cpp: pathlib.Path, modules: dict):
-    """modules: name -> (cubin, ptx)"""
-    blobs = {}
-    for name, (cubin, ptx) in modules.items():
-        blobs[f"g_{name}_sm61_cubin"] = cubin
-        blobs[f"g_{name}_compute61_ptx"] = ptx
-    h_txt = "#pragma once\n#include <cstddef>\n\n" + "".join(
-        f"extern const unsigned char {n}[];\nextern const size_t {n}_len;\n" for n in blobs)
-    out_h.write_text(h_txt, encoding="utf-8")
+def compile_polaris(src: pathlib.Path, output: pathlib.Path, rocm: pathlib.Path):
+    clang = os.environ.get("HIP_CLANG", str(rocm / "llvm/bin/clang++"))
+    # Match NVRTC --fmad=false. Only explicit FMAs may contract, so different
+    # chunk sizes and speculative verification round the same way.
+    subprocess.run([clang, "-x", "hip", f"--rocm-path={rocm}", "--offload-arch=gfx803",
+                    "--offload-device-only", "--no-gpu-bundle-output", "-mcode-object-version=5",
+                    "--gpu-max-threads-per-block=256",
+                    "-std=c++17", "-O3", "-ffp-contract=off", str(src), "-o", str(output)], check=True)
+    print(f"[build] gfx803 -> {output.name} ({output.stat().st_size:,} bytes)")
+    return output.read_bytes(), None
 
+
+def kernel_signature(target):
+    # Some launch changes keep the same entry point names but change argument
+    # counts, block sizes or grid indexing. Never pair those with an older host.
+    sources = ["n2_kernels.cu", "n2_vision.cu", "n2_launch.h"]
+    if target == "polaris":
+        sources.append("polaris_device.h")
+    digest = hashlib.sha256(target.encode())
+    for name in sources:
+        digest.update((ROOT / "src" / name).read_bytes())
+    return f"// {target} {digest.hexdigest()}\n"
+
+
+def emit_embedded_header(out_h: pathlib.Path, out_cpp: pathlib.Path, modules: dict, signature: str):
+    """modules: name -> (native code, optional PTX for newer CUDA devices)"""
+    blobs = {}
+    h_txt = signature + "#pragma once\n#include <cstddef>\n\n"
+    for name, (native, ptx) in modules.items():
+        for suffix, data in (("native", native), ("ptx", ptx)):
+            n = f"g_{name}_{suffix}"
+            if data is None:
+                h_txt += f"inline constexpr const unsigned char* {n} = nullptr;\ninline constexpr size_t {n}_len = 0;\n"
+            else:
+                blobs[n] = data
+                h_txt += f"extern const unsigned char {n}[];\nextern const size_t {n}_len;\n"
     # Emit fast binary-friendly string/array .cpp (compiled once into .obj!)
     def fmt_arr(name: str, data: bytes) -> str:
         chunks = [f"extern const unsigned char {name}[] = {{"]
@@ -163,11 +206,17 @@ def emit_embedded_header(out_h: pathlib.Path, out_cpp: pathlib.Path, modules: di
 
     cpp_txt = '#include "embedded_kernels.h"\n\n'
     cpp_txt += "\n\n".join(fmt_arr(n, data) for n, data in blobs.items()) + "\n"
+    # Publish the signature last. An interrupted build must not leave either
+    # a valid signature or a reusable object next to incomplete kernel data.
+    out_h.unlink(missing_ok=True)
+    for obj in ("embedded_kernels_linux.o", "embedded_kernels.obj"):
+        (out_cpp.parent / obj).unlink(missing_ok=True)
     out_cpp.write_text(cpp_txt, encoding="utf-8")
+    out_h.write_text(h_txt, encoding="utf-8")
     print(f"[build] Generated {out_h.name} + {out_cpp.name} ({len(cpp_txt):,} chars)")
 
 
-def compile_cpp_linux(out_bin: pathlib.Path, src_cpp: pathlib.Path, rebuild_kernels_obj: bool = True):
+def compile_cpp_linux(out_bin: pathlib.Path, src_cpp: pathlib.Path, rebuild_kernels_obj: bool = True, rocm=None):
     t0 = time.perf_counter()
     cxx = os.environ.get("CXX", "g++")
     kobj = BUILD_DIR / "embedded_kernels_linux.o"
@@ -179,15 +228,21 @@ def compile_cpp_linux(out_bin: pathlib.Path, src_cpp: pathlib.Path, rebuild_kern
         "-Wall", "-Wno-unused-result",
         f"-I{ROOT / 'src'}", f"-I{BUILD_DIR}",
         str(src_cpp), str(kobj), "-o", str(out_bin),
-        "-static-libstdc++", "-static-libgcc", "-ldl",
     ]
+    if rocm:
+        cmd += ["-DN2_POLARIS", "-D__HIP_PLATFORM_AMD__", "-isystem", str(rocm / "include"),
+                f"-L{rocm / 'lib'}", f"-Wl,-rpath,{rocm / 'lib'}", "-lamdhip64"]
+    else:
+        cmd += ["-static-libstdc++", "-static-libgcc", "-ldl"]
+        if BUILD_DIR.name == "blackwell":
+            cmd.append("-DN2_BLACKWELL=1")
     subprocess.run(cmd, check=True)
     print(f"[build] {cxx} -> {out_bin} ({out_bin.stat().st_size:,} bytes) in {time.perf_counter()-t0:.2f}s")
 
 
-def compile_cpp(out_exe: pathlib.Path, src_cpp: pathlib.Path, rebuild_kernels_obj: bool = True):
+def compile_cpp(out_exe: pathlib.Path, src_cpp: pathlib.Path, rebuild_kernels_obj: bool = True, rocm=None):
     if not IS_WIN:
-        compile_cpp_linux(out_exe, src_cpp, rebuild_kernels_obj=rebuild_kernels_obj)
+        compile_cpp_linux(out_exe, src_cpp, rebuild_kernels_obj=rebuild_kernels_obj, rocm=rocm)
         return
     vcvars = find_vcvars()
     t0 = time.perf_counter()
@@ -204,9 +259,10 @@ def compile_cpp(out_exe: pathlib.Path, src_cpp: pathlib.Path, rebuild_kernels_ob
             f'cl.exe /nologo /c /O1 /MT /I"{BUILD_DIR}" "{kcpp}" /Fo:"{kobj}" || exit /b 1'
         )
     obj_file = BUILD_DIR / (src_cpp.stem + ".obj")
+    arch_flag = "/DN2_BLACKWELL=1 " if BUILD_DIR.name == "blackwell" else ""
     lines.append(
         f'cl.exe /nologo /std:c++20 /O2 /Oi /Ot /MT /EHsc /W3 /wd4996 /wd4244 /wd4267 '
-        f'/I"{ROOT / "src"}" /I"{BUILD_DIR}" '
+        f'{arch_flag}/I"{ROOT / "src"}" /I"{BUILD_DIR}" '
         f'"{src_cpp}" "{kobj}" /Fe:"{out_exe}" /Fo:"{obj_file}" '
         f'/link ws2_32.lib winhttp.lib advapi32.lib bcrypt.lib shell32.lib || exit /b 1'
     )
@@ -222,23 +278,46 @@ def compile_cpp(out_exe: pathlib.Path, src_cpp: pathlib.Path, rebuild_kernels_ob
 
 
 def main():
+    global BUILD_DIR
     ap = argparse.ArgumentParser()
+    ap.add_argument("--target", choices=("pascal", "polaris", "blackwell"), default="pascal")
     ap.add_argument("--kernels-only", action="store_true")
     ap.add_argument("--cpp-only", action="store_true")
-    ap.add_argument("--maxreg", type=int, default=64)
+    ap.add_argument("--maxreg", type=int, help="Register limit per thread (default 64 on Pascal, compiler choice on Blackwell)")
     ap.add_argument("--src", default="src/main.cpp")
-    ap.add_argument("--out", default="build/neutrino2.exe" if IS_WIN else "build/neutrino2")
+    ap.add_argument("--out")
     args = ap.parse_args()
 
+    rocm = None
+    sm = 120 if args.target == "blackwell" else 61
+    if args.maxreg is None:
+        args.maxreg = 0 if sm == 120 else 64
+    if sm == 120:
+        BUILD_DIR = BUILD_DIR / "blackwell"
+    if args.target == "polaris":
+        if not sys.platform.startswith("linux"):
+            ap.error("the Polaris target requires Linux")
+        rocm = pathlib.Path(os.environ.get("ROCM_PATH", "/opt/rocm")).resolve()
+        BUILD_DIR = BUILD_DIR / "polaris"
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
-    rebuilt_k = False
-    if not args.cpp_only:
-        modules = {name: compile_cuda_kernels(ROOT / "src" / f"{src}.cu", BUILD_DIR / f"{src}.ptx", BUILD_DIR / f"{src}_sm61.cubin", maxreg=args.maxreg)
-                   for name, src in {"n2": "n2_kernels", "n2_vision": "n2_vision"}.items()}
-        emit_embedded_header(BUILD_DIR / "embedded_kernels.h", BUILD_DIR / "embedded_kernels.cpp", modules)
-        rebuilt_k = True
+    out = ROOT / args.out if args.out else BUILD_DIR / ("neutrino2.exe" if IS_WIN else "neutrino2")
+    signature = kernel_signature(args.target)
+    header, impl = BUILD_DIR / "embedded_kernels.h", BUILD_DIR / "embedded_kernels.cpp"
+    if args.cpp_only:
+        if not impl.is_file() or not header.is_file() or not header.read_text(encoding="utf-8").startswith(signature):
+            ap.error(f"missing or stale {args.target} kernels, rebuild without --cpp-only")
+    else:
+        modules = {}
+        for name, src in {"n2": "n2_kernels", "n2_vision": "n2_vision"}.items():
+            cu = ROOT / "src" / f"{src}.cu"
+            if rocm:
+                modules[name] = compile_polaris(cu, BUILD_DIR / f"{src}.hsaco", rocm)
+            else:
+                modules[name] = compile_cuda_kernels(cu, BUILD_DIR / f"{src}.ptx", BUILD_DIR / f"{src}_sm{sm}.cubin",
+                                                     maxreg=args.maxreg, sm=sm)
+        emit_embedded_header(header, impl, modules, signature)
     if not args.kernels_only:
-        compile_cpp(ROOT / args.out, ROOT / args.src, rebuild_kernels_obj=rebuilt_k)
+        compile_cpp(out, ROOT / args.src, rebuild_kernels_obj=not args.cpp_only, rocm=rocm)
 
 
 if __name__ == "__main__":
