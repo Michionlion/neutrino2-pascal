@@ -64,7 +64,7 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
 - **Experimental INT8 attention on Pascal.** On a GTX 1060 Mobile, `--int8-passes 48` raised throughput for a new 2,049-token text prompt by 29%. Reply generation changed little. Answers can change, so the default is 0. See the [measurements and checks](tests/int8.md) before using it on `sm_61`.
 - **Prompt Reuse (`src/n2_prefix_cache.h`):** a prompt that was read before is not read again. The logits are bit-identical to reading all of it.
   - *Rewinding* saves short-convolution state and attention rings at the end of the system messages and the last two prompts. With the drafter, each `Q8_0` checkpoint includes the 8,192-token draft ring and takes 126 MiB. A new chat, retry or edit resumes from the nearest matching checkpoint. Use `--checkpoints` to change how many the server keeps. Checkpoints from earlier drafter layouts are rebuilt when needed.
-  - *On disk* (`--cache-dir <dir>`, off by default). The server saves system messages, conversations it is about to replace and, during long requests, progress about every 25 seconds of reading or decoding. Checkpoints with the same beginning share its K/V rows. Give each server its own directory and enough space for the rows and a replacement checkpoint. `--cache-size` limits the total, evicting old conversations before system messages. The files are private and checksummed. They contain **unencrypted conversation tokens**.
+  - *On disk* (`--cache-dir <dir>`, off by default). The server saves system prompts, conversations before eviction and progress about every 25 seconds during long requests. Checkpoints that share a prefix can reuse the same K/V rows. Allow enough space for the rows and a replacement checkpoint. `--cache-size` covers the whole directory, including earlier slot layouts. The server evicts those first, then old conversations before system prompts. Files contain unencrypted tokens. See [cache ownership](tests/slots.md#one-server-per-cache-directory).
   - *One server per cache folder.* A second server using the same folder exits before loading the GPU on local filesystems that support locks. The operating system releases the lock when the server exits, even after a crash. Windows leaves an empty `.neutrino2.lock` file in the folder. Older builds and filesystems without locks still require separate folders.
   - *Model changes.* Saved chats now match the manifest and every tensor read from the model and optional drafter. The first run after updating rebuilds older checkpoints as needed. Moving a weights file alone does not invalidate a new checkpoint.
   - *File errors.* If the server cannot read a saved state, it keeps the file and any rows that might belong to it. They still count toward the cache limit. Restore access to the file named in the log before the next restart. If a completed reply cannot be renamed or removed even after a retry at shutdown, it can replay after restart.
@@ -187,6 +187,8 @@ build/polaris/test_parity --weights build/polaris/models/neutrino-2-mac.weights 
 
 ## OpenAI-Compatible API
 
+Pascal serves one request at a time. The native Blackwell and Polaris builds also default to one slot. To serve multiple clients, use [`--slots 2` through `--slots 8`](tests/slots.md). Slots share model and drafter weights. Each has its own context, checkpoint budget and random state. All active contexts must fit in VRAM with at least 2 GiB left free. Use [the HTTP check](tests/slots_api.md) to test overlap and cancellation.
+
 `POST /v1/chat/completions` follows the OpenAI Chat Completions format, streaming or not.
 
 | Feature | Notes |
@@ -225,7 +227,8 @@ build/polaris/test_parity --weights build/polaris/models/neutrino-2-mac.weights 
 - `src/tool_parser.h` — Splits generated output into answer text, thinking, and tool calls
 - `src/json.h` — Strict JSON parser/serializer that keeps key order and prints like Python `json.dumps`
 - `src/hf_downloader.h` — Resumable weight downloader (WinHTTP, or curl on Linux) and SHA-256 verifier
-- `src/http_server.h` — Native socket HTTP/SSE OpenAI API server + embedded Web Chat UI
+- `src/http_server.h` and `src/slot_queue.h` — HTTP/SSE server, embedded chat page and request scheduling
+- `tests/hostqa` — Linux checks of server behavior with a simulated GPU
 - `src/main.cpp` — CLI, interactive chat, benchmark, and server entrypoint
 - `tools/chat_golden.py`, `src/test_chat_format.cpp` — template golden tests; `tools/tokenizer_golden.py`, `src/test_tokenizer.cpp` — tokenizer golden tests; `tools/api_test.py` — end-to-end server checks
 - `src/test_parity.cpp` — oracle parity and stage profile; `--compare --chunk 256,64` checks that chunked prefill is bit-identical to token-by-token

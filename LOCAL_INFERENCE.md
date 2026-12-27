@@ -142,6 +142,7 @@ Press Ctrl+C once in the server's terminal and wait for the command prompt to re
 
 - **One session, no `--cache-dir`:** the server exits at once and saves nothing.
 - **One session with `--cache-dir`:** it gives active work up to 8 seconds to stop, then tries to save the conversation.
+- **Several slots:** it waits for active work to stop, tries to save each slot if `--cache-dir` is set, then prints `[server] All slots drained.`
 
 Saving is best effort. The server skips a finished conversation with fewer than about 1,024 unsaved tokens, and a save can fail if the disk or the `--cache-size` limit is full. A `[cache] saved` line confirms each save.
 
@@ -157,18 +158,44 @@ build/neutrino2 --serve --kv q8 --ctx 16384 --draft build/models/neutrino-2-draf
 
 Leave it out of benchmarks. `--bench` always measures plain decoding, and a loaded drafter still uses memory.
 
+## Several requests at once
+
+The RX 580 and RTX 5070 Ti builds can serve several requests through separate slots. The GTX 1060 build has one session. Stay with one slot if you are the only user.
+
+Start a test server on its own port, then run the check from a second terminal. `--ctx` applies to each slot.
+
+RX 580:
+
+```bash
+build/polaris/neutrino2 --serve --no-browser --port 18080 --kv q8 --ctx 8192 --slots 2
+
+# In a second terminal
+python3 tools/slots_api_test.py --port 18080 --slots 2 --ctx 8192
+```
+
+RTX 5070 Ti:
+
+```powershell
+.\build\blackwell\neutrino2.exe --serve --no-browser --port 18080 --kv q8 --ctx 16384 --slots 2
+
+# In a second terminal
+python tools\slots_api_test.py --port 18080 --slots 2 --ctx 16384
+```
+
+All slots must fit in GPU memory with 2 GiB left free, or the server refuses to start. See [server sizing](tests/slots.md#sizing-and-reuse) for more slots and [reading the check](tests/slots_api.md#reading-the-result) for its output.
+
 ## Keep tests separate
 
 The server reuses text it has already read, so a repeated prompt can start much faster. `cached_tokens` in the API usage data shows how much was reused. For a fresh start, restart the server without `--cache-dir`. Add `--checkpoints 0` when timing unrelated prompts. `--bench` always reads its prompts in full.
 
-To reuse conversations after a restart, add `--cache-dir` with a new folder for each server and each experiment, such as `--cache-dir build/cache-test1`. These files contain **unencrypted conversations**, so choose a private location. On Linux, a cache folder created by the server is open only to your account. On Windows, it inherits the permissions of its parent folder. Stop the server before deleting its folder.
+To reuse conversations after a restart, add `--cache-dir` with a new folder for each server and each experiment, such as `--cache-dir build/cache-test1`. These files contain **unencrypted conversations**, so choose a private location. On Linux, a cache folder created by the server is open only to your account. On Windows, it inherits the permissions of its parent folder. Stop the server before deleting its folder. See [cache ownership](tests/slots.md#one-server-per-cache-directory) for details.
 
 ## If memory is low
 
 Try these in order and check the startup output after each change.
 
 1. Stop your own test processes. If someone else is using the GPU, wait until they finish.
-2. Remove `--draft`.
+2. Remove `--draft` and use one slot.
 3. Lower the context with `--ctx 8192`.
 4. Use `--kv q4` for a smaller, less precise conversation cache.
 5. Add `--prefill-chunk 256` to shrink the working buffers. Long prompts may take longer to read.
@@ -183,3 +210,5 @@ With one session, the program can also shrink its buffers or move data to system
 - [Measure prediction quality on fixed text](tests/quality.md)
 - [Check V4 checkpoints and draft policies](tests/draft/README.md)
 - [Evaluate opt-in INT8 on Pascal](tests/int8.md)
+- [Test server shutdown and restart](tests/slots.md#shutdown-and-restart-regression)
+- [Check independent draft state in two slots](tests/draft_slots.md)
