@@ -1297,7 +1297,13 @@ struct Neutrino2Engine {
             const bool last = i + T == n;
             float* out = last ? out_logits_cpu : nullptr;
             const auto t0 = hooks.progress ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const uint32_t r = step > 1 ? forward_chunk(tokens.data() + i, (int)T, last, out, (int)stop) : forward_1tok(tokens[i], last, out);
+            // A cancelled read stays live, and progress can save a checkpoint.
+            // A shorter follow-up may still need draft rows that would age
+            // out before the original prompt reached its next mark.
+            const int until = (int)((hooks.keep_going || hooks.progress) ? i + T : stop);
+            // The draft head needs its intermediate rows even during a one-token read.
+            const uint32_t r = step > 1 || draft_on ? forward_chunk(tokens.data() + i, (int)T, last, out, until)
+                                                    : forward_1tok(tokens[i], last, out);
             if (hooks.progress) hooks.progress(i + T, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             if (last) return r;
             i += T;

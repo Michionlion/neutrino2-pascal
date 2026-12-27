@@ -41,7 +41,9 @@ struct PrefixCache {
     // Identify the bytes that were loaded. The file at this path can be replaced
     // between startup and opening the cache, and samples can miss changes.
     void open(const std::string& dir, uint64_t max_bytes) {
-        uint64_t id = 2 /* layout or arithmetic changed: raise it */ * 1000 + (uint64_t)eng.kv_mode * 10 + (eng.draft_on ? 1 : 0);
+        // Draft checkpoints now carry all three rings. The target-only layout is unchanged.
+        const uint64_t layout = eng.draft_on ? 3 : 2;
+        uint64_t id = layout * 1000 + (uint64_t)eng.kv_mode * 10 + (eng.draft_on ? 1 : 0);
         auto mix = [&](uint64_t x) { id = (id ^ x) * 0x9E3779B97F4A7C15ULL; id ^= id >> 32; };
         mix(eng.W.identity);
         if (eng.draft_on) mix(eng.draft.identity);
@@ -158,16 +160,13 @@ private:
             for (CUdeviceptr d : { kv.k_cache, kv.v_cache }) s.push_back({ d, nullptr, (size_t)kv.cap * row_bytes(kv) });
             if (kv.mode != KV_FP16) for (CUdeviceptr d : { kv.k_sc, kv.v_sc }) s.push_back({ d, nullptr, (size_t)kv.cap * 32 });
         }
-        if (eng.draft_on) for (const auto& l : eng.draft.L) if (l.cap == 1024) for (CUdeviceptr d : { l.k_ring, l.v_ring }) s.push_back({ d, nullptr, 1024 * 2048 });
+        // Any ring can wrap between a checkpoint and a rewind, including the 8192-row layer.
+        if (eng.draft_on) for (const auto& l : eng.draft.L)
+            for (CUdeviceptr d : { l.k_ring, l.v_ring }) s.push_back({ d, nullptr, (size_t)l.cap * 2048 });
         return s;
     }
-    // The drafter's 8,192-token ring. It only affects the drafts, so the copy made for the end of a file does for all its checkpoints.
-    Spans draft_ring() const {
-        Spans s;
-        if (eng.draft_on) s.push_back({ eng.draft.fin, nullptr, Neutrino2Engine::HIDDEN * sizeof(float) });
-        if (eng.draft_on) for (const auto& l : eng.draft.L) if (l.cap != 1024) for (CUdeviceptr d : { l.k_ring, l.v_ring }) s.push_back({ d, nullptr, (size_t)l.cap * 2048 });
-        return s;
-    }
+    // Only a suspended reply needs the final draft input. A prefix always reads at least one new token.
+    Spans draft_input() const { return { { eng.draft.fin, nullptr, Neutrino2Engine::HIDDEN * sizeof(float) } }; }
     static size_t row_bytes(const PassKvState& kv) { return kv.mode == KV_FP16 ? 2048 : kv.mode == KV_Q8 ? 1024 : 512; }
     // K/V of the global passes for positions [a, b).
     Spans rows(size_t a, size_t b, size_t skip = 0) const {
@@ -261,7 +260,7 @@ private:
             if (c.pos && c.pos < pos && c.shared == (kind == SHARED) && (!last || c.pos > last->pos)) last = &c;
         if (last) add(STATE, last->pos, { { 0, last->data.data(), last->data.size() } });
         add(STATE, pos, state());
-        if (eng.draft_on) add(DRAFT, 0, draft_ring());
+        if (eng.draft_on) add(DRAFT, 0, draft_input());
         for (const auto& label : live_labels) if (label.index < pos) secs.push_back(label);
         work = 0;      // don't try on every token when the disk is full
         eng.wait_embed();                           // the last chunk has begun, so those before it are done
@@ -319,7 +318,7 @@ private:
         for (auto& c : points) if (c.pos > kept) c.pos = 0;
         eng.kv_tokens.clear();
         bool ok = load(*file, file->find(STATE, (uint32_t)to), state());
-        if (ok && eng.draft_on) ok = load(*file, file->find(DRAFT, 0), draft_ring());
+        if (ok && eng.draft_on) ok = load(*file, file->find(DRAFT, 0), draft_input());
         const size_t stride = bytes(rows(0, 1));
         size_t a = 0;
         for (const auto& s : file->sections) if (s.kind == StateStore::ROWS && ok && a < to) {

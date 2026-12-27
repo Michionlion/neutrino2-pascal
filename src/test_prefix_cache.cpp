@@ -8,6 +8,95 @@ using Ids = std::vector<uint32_t>;
 static int failed = 0;
 static void check(bool ok, const std::string& what) { printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str()); fflush(stdout); if (!ok) ++failed; }
 
+// A read stopped before the first short draft window expires can become
+// the prefix of a much shorter prompt. Target logits cannot detect stale draft rows.
+static void check_draft_rows(Neutrino2Engine& e, const Ids& long_prompt, const std::filesystem::path& dir) {
+    // Stay strictly below the allocation, so offload cannot borrow wider staging buffers.
+    int cut = 128;
+    while (cut >= e.chunk_cap) cut /= 2;
+    const Ids shorter(long_prompt.begin(), long_prompt.begin() + cut + 1);
+    const int chunk = e.prefill_chunk;
+    e.prefill_chunk = cut;
+    auto state = [&] {
+        std::vector<uint8_t> data;
+        e.gpu.wait(e.gpu.stream, "read draft state");
+        auto read = [&](CUdeviceptr src, size_t bytes) {
+            size_t n = data.size();
+            data.resize(n + bytes);
+            e.gpu.cu.check(e.gpu.cu.cuMemcpyDtoH_v2(data.data() + n, src, bytes), "draft rows");
+        };
+        for (auto& l : e.draft.L) for (auto base : {l.k_ring, l.v_ring}) read(base, shorter.size() * 2048);
+        read(e.draft.fin, e.HIDDEN * sizeof(float));
+        return data;
+    };
+    e.prefill(shorter);
+    const auto fresh = state();
+    std::mt19937 rng(33);
+    auto poison = [&] {
+        for (auto& l : e.draft.L) for (auto base : {l.k_ring, l.v_ring})
+            e.gpu.cu.check(e.gpu.cu.cuMemsetD8Async(base, 0x55, cut * 2048, e.gpu.stream), "poison draft rows");
+    };
+    auto retry = [&](PrefixCache& c, const char* label) {
+        size_t hit = 0;
+        TokenDecoder d(e, 0, 1, 0, rng, ~0u);
+        c.start(d, shorter, 0, &hit);
+        check(hit == (size_t)cut && state() == fresh, label);
+    };
+    for (bool disk : {false, true}) {
+        e.reset_cache();
+        poison();
+        auto c = std::make_unique<PrefixCache>(e, 0);
+        if (disk) {
+            c->open(dir.string(), 1ull << 30);
+            c->min_save = 1;
+            c->prompt_end = long_prompt.size();
+            // A periodic save is possible even with no cancellation callback.
+            struct Stop {};
+            ReadHooks hooks;
+            hooks.progress = [&](size_t, double) { c->save_live(); throw Stop{}; };
+            try { e.prefill(long_prompt, nullptr, false, nullptr, hooks); } catch (const Stop&) {}
+            e.reset_cache();
+            poison();
+            c = std::make_unique<PrefixCache>(e, 0);
+            c->open(dir.string(), 1ull << 30);
+        } else {
+            TokenDecoder interrupted(e, 0, 1, 0, rng, ~0u);
+            auto t = c->start(interrupted, long_prompt, 0, nullptr, [&] { return e.pos < cut; });
+            check(t == e.CANCELLED && e.pos == cut, "cancel after one prefill chunk");
+        }
+        retry(*c, disk ? "saved read restores all draft rows" : "cancelled read keeps all draft rows");
+    }
+    std::filesystem::remove_all(dir);
+
+    // Simulate the ring overwrites of a much longer chat. Both the in-memory
+    // checkpoint and the earlier state in its file must own their draft rows.
+    e.reset_cache();
+    {
+        PrefixCache c(e, 1);
+        TokenDecoder d(e, 0, 1, 0, rng, ~0u);
+        c.start(d, shorter, 0, nullptr);
+        poison();
+        c.open(dir.string(), 1ull << 30);
+        c.min_save = 1;
+        c.save_live();
+        retry(c, "rewind restores all draft rows");
+    }
+    e.reset_cache();
+    poison();
+    {
+        PrefixCache c(e, 0);
+        c.open(dir.string(), 1ull << 30);
+        retry(c, "rewind to an earlier file checkpoint restores all draft rows");
+    }
+    std::filesystem::remove_all(dir);
+    e.prefill_chunk = 1;
+    poison();
+    e.prefill(shorter);
+    check(state() == fresh, "tokenwise prefill commits every draft row");
+    e.prefill_chunk = chunk;
+    e.reset_cache();
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER]]]\n"); return 2; }
     namespace fs = std::filesystem;
@@ -48,6 +137,7 @@ int main(int argc, char** argv) {
             check(!reused && e.kv_tokens.empty(), "direct prefill rejects unverified picture IDs");
         }
 
+        if (e.draft_on) check_draft_rows(e, chat1b, dir / "draft");
         std::map<const Ids*, std::vector<float>> fresh;
         for (const Ids* p : { &chat1, &chat1b, &chat2 }) { fresh[p].resize(e.VOCAB); e.prefill(*p, fresh[p].data()); }
 
