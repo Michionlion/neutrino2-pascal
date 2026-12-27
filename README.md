@@ -82,7 +82,7 @@ Run `neutrino2 --bench --bench-runs 3 --kv q8 --ctx 16384` for three rounds afte
 
 Add `--bench-text README.md` to benchmark real text with `tokenizer.json`. Before timing, the engine normalizes CRLF to LF, takes the first 126 and 2,047 text tokens after the two fixed start IDs, and prints a hash of each prompt’s IDs so you can match inputs across machines.
 
-For exact chunk sizes and a comparison of all 200,058 logits, follow the [parity test](tests/parity.md).
+For exact chunk sizes and a comparison of all 200,058 logits, follow the [parity test](tests/parity.md). With the V4 drafter, [check the accepted rows](tests/parity.md#checking-draft-verification) and [compare draft policies](tests/draft/README.md).
 
 Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vram-cap 5350` MiB cap against the official Fermion CUDA runtime oracle (`T=0`):
 
@@ -177,8 +177,9 @@ python3 -m venv .venv-linux
 
 ## Project Layout
 
-- `src/n2_kernels.cu` — 115 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
+- `src/n2_kernels.cu` — Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
 - `src/n2_vision.cu`, `src/n2_vision.h` — the picture encoder; `src/image_input.h` — decoding, scaling and token IDs of pictures (tests: `src/test_image_input.cpp`); `src/third_party/` — [stb_image](https://github.com/nothings/stb) and [simplewebp](https://github.com/MikuAuahDark/simplewebp)
+- `src/n2_launch.h` — launch dimensions shared by the engine and kernels
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture
 - `src/sampler.h` — picks the next token on the CPU; `src/copy_draft.h` — drafts copied from the conversation; tests: `src/test_sampler.cpp`, `src/test_copy_draft.cpp`
 - `src/n2_prefix_cache.h` — checkpoints in RAM and saved conversations; `src/state_store.h` — their files; tests: `src/test_prefix_cache.cpp` (needs the GPU), `src/test_state_store.cpp`

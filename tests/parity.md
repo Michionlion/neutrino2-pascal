@@ -35,3 +35,29 @@ for n, chunk in (("150", "128"), ("1100", "256")):
 ```
 
 Compare the two output directories with `python3 tools/compare_logits.py [--exact] REFERENCE CANDIDATE`. Use `--exact` to check for byte differences on the same device with unchanged arithmetic. For different hardware or arithmetic, review the top choices and distribution differences alongside task results. The default reports differences without treating them as failures.
+
+## Checking draft verification
+
+After changing kernel arguments or launch dimensions, rebuild the kernels once. Set `WEIGHTS` and `DRAFT` to the target and V4 weight files. Run the following from the repository root on Linux.
+
+```sh
+python3 tools/build.py --src src/test_verify.cpp --out build/test_verify
+build/test_verify --self-test
+build/test_verify "$WEIGHTS" "$DRAFT" q8 0 --require-graphs
+build/test_verify "$WEIGHTS" "$DRAFT" q8 512
+```
+
+The self-test requires no GPU at runtime. The hardware test compares the verification rows to single-token execution, including partial acceptance across the 1,024-token window. The last invocation streams older K/V rows through host memory. When a CUDA graph cannot be captured, subsequent calls of that shape launch directly. Use `--require-graphs` to check replay of every eligible batch.
+
+## V4 recurrent steps
+
+Use this optional check after changing draft kernels. Keep the native model module from a reference build, then build the candidate for the same GPU. Both modules must have the kernel interfaces expected by the candidate host code. Use only trusted builds.
+
+Once the candidate is built, set `REFERENCE` to the saved module, `WEIGHTS` to the target weights and `DRAFT` to the V4 draft weights.
+
+```sh
+python3 tools/build.py --cpp-only --src src/test_recurrence.cpp --out build/test_recurrence
+build/test_recurrence "$WEIGHTS" "$DRAFT" "$REFERENCE" build/n2_kernels_sm61.cubin
+```
+
+The test seeds all three K/V rings, the target state and the embedding with deterministic data. It compares the compact logits, recurrent state, new K/V rows, proposal ID and confidence at seven depths and 27 positions through 131062. Both modules must match the reference's eager execution bit for bit, including two graph runs. A pass reports 945 comparisons and actual graph launches for each module. Use the public prompt tests separately to check end-to-end generation.
