@@ -255,6 +255,8 @@ struct Neutrino2Engine {
     CUgraphExec graph_body_exec = nullptr;
     CUgraphExec graph_spec_exec[SMALL_T + 1] = {};         // per-width T=2..SMALL_T speculative verify graphs!
     bool use_cuda_graphs = true;
+    size_t decode_launches = 0;
+    size_t decode_graph_launches() const { return decode_launches; }
 
     // Per-pass KV & short-conv states (48 passes)
     PassKvState passes[NUM_PASSES];
@@ -1245,6 +1247,7 @@ struct Neutrino2Engine {
             }
             if (exec) {
                 cu.check(cu.cuGraphLaunch(exec, st), "cuGraphLaunch");
+                if (compute_head) ++decode_launches;
             } else {
                 emit_1tok_kernels(compute_head);
             }
