@@ -129,12 +129,13 @@ struct PrefixCache {
         if (!store) return;
         if (shutdown) {
             if (work > 0 && !dec.replay) save_reply(dec, cur);
-        } else if (unfinished && !store->consume(unfinished)) store->remove(unfinished);
+        } else store->retire(unfinished);
         unfinished.reset();
     }
 
     // Write the live conversation to a file if reading it again would take a while. covered: tokens that will not be lost.
     void save_live(size_t covered = 0) {
+        if (store) store->retry();      // at shutdown there may be nothing to save
         const auto& live = eng.kv_tokens;
         const size_t end = std::min(prompt_end, live.size());
         if (!store || end < covered + min_save) return;
