@@ -386,8 +386,8 @@ int main(int argc, char** argv) {
         auto system = s.save({ 1 }, { { 3, 0, 0 } }, put);
         auto chat = s.save({ 2 }, { { 0, 0, 0 } }, put);
         set_mtime_offset(system->path, -std::chrono::hours(1));
-        StateStore small(d, FP, 4096, [](const auto& e) { return e.find(3, 0) != nullptr; });
-        check(small.total_bytes() == 4096 && fs::exists(system->path) && !fs::exists(chat->path),
+        StateStore reduced(d, FP, 4096, [](const auto& e) { return e.find(3, 0) != nullptr; });
+        check(reduced.total_bytes() == 4096 && fs::exists(system->path) && !fs::exists(chat->path),
               "shrinking the cache at startup still favours system prompts");
     }
 
