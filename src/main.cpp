@@ -3,6 +3,7 @@
 #include "hf_downloader.h"
 #include "http_server.h"
 #include "cache_lock.h"
+#include "console_stop.h"
 #include "state_store.h"
 #include <array>
 #include <chrono>
@@ -92,9 +93,10 @@ static void print_help() {
         "                         q8q4 = q8 for the sliding-window layers, q4 for the global ones: long\n"
         "                         contexts at nearly q4 size, with far less drift\n"
 #ifdef N2_BLACKWELL
-        "  --ctx <N>              Max context length (default: 131072)\n"
+        "  --ctx <N>              Per-slot context length (default: 131072 for one or two slots,\n"
+        "                         65536 for three or four, 32768 for five to eight)\n"
 #elif defined(N2_POLARIS)
-        "  --ctx <N>              Max context length (default: 131072 for q8/q4/q8q4, 65536 for fp16)\n"
+        "  --ctx <N>              Default 131072 (fp16 65536), or with --slots > 1, 8192 (q4/q8q4 16384, fp16 4096)\n"
 #else
         "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4/q8q4, 4096 for fp16)\n"
 #endif
@@ -120,10 +122,17 @@ static void print_help() {
         "  --no-graph             Disable GPU graph capture\n\n"
         "Generation & Server Options:\n"
         "  --port <N>             HTTP server port (default: 8080)\n"
+#if defined(N2_BLACKWELL) || defined(N2_POLARIS)
+        "  --slots <N>            1-8 independent server requests sharing GPU weights (default: 1)\n"
+        "                         --ctx and --checkpoints are per slot. All slots must fit in VRAM.\n"
+#endif
         "  --no-browser           Do not auto-open browser on --serve\n"
         "  --cache-dir <dir>      Save conversations and progress on disk. Retry the same request after a server\n"
         "                         failure to resume an unfinished reply (files contain unencrypted tokens)\n"
         "  --cache-size <MiB>     Limit for --cache-dir; the least recently used files go first (default: 4096)\n"
+#if defined(N2_BLACKWELL) || defined(N2_POLARIS)
+        "                         Slots share it equally. Files from runs with other --slots count too\n"
+#endif
         "  --checkpoints <n>      In-memory checkpoints per live conversation (default: 3)\n"
 #ifdef N2_BLACKWELL
         "  --host-checkpoints     Keep checkpoints in system RAM even if there is spare VRAM\n"
@@ -331,6 +340,7 @@ int main(int argc, char** argv) {
         uint64_t vram_cap_mib = 0;
         int dev_idx = 0;
         int port = 8080;
+        int slots = 1;
         bool open_browser = true;
         bool auto_download = false;
         bool verify_sha = false;
@@ -372,6 +382,7 @@ int main(int argc, char** argv) {
             else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = (uint64_t)std::max(0, int_arg(a, argv[++i]));
             else if (a == "--device" && i + 1 < argc) dev_idx = int_arg(a, argv[++i]);
             else if (a == "--port" && i + 1 < argc) port = int_arg(a, argv[++i]);
+            else if (a == "--slots" && i + 1 < argc) slots = int_arg(a, argv[++i]);
             else if (a == "--cache-dir" && i + 1 < argc) cache_dir = argv[++i];
             else if (a == "--cache-size" && i + 1 < argc) cache_mib = int_arg(a, argv[++i]);
             else if (a == "--checkpoints" && i + 1 < argc) checkpoints = int_arg(a, argv[++i]);
@@ -389,6 +400,12 @@ int main(int argc, char** argv) {
         if (effort == "off" || effort == "0") effort = "none";
         if (double level; !chat::effort_from_key(effort, level)) throw std::runtime_error("unknown --effort '" + effort + "' (see --help)");
         if (port < 1 || port > 65535) throw std::runtime_error("--port must be 1-65535");
+        if (slots < 1 || slots > CacheTotal::MAX_SLOTS) throw std::runtime_error("--slots must be 1-8");
+        if (slots > 1) {
+            if (!BLACKWELL && !POLARIS) throw std::runtime_error("multiple slots require the Blackwell or Polaris build");
+            if (mode != "serve") throw std::runtime_error("multiple slots require --serve");
+            if (kv_vram_rows > 0) throw std::runtime_error("multiple slots require resident KV, omit --kv-vram-ctx");
+        }
         if (checkpoints < 0 || checkpoints > 64) throw std::runtime_error("--checkpoints must be 0-64");
         if (cache_mib < 0) throw std::runtime_error("--cache-size must be 0 or more");
         if (kv_vram_rows < -1) throw std::runtime_error("--kv-vram-ctx must be 0 or more");
@@ -481,7 +498,8 @@ int main(int argc, char** argv) {
         KvMode kv = KV_Q8;
         if (!parse_kv_mode(kv_str, kv)) throw std::runtime_error("unknown --kv '" + kv_str + "' (use fp16, q8, q8q4 or q4)");
         if (ctx <= 0) {
-            if (BLACKWELL) ctx = 131072;
+            if (BLACKWELL) ctx = slots <= 2 ? 131072 : slots <= 4 ? 65536 : 32768;
+            else if (POLARIS && slots > 1) ctx = kv == KV_FP16 ? 4096 : kv == KV_Q8 ? 8192 : 16384;
             else if (POLARIS) ctx = kv == KV_FP16 ? 65536 : 131072;
             else ctx = (kv == KV_Q4 || kv == KV_Q8Q4) ? 32768 : (kv == KV_Q8 ? 16384 : 4096);
         }
@@ -498,7 +516,7 @@ int main(int argc, char** argv) {
         eng.int8_passes = int8_passes;
         if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();
-        eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false);
+        eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false, slots);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, GPU Graphs %s)\n",
                load_s, eng.gpu.vram_peak / 1048576.0,
@@ -506,22 +524,53 @@ int main(int argc, char** argv) {
 
         if (eng.int8_count()) printf("[startup] Experimental INT8 attention projections in the last %d of %d passes\n", eng.int8_count(), eng.NUM_PASSES);
 
-        if (!draft_path.empty()) eng.load_drafter(draft_path);
-        if (!vision_path.empty()) eng.load_vision(vision_path, image_tokens);
-        // Prefer the requested context and scratch to checkpoints. Leave room for the driver.
-        CUdeviceptr checkpoint_arena = 0;
-        if (mode == "serve" && checkpoints && !host_checkpoints && !eng.W.offloaded_moe_layers && !eng.kv_vram_rows) {
-            const uint64_t wanted = PrefixCache::checkpoint_bytes(eng) * checkpoints;
-            const uint64_t free = eng.gpu.info.free_vram;
-            const uint64_t reserved = Neutrino2Engine::SLOT_HEADROOM + (96ULL << 20);
-            const uint64_t cap = std::min<uint64_t>(eng.gpu.vram_cap_bytes, free > reserved ? free - reserved : 0);
-            if (eng.gpu.vram_allocated + wanted <= cap) checkpoint_arena = eng.gpu.alloc(wanted, "checkpoints");
-        }
-        eng.warm_up(mode == "bench");
+        // Initialize and capture on one thread before publishing the listener.
+        // Extra sessions must drain before the first engine destroys the context.
+        std::vector<std::unique_ptr<Neutrino2Engine>> extra;
+        std::vector<CUdeviceptr> checkpoint_arenas;
+        uint64_t checkpoint_bytes = 0;
+        uint64_t resident = 0, pinned = 0;
         size_t free_vram = 0, total_vram = 0;
-        eng.gpu.cu.check(eng.gpu.cu.cuMemGetInfo_v2(&free_vram, &total_vram), "cuMemGetInfo");
+        auto check_vram = [&] {
+            eng.gpu.cu.check(eng.gpu.cu.cuMemGetInfo_v2(&free_vram, &total_vram), "cuMemGetInfo");
+            if (slots > 1 && free_vram < Neutrino2Engine::SLOT_HEADROOM)
+                throw std::runtime_error("less than 2 GiB free after slot warmup. Reduce --ctx or --slots.");
+        };
+        auto warm = [&](Neutrino2Engine& session) {
+            if (!draft_path.empty()) {
+                if (&session == &eng) session.load_drafter(draft_path);
+                else session.attach_drafter(eng.draft);
+            }
+            if (!vision_path.empty()) session.load_vision(vision_path, image_tokens);
+            // Prefer the requested model, context and scratch to checkpoints.
+            // Reserve the same number of snapshots for every slot, or use
+            // host RAM for all of them. Leave room for the driver and desktop.
+            if (&session == &eng && mode == "serve" && checkpoints && !host_checkpoints &&
+                !eng.W.offloaded_moe_layers && !eng.kv_vram_rows) {
+                const uint64_t wanted = PrefixCache::checkpoint_bytes(eng) * checkpoints;
+                const uint64_t free = eng.gpu.info.free_vram;
+                const uint64_t reserved = (slots - 1) * eng.attached_budget() +
+                    Neutrino2Engine::SLOT_HEADROOM + slots * (96ULL << 20);
+                const uint64_t cap = std::min<uint64_t>(eng.gpu.vram_cap_bytes, free > reserved ? free - reserved : 0);
+                if (eng.gpu.vram_allocated + slots * wanted <= cap) checkpoint_bytes = wanted;
+            }
+            checkpoint_arenas.push_back(checkpoint_bytes ? session.gpu.alloc(checkpoint_bytes, "checkpoints") : 0);
+            session.warm_up(mode == "bench");
+            resident += session.gpu.vram_allocated;
+            pinned += session.gpu.host_pinned_allocated;
+            check_vram();
+        };
+        warm(eng);
+        for (int i = 1; i < slots; ++i) {
+            auto next = std::make_unique<Neutrino2Engine>();
+            next->use_cuda_graphs = eng.use_cuda_graphs;
+            next->int8_passes = eng.int8_passes;
+            next->attach_session(eng.gpu, eng.W, ctx, kv, eng.prefill_chunk, eng.attached_budget() + checkpoint_bytes);
+            warm(*next);
+            extra.push_back(std::move(next));
+        }
         printf("[startup] Warmed up. Memory use is final: %.0f MiB of VRAM (%.0f MiB left free), %.0f MiB of pinned RAM\n",
-               eng.gpu.vram_allocated / 1048576.0, free_vram / 1048576.0, eng.gpu.host_pinned_allocated / 1048576.0);
+               resident / 1048576.0, free_vram / 1048576.0, pinned / 1048576.0);
 
         if (mode == "bench") {
             run_bench(eng, bench_runs ? bench_runs : 1, bench_prompt_ids);
@@ -586,17 +635,36 @@ int main(int argc, char** argv) {
         }
 
         // Default: Web Chat UI + OpenAI API server
-        PrefixCache cache(eng, checkpoints, checkpoint_arena);
-        printf("[cache] %d checkpoints of %.0f MiB in %s\n", checkpoints, cache.point_bytes / 1048576.0,
-               checkpoint_arena ? "VRAM" : "RAM");
-        if (!cache_dir.empty()) {
-            cache.open(cache_dir, (uint64_t)cache_mib << 20);
-            printf("[cache] %zu saved states in %s (%.1f of %.1f GB)\n", cache.store->entries.size(), cache_dir.c_str(),
-                   cache.store->total_bytes() / 1e9, ((uint64_t)cache_mib << 20) / 1e9);
+        std::unique_ptr<CacheTotal> cache_total;
+        std::vector<std::unique_ptr<PrefixCache>> caches;
+        for (int i = 0; i < slots; ++i) {
+            auto& cache = *caches.emplace_back(std::make_unique<PrefixCache>(i ? *extra[i - 1] : eng, checkpoints, checkpoint_arenas[i]));
+            printf("[cache] slot %d/%d: %d checkpoints of %.0f MiB in %s\n", i + 1, slots, checkpoints,
+                   cache.point_bytes / 1048576.0, checkpoint_bytes ? "VRAM" : "RAM");
+            if (!cache_dir.empty()) {
+                // A StateStore owns its directory and eviction list exclusively.
+                const auto dir = slots == 1 ? cache_dir : CacheTotal::slot_dir(cache_dir, i);
+                const auto budget = ((uint64_t)cache_mib << 20) / slots;
+                cache.open(dir, budget);
+                printf("[cache] %zu saved states in %s (%.1f of %.1f GB)\n", cache.store->entries.size(), dir.c_str(),
+                       cache.store->total_bytes() / 1e9, budget / 1e9);
+            }
         }
-        HttpServer srv{ eng, tok, cache };
-#ifdef _WIN32
         if (!cache_dir.empty()) {
+            std::vector<StateStore*> stores;
+            for (const auto& c : caches) stores.push_back(c->store.get());
+            cache_total = std::make_unique<CacheTotal>(cache_dir, stores, (uint64_t)cache_mib << 20);
+            if (cache_total->old_states())
+                printf("[cache] kept %zu states of other --slots settings (%.1f GB) until their space is needed\n",
+                       cache_total->old_states(), cache_total->old_bytes() / 1e9);
+        }
+        if (POLARIS && slots > 1) check_vram();   // the cache copy streams are now live
+        HttpServer srv(tok, caches, resident);
+#ifdef _WIN32
+        if (slots > 1) {
+            if (!SetConsoleCtrlHandler(console_stop<HttpServer::shutdown_requested>, TRUE))
+                throw std::runtime_error("cannot install the server stop handler");
+        } else if (!cache_dir.empty()) {
             static HttpServer& active = srv;    // Windows runs console handlers on a separate thread.
             SetConsoleCtrlHandler([](DWORD) -> BOOL {
                 if (active.stopping) return FALSE;
@@ -606,7 +674,13 @@ int main(int argc, char** argv) {
         }
 #else
         static int wake[2];
-        if (!cache_dir.empty() && pipe(wake) == 0) {        // Ctrl+C and a supervisor's SIGTERM save the conversation first; a second one kills
+        if (slots > 1) {
+            static_assert(std::atomic<bool>::is_always_lock_free);
+            struct sigaction sa = {};
+            sa.sa_handler = [](int) { HttpServer::shutdown_requested.store(true); };
+            sa.sa_flags = SA_RESETHAND;
+            for (int sig : { SIGINT, SIGTERM }) sigaction(sig, &sa, nullptr);
+        } else if (!cache_dir.empty() && pipe(wake) == 0) {        // Ctrl+C and a supervisor's SIGTERM save the conversation first; a second one kills
             struct sigaction sa = {};
             sa.sa_handler = [](int) { [[maybe_unused]] const auto n = write(wake[1], "", 1); };
             sa.sa_flags = SA_RESETHAND | SA_RESTART;
