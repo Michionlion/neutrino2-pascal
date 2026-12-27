@@ -2,6 +2,7 @@
 #include "bpe_tokenizer.h"
 #include "hf_downloader.h"
 #include "http_server.h"
+#include "cache_lock.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -383,6 +385,10 @@ int main(int argc, char** argv) {
         if (ctx <= 0) {
             ctx = (kv == KV_Q4 || kv == KV_Q8Q4) ? 32768 : (kv == KV_Q8 ? 16384 : 4096);
         }
+
+        // Before the GPU is touched: a second server would not find room there. Released last, after every save.
+        std::unique_ptr<CacheLock> cache_lock;
+        if (mode == "serve" && !cache_dir.empty()) cache_lock = std::make_unique<CacheLock>(cache_dir);
 
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
