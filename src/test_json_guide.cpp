@@ -1,5 +1,5 @@
 // Tests for json_guide.h: known documents for each keyword, and random schemas checked against a separate validator.
-#include "json_guide.h"
+#include "reply_rules.h"
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -70,6 +70,13 @@ static const char* const refused[] = {
 };
 
 static void test_known() {
+    // A saved partial reply cannot be fed to a guide that requires another key order.
+    auto options = [](const std::string& req) { return ReplyRules::replay_options(json::parse(req)); };
+    expect(options(R"({"response_format":{"type":"json_schema","json_schema":{"schema":{"const":{"a":1,"b":2}}}}})") !=
+           options(R"({"response_format":{"type":"json_schema","json_schema":{"schema":{"const":{"b":2,"a":1}}}}})"), "const order affects replay");
+    expect(options(R"({"tools":[{"function":{"name":"f","parameters":{"enum":[{"a":1,"b":2}]}}}]})") !=
+           options(R"({"tools":[{"function":{"name":"f","parameters":{"enum":[{"b":2,"a":1}]}}}]})"), "enum order affects replay");
+    expect(options(R"({"stream":true})") == std::string(4, '\0'), "plain reply keys stay compatible");
     for (const auto& c : cases) {
         const json::Value schema = json::parse(c.schema);
         const JsonGuide guide(&schema);

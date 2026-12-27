@@ -662,11 +662,8 @@ struct HttpServer {
             mix(temp); mix(top_p); mix(top_k); mix(rep_penalty); mix(max_tok_d); mix(max_tokens);
             mix(seeded); if (seeded) mix(seed);
             mix(parallel_tool_calls); mix(chat::suppress_thinking(opts));
-            for (const char* name : { "tools", "tool_choice", "response_format", "stop" }) {
-                const auto* v = req.find(name);
-                const std::string s = v ? json::dump(*v, true) : "";
-                hash.update(s.c_str(), s.size() + 1);
-            }
+            const auto options = ReplyRules::replay_options(req);
+            hash.update(options.data(), options.size());
             key = hash.finish();
         }
 
