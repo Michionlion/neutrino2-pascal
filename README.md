@@ -7,6 +7,8 @@ A zero-dependency native **Windows & Linux** CUDA inference engine for **[Fermio
 
 ---
 
+**Pascal is the default build.** The packages below run on NVIDIA hardware. The same source also has optional [Blackwell CUDA](LOCAL_INFERENCE.md#rtx-5070-ti-on-windows) and [Linux Polaris HIP](#linux-on-amd-polaris-gfx803) builds. They use the same model, tokenizer, drafter and image encoder. Keep a separate checkpoint directory for each GPU.
+
 ## Download & Run (Zero Installs)
 
 ### Windows x64
@@ -68,10 +70,10 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
   - *File errors.* If the server cannot read a saved state, it keeps the file and any rows that might belong to it. They still count toward the cache limit. Restore access to the file named in the log before the next restart. If a completed reply cannot be renamed or removed even after a retry at shutdown, it can replay after restart.
   - *After an error or restart*, retry with the same prompt, sampling settings, seed, tools, schemas, stop strings and token limit. The server replays any saved unfinished reply from the beginning, then continues it. Discard any partial stream from the first attempt. Each saved reply can be resumed once. If the client disconnected, a retry starts a fresh reply.
 - **Pictures (`--vision <file>`):** Neutrino-2 was made from Inkling-2-Mini and still understands the output of that model's vision transformer, although it is released without one. `tools/fetch_vision.py` downloads the encoder (607 MiB) from [the original](https://huggingface.co/thinkingmachines/Inkling-2-Mini).
-  - *No VRAM:* pictures are encoded in the chunk buffers, which are idle until the prompt is read. The weights are copied from the file one layer at a time. RAM holds them only as file cache, which the system can take back.
+  - *Memory.* The encoder borrows the prompt buffers before reading text and copies one layer of weights at a time. The whole encoder never has to fit in VRAM. The operating system can reclaim cached pages of the weights file.
   - *Tokens:* a cell of 40 x 40 pixels is one token. Pictures above `--image-tokens` (default 1,024) are scaled down.
   - *Time on a GTX 1060:* 640 x 480 pixels (192 tokens) encode in 0.8 s, 972 tokens in 4.5 s. The tokens are then read like text.
-  - *Prompt reuse:* a picture's tokens are numbered by its content, so the prefix cache tells pictures apart, and one that it covers is not encoded again.
+  - *Prompt reuse.* Each request numbers its own picture tokens. The cache checks the picture fingerprints before reusing those rows, even when the token IDs match.
 - **The CPU sleeps while the GPU works.** In a laptop both share a cooler. A CPU core that spins makes the GPU reach its temperature limit sooner, where the driver cuts the memory clock from 3.8 to 0.8 GHz.
 - **Native zero-dependency C++20 ByteLevel BPE tokenizer** (same token IDs as HuggingFace `tokenizers`).
 
@@ -137,6 +139,8 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 ## Building from Source (Windows & Linux)
 
+Start with the [build and run guide](LOCAL_INFERENCE.md) for a checked reply, benchmark and chat session on each GPU. The following commands build the default Pascal executable.
+
 Requirements:
 - **Windows:** Visual Studio 2022/2026 (MSVC x64) + Python 3.10+
 - **Linux:** `g++` (C++20) + Python 3.10+
@@ -154,6 +158,31 @@ python -m venv .venv
 python3 -m venv .venv-linux
 ./.venv-linux/bin/pip install nvidia-cuda-nvrtc-cu12==12.9.86 nvidia-cuda-nvcc-cu12==12.9.86 nvidia-cuda-runtime-cu12==12.9.79
 ./.venv-linux/bin/python tools/build.py --src src/main.cpp --out build/neutrino2
+```
+
+On Linux x86-64, add `--fast-embed` when rebuilding kernels to embed the same bytes through assembly. Compiling the generated file then takes about a second instead of about a minute. Later `--cpp-only` builds reuse the result. Builds of the same target in one checkout take turns. Different targets can build in parallel. After changing the embedding code, run `python3 -m unittest tests.test_embed_kernels`. After changing the build lock, run `python3 -m unittest tests.test_build_lock`.
+
+### Linux on AMD Polaris (gfx803)
+
+This source target is tuned for the 32-CU RX 580 2048SP on x86-64 Linux. It needs the kernel's `amdgpu` driver, access to `/dev/kfd` and the GPU's render node, Python 3.10+, a C++20 `g++`, Clang 21 and LLD 21.
+
+The helper uses `curl`, `sha256sum` and `dpkg-deb` to verify and extract seven pinned AMD packages under `build/polaris/runtime`. It makes no system changes. These HIP 6.3.4 binaries require an Ubuntu 24.04-compatible host ABI (`GLIBC_2.38`, `GLIBCXX_3.4.32`) and the system NUMA, ELF, DRM and AMDGPU DRM libraries. On other distributions, check the host libraries or set `ROCM_PATH` to an existing compatible runtime and skip the fetch step.
+
+```bash
+tools/fetch_polaris.sh
+python3 tools/build.py --target polaris
+# Put neutrino-2-mac.weights and tokenizer.json in build/polaris/models/
+build/polaris/neutrino2 --prompt 'What is 17 times 23?' --temp 0
+```
+
+Set `ROCM_PATH` to use an existing compatible installation and `HIP_CLANG` to select a different compiler. The executable embeds native gfx803 code and links the selected HIP runtime. Keep that runtime available. The default cache is Q8 with a 131,072-token context (65,536 for FP16). Startup reports the actual allocation and any offload. Pass `--draft FILE` and `--vision FILE` to load the optional models. Device arithmetic can round differently, so disk checkpoints are target-specific.
+
+For a comparable plain decode measurement across GPUs, use `--bench --ctx 16384 --kv q8` without a drafter. To compare several batch widths against single-token logits, run the following from the project root.
+
+```bash
+python3 tools/build.py --target polaris --cpp-only --src src/test_parity.cpp --out build/polaris/test_parity
+build/polaris/test_parity --weights build/polaris/models/neutrino-2-mac.weights \
+  --kv q8 --compare --chunk 2,3,4,5,6,7,8,9,16,31,64,128,256
 ```
 
 ## OpenAI-Compatible API
@@ -185,11 +214,11 @@ python3 -m venv .venv-linux
 - `src/n2_launch.h` — launch dimensions shared by the engine and kernels
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture
 - `src/sampler.h` — picks the next token on the CPU; `src/copy_draft.h` — drafts copied from the conversation; tests: `src/test_sampler.cpp`, `src/test_copy_draft.cpp`
-- `src/n2_prefix_cache.h` — checkpoints in RAM and saved conversations; `src/state_store.h` — their files; tests: `src/test_prefix_cache.cpp` (needs the GPU), `src/test_state_store.cpp`
+- `src/n2_prefix_cache.h` manages checkpoints in RAM and saved conversations. `src/state_store.h` manages the files and `src/cache_lock.h` reserves the directory for one server. Run `src/test_state_store.cpp`, `src/test_state_store_faults.cpp`, `src/test_cache_lock.cpp` and `src/test_model_identity.cpp` on the CPU. The model identity test covers each loaded tensor. `src/test_prefix_cache.cpp` requires a GPU.
 - `src/n2_draft.h` — Neutrino-2-Draft loader and draft steps
 - `src/n2_kv_tail.h` — K/V rows beyond VRAM: pinned-RAM storage and streaming
 - `src/fv51_weights.h` — `FV51MAC1` parser, CPU 4-tier embeddings, VRAM budget + pinned-host spillover
-- `src/cuda_drv.h` — Dynamic `nvcuda.dll` Driver API loader & VRAM cap allocator
+- `src/cuda_drv.h` and `src/hip_drv.h` — driver interfaces, memory limits and graph capture
 - `src/bpe_tokenizer.h` — Zero-dependency C++20 ByteLevel BPE tokenizer; `src/unicode_classes.h` holds its character classes (written by `tools/unicode_classes.py`)
 - `src/chat_format.h` — Neutrino-2 chat template (messages, tools, tool calls, reasoning effort), checked byte-for-byte against the official jinja template
 - `src/json_guide.h` — follows a JSON document against a schema while it is written (tests: `src/test_json_guide.cpp`); `src/reply_rules.h` — which tokens tool calls and structured output allow next
@@ -200,5 +229,6 @@ python3 -m venv .venv-linux
 - `src/main.cpp` — CLI, interactive chat, benchmark, and server entrypoint
 - `tools/chat_golden.py`, `src/test_chat_format.cpp` — template golden tests; `tools/tokenizer_golden.py`, `src/test_tokenizer.cpp` — tokenizer golden tests; `tools/api_test.py` — end-to-end server checks
 - `src/test_parity.cpp` — oracle parity and stage profile; `--compare --chunk 256,64` checks that chunked prefill is bit-identical to token-by-token
-- `tools/build.py` — NVRTC + `ptxas -arch=sm_61` register/spill audit + static `/MT` MSVC build script
+- `src/test_quality.cpp` — [score fixed token IDs](tests/quality.md) one token at a time or from a chunked prompt
+- `tools/build.py` — builds the Pascal cubin and PTX by default, with native Blackwell and Polaris targets available
 - `launchers/` — Double-click Windows `.bat` launchers

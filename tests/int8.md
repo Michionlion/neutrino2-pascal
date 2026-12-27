@@ -26,17 +26,17 @@ An earlier standalone implementation scored 649, 659 and 657 correct answers out
 `src/test_int8.cpp` runs the engine on a stand-in for the driver. It checks the accepted values, the launches of every chunk width, drafted batch and graph at 0, 1, 2, 24, 47 and 48 passes, and which saved states each setting loads. `python3 -m unittest tests.test_chunk_rows tests.test_quality` covers `test_quality --chunk` with INT8 passes.
 
 ```sh
-python3 tools/build.py --src src/test_int8.cpp --out build/test_int8 && build/test_int8
+python3 tools/build.py --target pascal --src src/test_int8.cpp --out build/test_int8 && build/test_int8
 ```
 
 ## On a GTX 10 card
 
-Set `WEIGHTS`, `DRAFTER` and `TOKENIZER` to your model files. For the benchmark set `TEXT` to a fixed text file of at least 2,047 tokens, for example a saved copy of `README.md`. After one full build, `--cpp-only` is enough for the tests.
+Set `WEIGHTS`, `DRAFTER` and `TOKENIZER` to your model files. For the benchmark set `TEXT` to the [fixed text fixture](../LOCAL_INFERENCE.md#text-benchmark) or another file with at least 2,047 tokens. After one full build, `--cpp-only` is enough for the tests.
 
 ```sh
 python3 tools/build.py
 for t in parity verify prefix_cache; do
-    python3 tools/build.py --cpp-only --src src/test_$t.cpp --out build/test_$t
+    python3 tools/build.py --target pascal --cpp-only --src src/test_$t.cpp --out build/test_$t
 done
 for n in 0 24 48; do
     # Every width gives the logits of token-by-token reading, bit for bit
@@ -57,7 +57,7 @@ done
 Token by token, `test_quality` uses the INT8 kernels for one token. Add `--chunk` to score the rows of the kernels that read prompts. For the same N, both must give the same file. Only runs with different N may differ.
 
 ```sh
-python3 tools/build.py --cpp-only --src src/test_quality.cpp --out build/test_quality
+python3 tools/build.py --target pascal --cpp-only --src src/test_quality.cpp --out build/test_quality
 for n in 0 24 48; do
     build/test_quality --weights "$WEIGHTS" --kv q8 --ctx 4096 --ids-file tests/ids_readme.txt --start 184 \
         --int8-passes $n --tsv i8-$n.tsv --dump-logits i8-$n.f32 --dump-index 1100

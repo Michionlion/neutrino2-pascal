@@ -5,7 +5,7 @@
 Build it like `test_parity`, then run it once per K/V mode. Use the same weights and fixture on every machine.
 
 ```sh
-python3 tools/build.py --src src/test_quality.cpp --out build/test_quality_pascal
+python3 tools/build.py --target pascal --src src/test_quality.cpp --out build/test_quality_pascal
 build/test_quality_pascal --weights "$WEIGHTS" --kv q4 --ctx 4096 \
     --ids-file tests/ids_readme.txt --start 184 --tsv q4.tsv \
     --dump-logits q4-1100.f32 --dump-index 1100
