@@ -84,6 +84,8 @@ Add `--bench-text README.md` to benchmark real text with `tokenizer.json`. Befor
 
 For exact chunk sizes and a comparison of all 200,058 logits, follow the [parity test](tests/parity.md). With the V4 drafter, [check the accepted rows](tests/parity.md#checking-draft-verification) and [compare draft policies](tests/draft/README.md).
 
+The [quality test](tests/quality.md) measures how much probability the model gives each next token in a known text. Use the same input IDs and scoring range when comparing settings.
+
 Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vram-cap 5350` MiB cap against the official Fermion CUDA runtime oracle (`T=0`):
 
 | Mode | Context | Peak VRAM | `T=0` Oracle Parity (`hello`, `capital`, `code`) | RTX 4070 Ti Decode | Est. GTX 1060 6GB (192 GB/s) |
