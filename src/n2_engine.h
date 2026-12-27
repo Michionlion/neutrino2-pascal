@@ -711,15 +711,20 @@ struct Neutrino2Engine {
         }
     }
 
+    // Initialize device rows for warm-up, or poison them between parity runs.
+    void fill_kv(unsigned char value) {
+        for (auto& kv : passes) {
+            const size_t row = kv.mode == KV_FP16 ? 2048 : kv.mode == KV_Q8 ? 1024 : 512;
+            for (CUdeviceptr d : { kv.k_cache, kv.v_cache }) gpu.cu.check(gpu.cu.cuMemsetD8Async(d, value, (size_t)kv.cap * row, gpu.stream), "fill K/V");
+            for (CUdeviceptr d : { kv.k_sc, kv.v_sc }) if (d) gpu.cu.check(gpu.cu.cuMemsetD8Async(d, value, (size_t)kv.cap * 32, gpu.stream), "fill K/V scales");
+        }
+    }
+
     // Run every kind of forward pass once, so that whatever the driver sets up on first use exists before the first request, then
     // refuse further allocations: memory use, VRAM and pinned RAM alike, is final from here on. Call after load_drafter().
     void warm_up() {
         reset_cache();
-        for (auto& kv : passes) {       // the passes below run at positions no prompt has filled yet
-            const size_t row = kv.mode == KV_FP16 ? 2048 : kv.mode == KV_Q8 ? 1024 : 512;
-            for (CUdeviceptr d : { kv.k_cache, kv.v_cache }) gpu.cu.check(gpu.cu.cuMemsetD8Async(d, 0, (size_t)kv.cap * row, gpu.stream), "zero K/V");
-            for (CUdeviceptr d : { kv.k_sc, kv.v_sc }) if (d) gpu.cu.check(gpu.cu.cuMemsetD8Async(d, 0, (size_t)kv.cap * 32, gpu.stream), "zero K/V scales");
-        }
+        fill_kv(0);       // the passes below run at positions no prompt has filled yet
         const std::vector<uint32_t> toks((size_t)std::max(1, chunk_cap), 1000);
         if (vision) {
             image::Picture p;

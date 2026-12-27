@@ -82,6 +82,8 @@ Run `neutrino2 --bench --bench-runs 3 --kv q8 --ctx 16384` for three rounds afte
 
 Add `--bench-text README.md` to benchmark real text with `tokenizer.json`. Before timing, the engine normalizes CRLF to LF, takes the first 126 and 2,047 text tokens after the two fixed start IDs, and prints a hash of each prompt’s IDs so you can match inputs across machines.
 
+For exact chunk sizes and a comparison of all 200,058 logits, follow the [parity test](tests/parity.md).
+
 Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vram-cap 5350` MiB cap against the official Fermion CUDA runtime oracle (`T=0`):
 
 | Mode | Context | Peak VRAM | `T=0` Oracle Parity (`hello`, `capital`, `code`) | RTX 4070 Ti Decode | Est. GTX 1060 6GB (192 GB/s) |
