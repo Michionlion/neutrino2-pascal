@@ -292,7 +292,7 @@ struct Neutrino2Engine {
     CUdeviceptr d_pos = 0;           // [1] int32 device-side token position (for CUDA Graphs!)
     CUdeviceptr d_sync_cnt = 0;      // [max(256, chunk_cap)] self-resetting CTA arrival counters for fused glue kernels
     size_t sync_cnt_bytes = 0;
-    // On-GPU exact sampler scratch (<36 KiB VRAM!)
+    // On-GPU sampler scratch (<36 KiB VRAM!)
     CUdeviceptr d_sample_cand_val = 0, d_sample_cand_id = 0, d_sample_blk_max = 0;
     CUdeviceptr d_sample_meta = 0;   // [0]=cand_cnt(u32), [1]=max(f32), [2]=need_max(i32), [3..4]=out(u32[2])
     CUdeviceptr d_sample_recent = 0; // mapped-host [64] uint32_t deduplicated recent IDs
@@ -775,7 +775,7 @@ struct Neutrino2Engine {
         return (uint32_t)(std::max_element(out, out + VOCAB) - out);
     }
 
-    // On-GPU exact top-k/top-p/temperature/rep-penalty sampler for unconstrained decoding (!allowed).
+    // On-GPU top-k/top-p/temperature/rep-penalty sampler for unconstrained decoding (!allowed).
     // Avoids 800 KB/tok (and up to 6.4 MB/spec-round) PCIe DtoH copies + CPU 200K scans!
     uint32_t sample_head_gpu(float temp, float top_p, int top_k, const std::vector<uint32_t>& recent, float rep_penalty,
                              std::mt19937& rng, std::vector<float>& fallback_logits) {
@@ -811,7 +811,7 @@ struct Neutrino2Engine {
         cu.check(cu.cuMemcpyDtoHAsync_v2(h_sample_out, d_out, 8, st), "sample DtoH");
         gpu.wait(st, "sample wait");
         if (h_sample_out[1] == 0u) return h_sample_out[0];
-        // Overflow (>4096 candidates above max - 17.5*temp). The CPU draws the same random number, so a seed gives the same reply either way.
+        // No candidate or >4096 above max - 17.5*temp. The CPU draws the same random number, or none for a row without a finite score.
         // rep_penalty was already applied in d_lg!
         rng = before;
         read_head(fallback_logits.data());
