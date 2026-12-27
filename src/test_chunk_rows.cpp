@@ -15,7 +15,7 @@ static constexpr CUdeviceptr FINAL_QUERY = 0x40;        // the final mix, told a
 static constexpr size_t ROW = Engine::HIDDEN * sizeof(float);
 static Engine* eng;
 static std::map<CUdeviceptr, int> x_norm, x_rot;        // address of a finished row -> its position in the text
-static int logits, launches;                            // whose logits the head wrote (-1: nobody's)
+static int logits, launches, quantized;                 // whose logits the head wrote (-1: nobody's)
 struct Range { int first, n; };
 static std::vector<Range> convs;                        // rows each residual conv went over
 
@@ -41,6 +41,9 @@ static CUresult launch(CUfunction fn, unsigned, unsigned gy, unsigned, unsigned,
             check(rot >= C.shared && rot + ROW <= C.start + eng->chunk_bytes_total, "a rotated row outside the chunk buffers");
             x_norm[norm] = x_rot[rot] = eng->pos + first + (int)t;
         }
+    } else if (is("n2_dense_quant")) {      // in place, over the rotated rows or the attention output
+        ++quantized;
+        return overwrite(ptr(0), (size_t)*static_cast<int*>(args[1]) * 128 * sizeof(float));
     } else if (is("n2_sconv_resid_chunk")) convs.push_back({ (int)((ptr(3) - C.hidden) / ROW), (int)gy });
     else if (is("n2_lmhead_t1")) { check(name == "n2_lmhead_t1_nf4_t1", "a head for several rows"); logits = row_at(x_rot, ptr(2)); }
     else if (is("n2_lmhead_t0")) { if (row_at(x_norm, ptr(1)) != logits) logits = -1; }
@@ -53,8 +56,10 @@ static CUresult read_back(void* out, CUdeviceptr from, size_t n, CUstream) {
 }
 
 struct TestEngine : Engine {
-    TestEngine(KvMode mode, int ctx, int chunk, int vram_rows = 0) {
+    TestEngine(KvMode mode, int ctx, int chunk, int vram_rows = 0, int int8 = 0) {
         eng = this;
+        int8_passes = int8;
+        if (int8) gpu.info.cc_major = 6, gpu.info.cc_minor = 1;
         auto& cu = gpu.cu;
         cu.cuMemAlloc_v2 = [](CUdeviceptr* p, size_t n) { static CUdeviceptr next = 1 << 20; *p = next; next += n + 4096; return OK; };
         cu.cuMemFree_v2 = [](CUdeviceptr) { return OK; };
@@ -105,7 +110,7 @@ struct TestEngine : Engine {
 static const std::vector<uint32_t> tokens(4096, 1000);
 static std::vector<float> out(Engine::VOCAB);
 
-static void forget() { x_norm.clear(); x_rot.clear(); convs.clear(); logits = -1; launches = 0; }
+static void forget() { x_norm.clear(); x_rot.clear(); convs.clear(); logits = -1; launches = quantized = 0; }
 
 // What the last pass did: rows of its two residual convs.
 static bool last_convs(int attention, int experts, int T) {
@@ -131,6 +136,7 @@ static void one_chunk(Engine& e, int at, int T, const std::string& where) {
     ChunkRows rows;
     out[0] = out.back() = -5.0f;
     e.forward_chunk(tokens.data(), T, true, out.data(), 0, {}, &rows);
+    check(quantized == 2 * e.int8_count(), what + ": " + std::to_string(quantized) + " INT8 inputs");
     check(rows.n == T && e.pos == at + T && (int)e.kv_tokens.size() == at + T, what + ": wrong number of rows");
     check(last_convs(0, 0, T), what + ": the last pass skipped a token");
     check((int)x_norm.size() == T && (int)x_rot.size() == T, what + ": rows lost or overwritten");
@@ -163,6 +169,12 @@ int main() {
         for (int cap : { 2, 9, 37, Engine::MAX_CHUNK }) {
             TestEngine e(KV_Q8, 2200, cap);
             for (int T : { 1, cap / 2, cap - 1, cap }) if (T) for (int at : { 0, 1000, 2200 - T }) one_chunk(e, at, T, "capacity " + std::to_string(cap));
+        }
+        // INT8 passes overwrite the buffer the rotated rows end up in, with and without capture.
+        if constexpr (Engine::INT8_PROJECTIONS) for (int passes : { 1, 24, Engine::NUM_PASSES }) {
+            TestEngine e(KV_Q8, 2200, 256, 0, passes);
+            for (int T : { 1, 2, 4, 5, 7, 8, 9, 16, 17, 64, 159, 256 })
+                for (int at : { 0, 1023, 1024, 2200 - T }) one_chunk(e, at, T, std::to_string(passes) + " INT8 passes");
         }
         {
             TestEngine e(KV_Q8, 256, 64);

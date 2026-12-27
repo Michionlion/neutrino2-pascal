@@ -1,5 +1,5 @@
 // Timing and identity check on public prompts. Usage:
-// test_draft_speed WEIGHTS DRAFTER ID_DIR [--no-graph] [--plain] [--greedy] [--save FILE] [--sweep]
+// test_draft_speed WEIGHTS DRAFTER ID_DIR [--no-graph] [--plain] [--greedy] [--int8-passes N] [--save FILE] [--sweep]
 // The timer covers 192 next() calls after the first generated token.
 // --save writes TSV rows with all 193 tokens followed by 624 words from a copy of the final generator.
 // --sweep times four draft policies on every case and checks tokens and generator words against the
@@ -131,9 +131,10 @@ int sweep(Neutrino2Engine& e,const std::array<Ids,4>& prompts,const std::array<c
 }
 
 int main(int argc,char** argv) try {
-    if (argc < 4) throw std::runtime_error("usage: test_draft_speed WEIGHTS DRAFTER ID_DIR [--no-graph] [--plain] [--greedy] [--save FILE] [--sweep]");
+    if (argc < 4) throw std::runtime_error("usage: test_draft_speed WEIGHTS DRAFTER ID_DIR [--no-graph] [--plain] [--greedy] [--int8-passes N] [--save FILE] [--sweep]");
     bool graphs=true, draft=true, sweeping=false;
     float temp=0.6f;
+    int int8_passes=0;
     const char* save_path=nullptr;
     std::ofstream save;
     for (int i=4; i<argc; ++i) {
@@ -141,6 +142,7 @@ int main(int argc,char** argv) try {
         if (arg=="--no-graph") graphs=false;
         else if (arg=="--plain") draft=false;
         else if (arg=="--greedy") temp=0;
+        else if (arg=="--int8-passes" && i+1<argc) int8_passes=Neutrino2Engine::parse_int8_passes(argv[++i]);
         else if (arg=="--sweep") sweeping=true;
         else if (arg=="--save" && !save_path && i+1<argc) {
             save_path=argv[++i];
@@ -158,6 +160,7 @@ int main(int argc,char** argv) try {
     for (size_t i=0;i<names.size();++i) prompts[i]=prompt(argv[3],names[i],lengths[i]);
     Neutrino2Engine e;
     e.use_cuda_graphs=graphs;
+    e.int8_passes=int8_passes;
     if (draft) e.extra_reserve=e.draft_reserve(e.prefill_chunk);
     e.init(argv[1],4096,KV_Q8,0,0,true);
     if (draft) e.load_drafter(argv[2]);

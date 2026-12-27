@@ -52,18 +52,27 @@ struct PrefixCache {
         eng.gpu.cu.check(eng.gpu.cu.cuStreamCreate(&copy, CU_STREAM_NON_BLOCKING), "cache stream");
     }
     ~PrefixCache() { if (copy) { eng.gpu.cu.cuStreamSynchronize(copy); eng.gpu.cu.cuStreamDestroy_v2(copy); } }
+    // Layout, K/V format and drafter in the low word. The number of INT8 passes has the upper word to itself: added to the low
+    // one, a change of both could cancel out. Nothing changes while it is 0.
+    static constexpr uint64_t format_id(KvMode kv, bool draft, int int8_passes) {
+        // Draft checkpoints now carry all three rings. The target-only layout is unchanged.
+        const uint64_t layout = draft ? 3 : 2;
+        return (uint64_t)int8_passes << 32 | (layout * 1000 + (uint64_t)kv * 10 + (draft ? 1 : 0));
+    }
     // Use the bytes the engine actually loaded. Reopening a path can identify
     // a replacement file, and sparse samples can miss a changed tensor.
-    void open(const std::string& dir, uint64_t max_bytes) {
-        // Draft checkpoints now carry all three rings. The target-only layout is unchanged.
-        const uint64_t layout = eng.draft_on ? 3 : 2;
-        uint64_t id = layout * 1000 + (uint64_t)eng.kv_mode * 10 + (eng.draft_on ? 1 : 0);
+    static uint64_t identity(KvMode kv, bool draft, int int8_passes, uint64_t weights, uint64_t drafter) {
+        uint64_t id = format_id(kv, draft, int8_passes);
         auto mix = [&](uint64_t x) { id = (id ^ x) * 0x9E3779B97F4A7C15ULL; id ^= id >> 32; };
         // Vendor math functions round differently.
         if (POLARIS) mix(0x67667838303302ULL);  // gfx803, native FP32 MAC
         if (BLACKWELL) mix(0x736d31323001ULL);  // sm_120, do not assume identical math across GPU targets
-        mix(eng.W.identity);
-        if (eng.draft_on) mix(eng.draft.identity);
+        mix(weights);
+        if (draft) mix(drafter);
+        return id;
+    }
+    void open(const std::string& dir, uint64_t max_bytes) {
+        const uint64_t id = identity(eng.kv_mode, eng.draft_on, eng.int8_count(), eng.W.identity, eng.draft.identity);
         // Favour shared states even when the cache size has been reduced since the last start.
         store = std::make_unique<StateStore>(dir, id, max_bytes, [](const StateStore::Entry& e) { return e.find(SHARED, 0) != nullptr; });
         buf.resize(8u << 20);

@@ -41,7 +41,11 @@ struct Neutrino2Engine {
     static constexpr int VOCAB = 200058, MAX_CHUNK = 1024;
     struct { uint64_t identity = 0xabc; } W;
     bool use_cuda_graphs = true;
-    int max_chunk = 1024, prefill_chunk = 512, max_seq = 0, chunk_cap = 0, limit = MAX_CHUNK;
+    int max_chunk = 1024, prefill_chunk = 512, max_seq = 0, int8_passes = 0, chunk_cap = 0, limit = MAX_CHUNK;
+    static int parse_int8_passes(const std::string& s) {
+        if (s == "49") throw std::runtime_error("--int8-passes must be 0-48");
+        return std::stoi(s);
+    }
     std::vector<uint32_t> read;
     std::map<size_t, std::vector<std::pair<size_t, float>>> script;
     float common = 0;
@@ -61,7 +65,7 @@ struct Neutrino2Engine {
         }
         prefill_chunk = std::min(prefill_chunk, limit);
         chunk_cap = prefill_chunk > 1 ? prefill_chunk : 0;
-        printf("[fake] %s ctx %d graphs %d chunk %d\n", kv_mode_name(kv), ctx, use_cuda_graphs, prefill_chunk);
+        printf("[fake] %s ctx %d graphs %d chunk %d int8 %d\n", kv_mode_name(kv), ctx, use_cuda_graphs, prefill_chunk, int8_passes);
     }
     void after(size_t n, float* out) {      // logits after n tokens
         std::fill(out, out + VOCAB, common);
@@ -219,7 +223,8 @@ class QualityTest(unittest.TestCase):
                                  "--dump-index", 1100, common=-6.5, script=script)
         _, correct = self.check(result, ids, 184, -6.5, script)
         self.assertTrue(100 < correct < 900, correct)
-        self.assertIn("[fake] q4 ctx 1183 graphs 1 chunk 1\n", result.stdout)
+        self.assertIn("[fake] q4 ctx 1183 graphs 1 chunk 1 int8 0\n", result.stdout)
+        self.assertNotIn("INT8", result.stdout)
         self.assertIn("[quality] q4 K/V, ctx 1183, start 184, 1000 positions (184..1183)", result.stdout)
         self.assertIn("(184..1183), token by token\n", result.stdout)
         self.assertIn("[fake] chunks\n", result.stdout)     # no reset, prefill or chunk of any kind
@@ -385,6 +390,39 @@ class QualityTest(unittest.TestCase):
                 self.assertIn("graphs 0", result.stdout)
                 self.tsv.unlink()
 
+    def test_int8_passes_reach_the_engine(self):
+        result = self.run_driver([1, 2, 3], 1, "--int8-passes", 24)
+        self.check(result, [1, 2, 3], 1, 0.0, {})
+        self.assertIn("chunk 1 int8 24\n", result.stdout)
+        self.assertIn("[quality] INT8 attention projections in the last 24 passes\n", result.stdout)
+
+    def test_int8_passes_with_chunks(self):
+        ids = list(range(100, 151))
+        script = {n: {77: 1.0, ids[n]: float(n % 9)} for n in range(1, 51)}
+        for passes in (0, 1, 48):
+            with self.subTest(passes=passes):
+                result = self.run_driver(ids, 5, "--int8-passes", passes, "--chunk", 16, "--chunk-ram", 4, "--dump-logits", self.dump,
+                                         "--dump-index", 20, script=script)
+                self.check(result, ids, 5, 0.0, script)
+                self.assertIn(f"chunk 16 int8 {passes}\n", result.stdout)
+                self.assertIn("chunks 3x16 1x2\n", result.stdout)
+                self.assertIn("Every chunk ends with the logits of a regular prefill\n", result.stdout)
+                self.assertEqual("INT8 attention" in result.stdout, passes > 0)
+                self.assertEqual(self.dump.read_bytes(), self.logits(0.0, script[20]))
+                self.tsv.unlink()
+                self.dump.unlink()
+        # INT8 is no excuse for any of the other checks.
+        dump = ("--dump-logits", self.dump, "--dump-index", 20)
+        for options, engine, message in (
+            (("--chunk", 16, "--chunk-ram", 3), (), "needs 4 MiB of RAM"),
+            (("--chunk", 16), ("room 9 0",), "there is room for 9 "),
+            (("--chunk", 16), ("drift 0 0",), "4 chunks end with other logits than a regular prefill"),
+            (("--chunk", 16, "--allow-width-drift"), ("split 50 0",), "do not reproduce the prefill"),
+            (("--chunk", 16), ("shift 0 0",), "do not end with the chunk's own logits"),
+        ):
+            with self.subTest(options=options, engine=engine):
+                self.fails(self.run_driver(ids, 5, "--int8-passes", 24, *options, *dump, script=script, engine=engine), message)
+
     def test_numerical_extremes(self):
         largest = f32(3.4028234e38)
         script = {
@@ -460,6 +498,14 @@ class QualityTest(unittest.TestCase):
             (1, ("--chunk", 2, "--chunk-ram", 2**64 + 1), "invalid --chunk-ram"),
             (1, ("--chunk", 2, "--chunk-ram"), "missing value"),
             (1, ("--chunks", 64), "unrecognized option"),
+            (1, ("--int8-passes", 49), "must be 0-48"),
+            (1, ("--int8-passes",), "missing value"),
+            (1, ("--chunk", 2, "--int8-passes", 49), "must be 0-48"),
+            (1, ("--chunk", 2, "--int8-passes"), "missing value"),
+            (1, ("--int8-passes", 24, "--chunk", 1), "--chunk must be 2 to 1024"),
+            (1, ("--int8-passes", 24, "--chunk", 1025), "--chunk must be 2 to 1024"),
+            (1, ("--int8-passes", 24, "--chunk-ram", 64), "needs --chunk"),
+            (1, ("--int8-passes", 24, "--allow-width-drift"), "needs --chunk"),
             (1, ("--limit",), "missing value"),
             (1, ("--ids-file", self.dir / "absent"), "cannot read"),
             (1, dump, "together"),

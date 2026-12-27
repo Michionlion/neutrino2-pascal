@@ -5409,3 +5409,403 @@ extern "C" __global__ void n2d_top1_merge(const float* __restrict__ part, const 
     const int tok_id = (int)(bi < 32768 ? inv_perm[bi] : inv_perm[200000 + (bi - 32768)]);
     out[0] = expf(bv) / sum; reinterpret_cast<int*>(out)[1] = tok_id;
 }
+
+#if !defined(__HIP__) && !defined(N2_BLACKWELL)
+// ============================================================================
+// Optional INT8 attention projections (--int8-passes N, off by default)
+//     n2_dense_quant turns the rotated inputs into INT8 with one scale per 128 columns, once per token. The kernels below multiply them by
+//     NF4/NF5 weights rounded to signed bytes, with __dp4a. They take the arguments of the FP32 kernels without the i8 in their names.
+//     The dot product of a group is an exact integer. From there on the order of FP32 operations is that of dense_rows: groups into
+//     partials of 384 columns, partials in order, EoRA in FP32. So results do not depend on the number of tokens in a launch.
+// ============================================================================
+
+// Each warp replaces 128 rotated inputs in place by 32 int8x4 words and a float scale. The strides stay the same.
+// Grid: (ceil(groups / 4), 1, 1), Block: (128, 1, 1).
+extern "C" __global__ void n2_dense_quant(float* x, int groups) {
+    const int g = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (g >= groups) return;
+    float* p = x + g * 128;
+    const float4 v = reinterpret_cast<const float4*>(p)[lane];
+    float a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    #pragma unroll
+    for (int m = 16; m; m >>= 1) a = fmaxf(a, __shfl_xor_sync(0xFFFFFFFFu, a, m));
+    const float inv = a > 1e-12f ? 127.0f / a : 0.0f;
+    const int q0 = __float2int_rn(v.x * inv), q1 = __float2int_rn(v.y * inv);
+    const int q2 = __float2int_rn(v.z * inv), q3 = __float2int_rn(v.w * inv);
+    const unsigned q = __byte_perm(__byte_perm(q0, q1, 0x40), __byte_perm(q2, q3, 0x40), 0x5410);
+    __syncwarp();       // the other lanes have read their inputs
+    reinterpret_cast<unsigned*>(p)[lane] = q;
+    if (lane == 0) p[32] = a * (1.0f / 127.0f);
+}
+
+// Round NF4 centroids at 38.16 to minimize squared error. Decode four codes at a time into signed bytes.
+// With selector bit 3 set, PRMT produces a sign mask (0 in both tables, 255 in the bias). No subtraction borrows.
+// Negative codes select magnitudes 104,79,62,48,36,25,15,5. Positive codes select 127 minus the reversed magnitudes.
+__device__ __forceinline__ int dense_nf4_i8(uint32_t lo) {
+    const uint32_t a = prmt32(0x303E4F68u, 0x050F1924u, lo);
+    const uint32_t b = prmt32(0x5B66707Au, 0x1730414Fu, lo ^ 0x8888u);
+    const uint32_t bias = prmt32(0x80808080u, 0x80808080u, lo);
+    return (int)((bias - (a | b)) ^ 0x80808080u);
+}
+
+// Four NF5 high bits select the signs. Reverse positive indices for a shared magnitude table, rounded at 36.139 units.
+__device__ __forceinline__ int dense_nf5_i8(uint32_t lo, uint32_t hi, uint32_t masks) {
+    const uint32_t m = __shfl_sync(0xFFFFFFFFu, masks, hi);
+    const uint32_t a = prmt32(0x49546176u, 0x2C323941u, lo ^ m);
+    const uint32_t b = prmt32(0x161B2026u, 0x02070C11u, lo ^ m ^ 0x8888u);
+    const uint32_t bias = prmt32(0x80808080u, 0x80808080u, m);
+    const uint32_t q = (a | b) ^ (bias & 0x7F7F7F7Fu);
+    return (int)((bias - q) ^ 0x80808080u);
+}
+
+// Same payloads as nf4_group and nf5_group: 32-row tiles of 128-column NF4 or 64-column NF5 groups. Each uint4 holds 32 low nibbles of one
+// row. In NF5 a final uint2 per row holds bit 4 of the group's 64 codes. Both halves use the scale for the same 128 inputs.
+template <int R, int NT, int COLS, bool NF5, int XC>
+__device__ __forceinline__ void dense_i8_group(const void* __restrict__ pay, const uint16_t* __restrict__ sc, int tile0, int g,
+                                               const int4 (*s_x)[XC], const float* sx, int c0, float (*part)[NT]) {
+    constexpr int NC = NF5 ? 64 : 128, NG = COLS / NC, BYTES = NF5 ? 1280 : 2048;
+    const int lane = threadIdx.x & 31;
+    // The low four lane bits each expand to a nibble of zeros or ones for dense_nf5_i8.
+    const uint32_t masks = (lane & 1) * 0xFu | (lane & 2) * 0x78u | (lane & 4) * 0x3C0u | (lane & 8) * 0x1E00u;
+    int sum[R][NT] = {};
+    uint2 hi[R];
+    if (NF5) {
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* p = static_cast<const uint8_t*>(pay) + ((tile0 + r) * NG + g) * BYTES;
+            hi[r] = __ldg(reinterpret_cast<const uint2*>(p + 1024) + lane);
+        }
+    }
+    #pragma unroll 1
+    for (int ch = 0; ch < NC / 32; ++ch) {
+        uint4 p[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint8_t* b = static_cast<const uint8_t*>(pay) + ((tile0 + r) * NG + g) * BYTES;
+            p[r] = __ldg(reinterpret_cast<const uint4*>(b + ch * 512) + lane);
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            int w[R][4];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint32_t a = h ? p[r].z : p[r].x, b = h ? p[r].w : p[r].y;
+                const uint32_t top = NF5 ? (ch ? hi[r].y : hi[r].x) >> (16 * h) : 0;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t lo = (j >= 2 ? b : a) >> ((j & 1) * 16);
+                    w[r][j] = NF5 ? dense_nf5_i8(lo, top >> (4 * j), masks) : dense_nf4_i8(lo);
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const int4 q = s_x[t][c0 + ch * 2 + h];
+                #pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    int v = sum[r][t];
+                    v = __dp4a(w[r][0], q.x, v); v = __dp4a(w[r][1], q.y, v);
+                    v = __dp4a(w[r][2], q.z, v); v = __dp4a(w[r][3], q.w, v);
+                    sum[r][t] = v;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float scale = h2f(__ldg(sc + ((tile0 + r) * NG + g) * 32 + lane)) * (NF5 ? 1.0f / 36.139f : 1.0f / 38.16f);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) part[r][t] = __fmaf_rn((float)sum[r][t] * sx[t], scale, part[r][t]);
+    }
+}
+
+// Stage three quantized groups of every token and their scales. Pad the last block by repeating its final token. Block: 128 threads.
+template <int NT>
+__device__ __forceinline__ void stage_i8_chunk(int4 (*s_x)[24], float (*sx)[NT], const float* __restrict__ x,
+                                               int stride, int tok0, int nt, int c0) {
+    const int tid = threadIdx.x, lane = tid & 31;
+    static_assert(3 * NT <= 128);   // One thread per activation scale.
+    #pragma unroll
+    for (int i = 0; i < NT * 3; i += 16) {
+        const int j = i + (tid >> 3);
+        if (j >= NT * 3) break;
+        const int t = j % NT, g = j / NT;
+        const float* p = x + (tok0 + min(t, nt - 1)) * stride + c0 + g * 128;
+        s_x[t][g * 8 + (lane & 7)] = __ldg(reinterpret_cast<const int4*>(p) + (lane & 7));
+    }
+    if (tid < NT * 3) {
+        const int t = tid % NT, g = tid / NT;
+        sx[g][t] = __ldg(x + (tok0 + min(t, nt - 1)) * stride + c0 + g * 128 + 32);
+    }
+}
+
+// dense_rows for quantized inputs.
+template <int R, int NT, int COLS, bool NF5>
+__device__ __forceinline__ void dense_i8_rows(const void* __restrict__ pay, const uint16_t* __restrict__ sc, int tile0,
+                                              const float* __restrict__ x, int stride, int tok0, int nt, bool active,
+                                              int4 (*s_x)[24], float* __restrict__ out, int width) {
+    __shared__ float sx[3][NT];
+    const int lane = threadIdx.x & 31;
+    #pragma unroll 1
+    for (int s = 0; s < COLS / N2_XCH; ++s) {
+        __syncthreads();
+        stage_i8_chunk<NT>(s_x, sx, x, stride, tok0, nt, s * N2_XCH);
+        __syncthreads();
+        if (!active) continue;
+        float part[R][NT];
+        #pragma unroll
+        for (int r = 0; r < R; ++r)
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) part[r][t] = 0.0f;
+        #pragma unroll 1
+        for (int g = 0; g < (NF5 ? 6 : 3); ++g)
+            dense_i8_group<R, NT, COLS, NF5>(pay, sc, tile0, s * (NF5 ? 6 : 3) + g, s_x, sx[NF5 ? g / 2 : g], g * (NF5 ? 4 : 8), part);
+        // Running totals live in the output rows, as in the FP32 kernels.
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t >= nt) break;
+            float* o = out + (size_t)(tok0 + t) * width + (tile0 << 5) + lane;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) o[r << 5] = (s == 0) ? part[r][t] : o[r << 5] + part[r][t];
+        }
+    }
+}
+
+// dense_rows_split for quantized inputs: 384-column partials spread over WPR warps. sum[r][t] is valid in warp 0.
+template <int R, int NT, int COLS, int WPR, bool NF5>
+__device__ __forceinline__ void dense_i8_split(const void* __restrict__ pay, const uint16_t* __restrict__ sc, int tile0,
+                                               const float* __restrict__ x, size_t stride, int4 (*s_x)[NT][8], float (*s_red)[32],
+                                               float (*sum)[NT]) {
+    constexpr int NP = COLS / N2_XCH;
+    static_assert(NP % WPR == 0);
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int p = wid * (NP / WPR), i = 0; i < NP / WPR; ++i, ++p) {
+        float part[R][NT];
+        #pragma unroll
+        for (int r = 0; r < R; ++r)
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) part[r][t] = 0.0f;
+        #pragma unroll 1
+        for (int g = p * 3, gi = 0; gi < 3; ++gi, ++g) {
+            float sx[NT];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float* a = x + (size_t)t * stride + g * 128;
+                reinterpret_cast<int*>(s_x[wid][t])[lane] = __ldg(reinterpret_cast<const int*>(a) + lane);
+                sx[t] = __ldg(a + 32);
+            }
+            __syncwarp();
+            #pragma unroll 1
+            for (int k = 0; k < (NF5 ? 2 : 1); ++k)
+                dense_i8_group<R, NT, COLS, NF5>(pay, sc, tile0, NF5 ? g * 2 + k : g, s_x[wid], sx, k * 4, part);
+            __syncwarp();
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r)
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) s_red[(r * NT + t) * NP + p][lane] = part[r][t];
+    }
+    __syncthreads();
+    if (wid != 0) return;
+    #pragma unroll
+    for (int r = 0; r < R; ++r)
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float a = s_red[(r * NT + t) * NP][lane];
+            #pragma unroll
+            for (int p = 1; p < NP; ++p) a += s_red[(r * NT + t) * NP + p][lane];
+            sum[r][t] = a;
+        }
+}
+
+#define N2_I8_R n2_launch::I8Rows
+
+// Batched Q, gate and relative projections. Grid: (ceil(T / NT), ceil(204 / 4R), 1), Block: (128, 1, 1).
+template <int R, int NT>
+__device__ __forceinline__ void attn_i8_q_batch(
+    const uint4* __restrict__ q_pay,   const uint16_t* __restrict__ q_sc,
+    const uint4* __restrict__ og_pay,  const uint16_t* __restrict__ og_sc,
+    const uint4* __restrict__ rel_pay, const uint16_t* __restrict__ rel_sc,
+    const float* __restrict__ x_rot, const uint16_t* __restrict__ q_eora_A, const float* __restrict__ q_eora_u,
+    float* __restrict__ q_out, float* __restrict__ og_out, float* __restrict__ rel_out, int x_stride, int T
+) {
+    __shared__ int4 s_x[NT][24];
+    const int tok0 = blockIdx.x * NT;
+    const int nt = min(NT, T - tok0);
+    static_assert(12 % R == 0);     // No warp may straddle a projection boundary.
+    // The last warps can be left without rows. They still stage inputs and meet the others at the barriers.
+    constexpr bool full_blocks = 204 % (4 * R) == 0;
+    const int gt = (blockIdx.y * 4 + (threadIdx.x >> 5)) * R;
+    const uint4* p = q_pay; const uint16_t* s = q_sc; float* out = q_out;
+    int tile = gt, width = 3072;
+    if (gt >= 192)     { p = rel_pay; s = rel_sc; tile = gt - 192; out = rel_out; width = 384; }
+    else if (gt >= 96) { p = og_pay; s = og_sc; tile = gt - 96; out = og_out; }
+    dense_i8_rows<R, NT, 2304, false>(p, s, tile, x_rot, x_stride, tok0, nt, full_blocks || gt < 204, s_x, out, width);
+    if (gt < 96 && q_eora_A && q_eora_u) eora_rows<R, NT>(out, width, q_eora_A, q_eora_u, tile, tok0, nt);
+}
+
+// Batched K and V. Grid: (ceil(T / NT), 64 / 4R, 1), Block: (128, 1, 1).
+template <int R, int NT, bool NF5>
+__device__ __forceinline__ void attn_i8_kv_batch(
+    const void* __restrict__ k_pay, const uint16_t* __restrict__ k_sc,
+    const void* __restrict__ v_pay, const uint16_t* __restrict__ v_sc,
+    const float* __restrict__ x_rot, float* __restrict__ k_out, float* __restrict__ v_out,
+    int is_sliding, int x_stride, int T
+) {
+    __shared__ int4 s_x[NT][24];
+    const int tok0 = blockIdx.x * NT;
+    const int nt = min(NT, T - tok0);
+    const int gt = (blockIdx.y * 4 + (threadIdx.x >> 5)) * R;
+    const bool is_v = gt >= 32;
+    const float* x = x_rot + (is_sliding ? 0 : (is_v ? 4608 : 2304));
+    dense_i8_rows<R, NT, 2304, NF5>(is_v ? v_pay : k_pay, is_v ? v_sc : k_sc, gt & 31, x, x_stride, tok0, nt, true,
+                                    s_x, is_v ? v_out : k_out, 1024);
+}
+
+// Batched O projection. Grid: (ceil(T / NT), 72 / 4R, 1), Block: (128, 1, 1).
+template <int R, int NT>
+__device__ __forceinline__ void oproj_i8_batch(
+    const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
+    const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
+) {
+    __shared__ int4 s_x[NT][24];
+    const int tok0 = blockIdx.x * NT;
+    const int nt = min(NT, T - tok0);
+    static_assert(72 % (4 * R) == 0);
+    const int tile = (blockIdx.y * 4 + (threadIdx.x >> 5)) * R;
+    dense_i8_rows<R, NT, 3072, false>(o_pay, o_sc, tile, o_rot, 3072, tok0, nt, true, s_x, out, 2304);
+    if (o_eora_A && o_eora_u) eora_rows<R, NT>(out, 2304, o_eora_A, o_eora_u, tile, tok0, nt);
+}
+
+// The larger tiles in Q and O fit three blocks per SM.
+extern "C" __global__ void __launch_bounds__(128, 3) n2_i8_attn_q_batch(
+    const uint4* __restrict__ q_pay, const uint16_t* __restrict__ q_sc,
+    const uint4* __restrict__ og_pay, const uint16_t* __restrict__ og_sc,
+    const uint4* __restrict__ rel_pay, const uint16_t* __restrict__ rel_sc,
+    const float* __restrict__ x_rot, const uint16_t* __restrict__ q_eora_A, const float* __restrict__ q_eora_u,
+    float* __restrict__ q_out, float* __restrict__ og_out, float* __restrict__ rel_out, int x_stride, int T
+) {
+    attn_i8_q_batch<N2_I8_R, n2_launch::I8Tokens>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, x_rot, q_eora_A, q_eora_u,
+                                                  q_out, og_out, rel_out, x_stride, T);
+}
+#define N2_I8_KV_BATCH(NAME, NF5) \
+extern "C" __global__ void __launch_bounds__(128, 4) NAME( \
+    const void* __restrict__ k_pay, const uint16_t* __restrict__ k_sc, \
+    const void* __restrict__ v_pay, const uint16_t* __restrict__ v_sc, \
+    const float* __restrict__ x_rot, float* __restrict__ k_out, float* __restrict__ v_out, \
+    int is_sliding, int x_stride, int T \
+) { \
+    attn_i8_kv_batch<N2_I8_R, n2_launch::I8KVTokens, NF5>(k_pay, k_sc, v_pay, v_sc, x_rot, k_out, v_out, is_sliding, x_stride, T); \
+}
+N2_I8_KV_BATCH(n2_i8_attn_kv_batch_nf4, false)
+N2_I8_KV_BATCH(n2_i8_attn_kv_batch_nf5, true)
+extern "C" __global__ void __launch_bounds__(128, 3) n2_i8_oproj_batch(
+    const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
+    const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
+) {
+    oproj_i8_batch<N2_I8_R, n2_launch::I8Tokens>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, out, T);
+}
+
+// All five projections of one token. Grid: (272 / R, 1, 1), Block: (32 * I8DecodeWarps, 1, 1).
+template <bool NF5>
+__device__ __forceinline__ void attn_i8_qkv_one(N2_QKV_PARAMS) {
+    constexpr int R = N2_I8_R, WPR = n2_launch::I8DecodeWarps;
+    __shared__ int4 s_x[WPR][1][8];
+    __shared__ float s_red[R * 6][32];
+    const int gt = blockIdx.x * R, lane = threadIdx.x & 31;
+    if (gt >= 204 && gt < 208) return;
+    const QkvTile m = qkv_tile(gt, N2_QKV_ARGS);
+    float sum[R][1];
+    if (NF5 && gt >= 208) dense_i8_split<R, 1, 2304, WPR, true>(m.pay, m.sc, m.tile, m.x, 0, s_x, s_red, sum);
+    else                  dense_i8_split<R, 1, 2304, WPR, false>(m.pay, m.sc, m.tile, m.x, 0, s_x, s_red, sum);
+    if (threadIdx.x >= 32) return;
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (gt < 96 && q_eora_A && q_eora_u) sum[r][0] = eora_add(sum[r][0], q_eora_A, m.tile + r, lane, q_eora_u);
+        m.out[((m.tile + r) << 5) + lane] = sum[r][0];
+    }
+}
+extern "C" __global__ void n2_i8_attn_qkv_nf4_t1(N2_QKV_PARAMS) { attn_i8_qkv_one<false>(N2_QKV_ARGS); }
+extern "C" __global__ void n2_i8_attn_qkv_nf5_t1(N2_QKV_PARAMS) { attn_i8_qkv_one<true>(N2_QKV_ARGS); }
+
+// 2 .. 8 tokens (7 use the kernel for 8). Grid: (272 / 4R, 1, 1), Block: (128, 1, 1).
+template <int NT, bool NF5>
+__device__ __forceinline__ void attn_i8_qkv_small(N2_QKV_PARAMS) {
+    constexpr int R = N2_I8_R;
+    __shared__ int4 s_x[NT][24];
+    const int tok0 = blockIdx.y * NT, nt = min(NT, T - tok0);
+    const int gt = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
+    const bool active = gt < 204 || gt >= 208;
+    const QkvTile m = qkv_tile(gt, N2_QKV_ARGS);
+    if (NF5 && blockIdx.x * 4 * R >= 208) dense_i8_rows<R, NT, 2304, true>(m.pay, m.sc, m.tile, m.x, x_stride, tok0, nt, active, s_x, m.out, m.width);
+    else                                  dense_i8_rows<R, NT, 2304, false>(m.pay, m.sc, m.tile, m.x, x_stride, tok0, nt, active, s_x, m.out, m.width);
+    if (gt < 96 && q_eora_A && q_eora_u) eora_rows<R, NT>(m.out, m.width, q_eora_A, q_eora_u, m.tile, tok0, nt);
+}
+#define N2_I8_QKV_SMALL(NT) \
+extern "C" __global__ void __launch_bounds__(128, 4) n2_i8_attn_qkv_nf4_t##NT(N2_QKV_PARAMS) { attn_i8_qkv_small<NT, false>(N2_QKV_ARGS); } \
+extern "C" __global__ void __launch_bounds__(128, 4) n2_i8_attn_qkv_nf5_t##NT(N2_QKV_PARAMS) { attn_i8_qkv_small<NT, true>(N2_QKV_ARGS); }
+N2_I8_QKV_SMALL(2)
+N2_I8_QKV_SMALL(3)
+N2_I8_QKV_SMALL(4)
+N2_I8_QKV_SMALL(5)
+N2_I8_QKV_SMALL(6)
+N2_I8_QKV_SMALL(8)
+
+// O projection with EoRA of R row tiles and NT tokens: sum[r][t] in warp 0. Grid: (72 / R, 1, 1), Block: (256, 1, 1).
+template <int NT>
+__device__ __forceinline__ void oproj_i8_split(const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
+                                               const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float (*sum)[NT]) {
+    __shared__ int4 s_x[8][NT][8];
+    __shared__ float s_red[N2_I8_R * NT * 8][32];
+    const int tile0 = blockIdx.x * N2_I8_R;
+    dense_i8_split<N2_I8_R, NT, 3072, 8, false>(o_pay, o_sc, tile0, o_rot, 3072, s_x, s_red, sum);
+    if (threadIdx.x < 32 && o_eora_A && o_eora_u)
+        #pragma unroll
+        for (int r = 0; r < N2_I8_R; ++r)
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) sum[r][t] = eora_add(sum[r][t], o_eora_A, tile0 + r, threadIdx.x, o_eora_u + t * 32);
+}
+#define N2_I8_OPROJ_SMALL(NT) \
+extern "C" __global__ void n2_i8_oproj_t##NT(const uint4* o_pay, const uint16_t* o_sc, const float* o_rot, \
+                                             const uint16_t* o_eora_A, const float* o_eora_u, float* out) { \
+    float sum[N2_I8_R][NT]; \
+    oproj_i8_split<NT>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, sum); \
+    if (threadIdx.x >= 32) return; \
+    _Pragma("unroll") \
+    for (int r = 0; r < N2_I8_R; ++r) \
+        _Pragma("unroll") \
+        for (int t = 0; t < NT; ++t) out[(size_t)t * 2304 + ((blockIdx.x * N2_I8_R + r) << 5) + threadIdx.x] = sum[r][t]; \
+}
+N2_I8_OPROJ_SMALL(1)
+N2_I8_OPROJ_SMALL(2)
+N2_I8_OPROJ_SMALL(3)
+N2_I8_OPROJ_SMALL(4)
+
+// One token: O projection, EoRA, then the same short conv and residual as n2_oproj_sconv_resid_1tok. Grid and block as above.
+__device__ __forceinline__ void oproj_i8_sconv_resid(
+    const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
+    const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, const float* __restrict__ sconv_w,
+    float* __restrict__ sconv_st, const float* __restrict__ hidden_in, float* __restrict__ resid_out,
+    float* __restrict__ stack_push_dst, int replace_resid
+) {
+    float sums[N2_I8_R][1];
+    oproj_i8_split<1>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, sums);
+    if (threadIdx.x >= 32) return;
+    #pragma unroll
+    for (int r = 0; r < N2_I8_R; ++r) {
+        const float sum = sums[r][0];
+        const int row = ((blockIdx.x * N2_I8_R + r) << 5) + threadIdx.x;
+        float* st = sconv_st + row * 3;
+        const float h3 = st[0], h2 = st[1], h1 = st[2];
+        st[0] = h2; st[1] = h1; st[2] = sum;
+        const float out = __fmul_rn(short_conv(sum, h1, h2, h3, sconv_w + (row << 2)), N2_SCONV), hin = hidden_in[row];
+        if (replace_resid && stack_push_dst) stack_push_dst[row] = hin;
+        resid_out[row] = replace_resid ? out : __fadd_rn(hin, out);
+    }
+}
+extern "C" __global__ void n2_i8_oproj_sconv_resid_1tok(const uint4* o_pay, const uint16_t* o_sc, const float* o_rot, const uint16_t* o_eora_A,
+                                                        const float* o_eora_u, const float* sconv_w, float* sconv_st, const float* hidden_in,
+                                                        float* resid_out, float* stack_push_dst, int replace_resid) {
+    oproj_i8_sconv_resid(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, sconv_w, sconv_st, hidden_in, resid_out, stack_push_dst, replace_resid);
+}
+#endif
