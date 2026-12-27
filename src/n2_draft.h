@@ -8,34 +8,26 @@
 #include "json.h"
 #include "state_store.h"
 
-struct DraftHead {
-    static constexpr int H = 2304, MAX_STEPS = 7, WIN[3] = { 1024, 8192, 1024 };
-    static constexpr int DRAFT_VOCAB = 32768 + 58;
-    struct Mat { CUdeviceptr pay = 0, sc = 0, out = 0; int tiles = 0, pad = 0; };
-    struct Layer {
-        CUdeviceptr in_norm, post_norm, q_norm, k_norm, k_norm_ctx, k_ring, v_ring, own_k, own_v;
-        Mat q, k, v, kc, vc, o, gate, up, down;
-        int cap;
-    } L[3];
-    struct Out { float p; int id; };
-
-    GpuContext* gpu = nullptr;
+// The drafter's tensors. No kernel writes to them, so sessions on one context can share the owner's buffers and only copy these handles.
+struct DraftWeights {
+    static constexpr int H = 2304;
+    struct Packed { CUdeviceptr pay = 0, sc = 0; int tiles = 0; };
+    struct LayerWeights {
+        CUdeviceptr in_norm = 0, post_norm = 0, q_norm = 0, k_norm = 0, k_norm_ctx = 0;
+        Packed q, k, v, kc, vc, o, gate, up, down;
+    } W[3];
     CUdeviceptr tap_norm = 0, fuse_w = 0, fuse_out_norm = 0, step_bias = 0, gate_tgt = 0, gate_rec = 0, rec_norm = 0, norm_w = 0;
-    CUdeviceptr fused = 0, k_raw = 0, v_raw = 0, x = 0, h = 0, emb = 0, fin = 0, q_raw = 0, q = 0, part = 0, part_ml = 0;
-    CUdeviceptr o_in = 0, o_out = 0, g = 0, u = 0, dn = 0, x_norm = 0, x_rot = 0, logits = 0, top_part = 0, top = 0, d_args = 0;
-    CUfunction f_fuse, f_gemv, f_ctx, f_compose, f_norm, f_add_rmsnorm_r51, f_prep, f_attn, f_merge, f_swiglu, f_top1, f_top2;
-    GpuContext::Graph step_graph[2];
-    float* h_emb = nullptr;
-    Out* h_out = nullptr;
-    volatile int* h_args = nullptr;
-    int batch = 0;
-    uint64_t bytes = 0;
     uint64_t identity = 0;
 
-    // scratch: 11 * 1024 floats per token of a batch, only in use while a call of commit() or step() runs on the GPU
-    void load(GpuContext& g_, const std::string& path, int max_batch, int vocab, CUdeviceptr scratch) {
-        gpu = &g_; batch = max_batch; auto& cu = gpu->cu;
-        const uint64_t before = gpu->vram_allocated;
+    // VRAM that upload() takes. Every size is a multiple of the allocator's 256 bytes.
+    static constexpr uint64_t vram_bytes() {
+        auto mat = [](uint64_t rows, uint64_t cols) { return rows * cols / 2 + rows * (cols / 128) * 2; };
+        const uint64_t layer = 2 * H * 4 + 3 * 512 + mat(3072, H) + 4 * mat(1024, H) + mat(H, 3072) + 2 * mat(9216, H) + mat(H, 9216);
+        return 3 * layer + (4 + 16 + 4 + 5) * H * 4;
+    }
+
+    void upload(GpuContext& gpu, const std::string& path) {
+        auto& cu = gpu.cu;
         std::ifstream f(path, std::ios::binary);
         if (!f) throw std::runtime_error("cannot open drafter " + path);
         char magic[8] = {}; uint64_t n = 0;
@@ -59,37 +51,83 @@ struct DraftHead {
             hash.update(buf.data(), buf.size());
         };
         auto up = [&](const std::string& name, uint64_t want) {
-            read(name, want); CUdeviceptr d = gpu->alloc((size_t)want, name.c_str());
+            read(name, want); CUdeviceptr d = gpu.alloc((size_t)want, name.c_str());
             cu.check(cu.cuMemcpyHtoD_v2(d, buf.data(), (size_t)want), name.c_str()); return d;
         };
         auto up_rows = [&](std::initializer_list<const char*> names) {      // [n][2304] from separate vectors
-            CUdeviceptr d = gpu->alloc(names.size() * H * 4, "draft_rows"); size_t i = 0;
+            CUdeviceptr d = gpu.alloc(names.size() * H * 4, "draft_rows"); size_t i = 0;
             for (auto nm : names) { read(nm, H * 4); cu.check(cu.cuMemcpyHtoD_v2(d + (i++) * H * 4, buf.data(), H * 4), nm); }
             return d;
         };
-        auto mat = [&](const std::string& name, int rows, int cols, CUdeviceptr out) {
-            Mat r; r.pay = up(name + ".pay", (uint64_t)rows * cols / 2); r.sc = up(name + ".sc", (uint64_t)rows * (cols / 128) * 2);
-            r.out = out; r.tiles = rows / 32; return r;
+        auto mat = [&](const std::string& name, int rows, int cols) {
+            Packed r; r.pay = up(name + ".pay", (uint64_t)rows * cols / 2); r.sc = up(name + ".sc", (uint64_t)rows * (cols / 128) * 2);
+            r.tiles = rows / 32; return r;
         };
-        auto F = [&](size_t floats, const char* tag) { return gpu->alloc(floats * 4, tag); };
-        fused = scratch; k_raw = fused + (uint64_t)4 * batch * H * 4; v_raw = k_raw + (uint64_t)batch * 1024 * 4;
-        x = F(H, "d_x"); h = F(H, "d_h"); fin = F(H, "d_fin"); q_raw = F(3072, "d_qraw"); q = F(3072, "d_q");
-        part = F(24 * 8 * 128, "d_part"); part_ml = F(24 * 8 * 2, "d_ml"); o_in = F(3072, "d_oin"); o_out = F(H, "d_o");
-        g = F(9216, "d_g"); u = F(9216, "d_u"); dn = F(H, "d_dn"); x_norm = F(H, "d_xn"); x_rot = F(H, "d_xr");
-        logits = F(DRAFT_VOCAB, "d_logits"); top_part = F(192, "d_tp"); top = F(2, "d_top");
         tap_norm = up_rows({ "tap_norm.0", "tap_norm.1", "tap_norm.2", "tap_norm.3" });
         fuse_w = up("fuse_ch_weight", 16 * H * 4);
         fuse_out_norm = up_rows({ "E0.dflare_norm", "E1.dflare_norm", "E2.dflare_norm", "input_dflare_norm" });
         step_bias = up("step_bias", H * 4); gate_tgt = up("gate_tgt", H * 4); gate_rec = up("gate_rec", H * 4);
         rec_norm = up("rec_norm", H * 4); norm_w = up("norm.weight", H * 4);
         for (int i = 0; i < 3; ++i) {
-            const std::string e = "E" + std::to_string(i) + "."; Layer& l = L[i];
-            l.in_norm = up(e + "in_norm", H * 4); l.post_norm = up(e + "post_norm", H * 4);
-            l.q_norm = up(e + "q_norm", 512); l.k_norm = up(e + "k_norm", 512); l.k_norm_ctx = up(e + "k_norm_ctx", 512);
-            l.q = mat(e + "attn.q_proj", 3072, H, q_raw); l.k = mat(e + "attn.k_proj", 1024, H, k_raw); l.v = mat(e + "attn.v_proj", 1024, H, v_raw);
-            l.kc = mat(e + "attn.k_proj_ctx", 1024, H, k_raw); l.vc = mat(e + "attn.v_proj_ctx", 1024, H, v_raw);
-            l.o = mat(e + "attn.o_proj", H, 3072, o_out);
-            l.gate = mat(e + "mlp.gate_proj", 9216, H, g); l.up = mat(e + "mlp.up_proj", 9216, H, u); l.down = mat(e + "mlp.down_proj", H, 9216, dn);
+            const std::string e = "E" + std::to_string(i) + "."; LayerWeights& w = W[i];
+            w.in_norm = up(e + "in_norm", H * 4); w.post_norm = up(e + "post_norm", H * 4);
+            w.q_norm = up(e + "q_norm", 512); w.k_norm = up(e + "k_norm", 512); w.k_norm_ctx = up(e + "k_norm_ctx", 512);
+            w.q = mat(e + "attn.q_proj", 3072, H); w.k = mat(e + "attn.k_proj", 1024, H); w.v = mat(e + "attn.v_proj", 1024, H);
+            w.kc = mat(e + "attn.k_proj_ctx", 1024, H); w.vc = mat(e + "attn.v_proj_ctx", 1024, H);
+            w.o = mat(e + "attn.o_proj", H, 3072);
+            w.gate = mat(e + "mlp.gate_proj", 9216, H); w.up = mat(e + "mlp.up_proj", 9216, H); w.down = mat(e + "mlp.down_proj", H, 9216);
+        }
+        // Copies from pageable memory can return before they arrive, and no session's stream waits for the one they are on.
+        cu.check(cu.cuStreamSynchronize(nullptr), "draft weights");
+        identity = hash.finish();       // set once every tensor is in place
+    }
+};
+
+struct DraftHead : DraftWeights {
+    static constexpr int MAX_STEPS = 7, WIN[3] = { 1024, 8192, 1024 };
+    static constexpr int DRAFT_VOCAB = 32768 + 58;
+    // A matrix and where its product goes, as the kernel takes them.
+    struct Mat {
+        CUdeviceptr pay = 0, sc = 0, out = 0; int tiles = 0, pad = 0;
+        Mat() = default;
+        Mat(const Packed& m, CUdeviceptr to) : pay(m.pay), sc(m.sc), out(to), tiles(m.tiles) {}
+    };
+    struct Layer { CUdeviceptr k_ring, v_ring, own_k, own_v; int cap; } L[3];
+    struct Out { float p; int id; };
+
+    GpuContext* gpu = nullptr;
+    CUdeviceptr fused = 0, k_raw = 0, v_raw = 0, x = 0, h = 0, emb = 0, fin = 0, q_raw = 0, q = 0, part = 0, part_ml = 0;
+    CUdeviceptr o_in = 0, o_out = 0, g = 0, u = 0, dn = 0, x_norm = 0, x_rot = 0, logits = 0, top_part = 0, top = 0, d_args = 0;
+    CUfunction f_fuse, f_gemv, f_ctx, f_compose, f_norm, f_add_rmsnorm_r51, f_prep, f_attn, f_merge, f_swiglu, f_top1, f_top2;
+    GpuContext::Graph step_graph[2];
+    float* h_emb = nullptr;
+    Out* h_out = nullptr;
+    volatile int* h_args = nullptr;
+    int batch = 0;
+
+    // scratch: 11 * 1024 floats per token of a batch, only in use while a call of commit() or step() runs on the GPU
+    void load(GpuContext& g_, const std::string& path, int max_batch, CUdeviceptr scratch) {
+        upload(g_, path);
+        start(g_, max_batch, scratch);
+    }
+    // For another session on the owner's context. The owner has to outlive it.
+    void attach(GpuContext& g_, const DraftWeights& owner, int max_batch, CUdeviceptr scratch) {
+        if (!owner.identity) throw std::logic_error("the drafter to share is not loaded");
+        static_cast<DraftWeights&>(*this) = owner;
+        start(g_, max_batch, scratch);
+    }
+
+    // The session's own state, scratch and host buffers.
+    void start(GpuContext& g_, int max_batch, CUdeviceptr scratch) {
+        gpu = &g_; batch = max_batch;
+        auto F = [&](size_t floats, const char* tag) { return gpu->alloc(floats * 4, tag); };
+        fused = scratch; k_raw = fused + (uint64_t)4 * batch * H * 4; v_raw = k_raw + (uint64_t)batch * 1024 * 4;
+        x = F(H, "d_x"); h = F(H, "d_h"); fin = F(H, "d_fin"); q_raw = F(3072, "d_qraw"); q = F(3072, "d_q");
+        part = F(24 * 8 * 128, "d_part"); part_ml = F(24 * 8 * 2, "d_ml"); o_in = F(3072, "d_oin"); o_out = F(H, "d_o");
+        g = F(9216, "d_g"); u = F(9216, "d_u"); dn = F(H, "d_dn"); x_norm = F(H, "d_xn"); x_rot = F(H, "d_xr");
+        logits = F(DRAFT_VOCAB, "d_logits"); top_part = F(192, "d_tp"); top = F(2, "d_top");
+        for (int i = 0; i < 3; ++i) {
+            Layer& l = L[i];
             l.cap = WIN[i];
             l.k_ring = gpu->alloc((size_t)l.cap * 1024 * 2, "d_kring"); l.v_ring = gpu->alloc((size_t)l.cap * 1024 * 2, "d_vring");
             l.own_k = F((MAX_STEPS + 1) * 1024, "d_ok"); l.own_v = F((MAX_STEPS + 1) * 1024, "d_ov");
@@ -102,8 +140,6 @@ struct DraftHead {
         h_emb = (float*)hp; h_out = (Out*)(h_emb + H);
         h_args = (volatile int*)(h_emb + H + 8);
         d_args = emb + (uint64_t)(H + 8) * 4;
-        cu.check(cu.cuStreamSynchronize(gpu->stream), "draft load"); bytes = gpu->vram_allocated - before;
-        identity = hash.finish();
     }
 
     void run(CUfunction f, unsigned gx, unsigned gy, unsigned block, void** a) {
@@ -125,8 +161,8 @@ struct DraftHead {
         for (int i = 0; i < 3; ++i) {
             const int t = first_needed(pos, T, until, WIN[i]); int at = pos + t;
             if (t == T) continue;
-            gemv(L[i].kc, L[i].vc, Mat{}, fused + ((uint64_t)i * batch + t - t0) * H * 4, H, T - t);
-            void* s[] = { &k_raw, &v_raw, &L[i].k_norm_ctx, &L[i].k_ring, &L[i].v_ring, &L[i].cap, &at };
+            gemv({ W[i].kc, k_raw }, { W[i].vc, v_raw }, {}, fused + ((uint64_t)i * batch + t - t0) * H * 4, H, T - t);
+            void* s[] = { &k_raw, &v_raw, &W[i].k_norm_ctx, &L[i].k_ring, &L[i].v_ring, &L[i].cap, &at };
             run(f_ctx, 8, (unsigned)(T - t), 128, s);
         }
         gpu->cu.check(gpu->cu.cuMemcpyDtoDAsync_v2(fin, fused + ((uint64_t)3 * batch + T - 1 - t0) * H * 4, H * 4, gpu->stream), "draft fin");
@@ -143,18 +179,18 @@ struct DraftHead {
             { void* a[] = { &emb, &step_bias, gi ? &gate_rec : &gate_tgt, gi ? &x : &fin, gi ? &rec_norm : &null, &x }; run(f_compose, 1, 1, 256, a); }
             CUdeviceptr add = 0;
             for (int i = 0; i < 3; ++i) {
-                Layer& l = L[i];
-                { void* a[] = { &x, &add, &l.in_norm, &h }; run(f_norm, 1, 1, 256, a); }
-                gemv(l.q, l.k, l.v, h, H);
-                { void* a[] = { &q_raw, &k_raw, &v_raw, &l.q_norm, &l.k_norm, &q, &l.own_k, &l.own_v, &d_args }; run(f_prep, 40, 1, 128, a); }
+                Layer& l = L[i]; LayerWeights& w = W[i];
+                { void* a[] = { &x, &add, &w.in_norm, &h }; run(f_norm, 1, 1, 256, a); }
+                gemv({ w.q, q_raw }, { w.k, k_raw }, { w.v, v_raw }, h, H);
+                { void* a[] = { &q_raw, &k_raw, &v_raw, &w.q_norm, &w.k_norm, &q, &l.own_k, &l.own_v, &d_args }; run(f_prep, 40, 1, 128, a); }
                 int win = WIN[i], splits = win / 1024;
                 { void* a[] = { &q, &l.k_ring, &l.v_ring, &l.own_k, &l.own_v, &part, &part_ml, &l.cap, &win, &d_args }; run(f_attn, POLARIS ? 24 : 8, (unsigned)splits, n2_launch::DraftWarps * 32, a); }
                 { void* a[] = { &part, &part_ml, &o_in, &splits }; run(f_merge, 24, 1, 128, a); }
-                gemv(l.o, Mat{}, Mat{}, o_in, 3072);
-                { void* a[] = { &x, &o_out, &l.post_norm, &h }; run(f_norm, 1, 1, 256, a); }
-                gemv(l.gate, l.up, Mat{}, h, H);
+                gemv({ w.o, o_out }, {}, {}, o_in, 3072);
+                { void* a[] = { &x, &o_out, &w.post_norm, &h }; run(f_norm, 1, 1, 256, a); }
+                gemv({ w.gate, g }, { w.up, u }, {}, h, H);
                 { void* a[] = { &g, &u }; run(f_swiglu, 36, 1, 256, a); }
-                gemv(l.down, Mat{}, Mat{}, g, 9216);
+                gemv({ w.down, dn }, {}, {}, g, 9216);
                 add = dn;
             }
             { void* a[] = { &x, &add, &norm_w, &head_sg, &head_Q, &x_norm, &x_rot }; run(f_add_rmsnorm_r51, 1, 1, 256, a); }

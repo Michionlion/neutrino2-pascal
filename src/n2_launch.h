@@ -65,8 +65,16 @@ __device__
 #endif
 constexpr int q_rows(int tokens) { return !SplitQKV || (POLARIS && tokens >= 5) ? 2 : 1; }
 constexpr int ORows = SplitQKV ? 1 : 2;
-constexpr int ODecodeWarps = BLACKWELL ? 24 : 8;
+// Blackwell uses one warp per NF4 group for one or two tokens. For
+// larger batches, let each warp cover two groups to bound shared memory.
+#if defined(__CUDACC__) || defined(__HIP__)
+__device__
+#endif
+constexpr int o_warps(int tokens) { return BLACKWELL ? (tokens <= 2 ? 24 : 12) : 8; }
 constexpr int HeadTokens = POLARIS ? 4 : 8;
 constexpr int HeadTiles = POLARIS ? 4 : 8, HeadTiles8 = POLARIS ? 4 : 16;
 constexpr int DraftRows = POLARIS ? 1 : 2, DraftWarps = POLARIS ? 8 : 4;
+// Optional INT8 attention projections (--int8-passes), Pascal only. Q and O decode a weight once for 16 tokens, K and V for 13.
+// One token uses a warp per 384 columns. Enumerators, so that the other targets' modules stay the same.
+enum : int { I8Rows = 2, I8Tokens = 16, I8KVTokens = 13, I8DecodeWarps = 6 };
 }

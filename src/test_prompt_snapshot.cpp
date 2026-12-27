@@ -84,13 +84,17 @@ int main(int argc, char** argv) try {
               reused == (size_t)n && e.kv_tokens == prefix, "cancel did not stop at the system boundary");
         check(state(e, n) == saved, "restored convolutions, K/V or draft rings differ");
         run(other, n, b);
-        if (n == 17) {
+        if (n == 17 || n == 128) {
             e.reset_cache();
             int calls = 0;
             PrefixCache interrupted(e, 2, arena);
             check(interrupted.start(stopped, first, n, &reused, [&] { return ++calls <= 1; }) == e.CANCELLED &&
                   e.pos == length - 1, "cancel during the initial prefill");
-            check(interrupted.affinity({other, {}}, 0) == (size_t)n, "cancel lost the completed system checkpoint");
+            // A 17-token system prefix alone should leave the 68-token slot available for
+            // its original chat. A 128-token match out of 144 should attract the new chat.
+            // Both checkpoints must still work when the request actually lands here.
+            check(interrupted.affinity({first, {}}, 0) == (size_t)length - 1, "cancel lost affinity for the original request");
+            check(interrupted.affinity({other, {}}, 0) == (n == 17 ? 0u : 128u), "wrong affinity for a shared system prefix");
             TokenDecoder retry(e, 0, 1, 0, rng, ~0u);
             interrupted.start(retry, other, n, &reused);
             e.read_head(got.data());

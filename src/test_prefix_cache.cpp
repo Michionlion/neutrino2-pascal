@@ -1,5 +1,5 @@
 // Checks that reusing a prompt gives exactly the logits of reading all of it.
-// test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]]
+// test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]] [--int8-passes N]
 // Takes about 2 minutes on a GTX 1060 and writes ~3 GB to a temporary directory.
 #include "n2_prefix_cache.h"
 #include <fstream>
@@ -98,7 +98,9 @@ static void check_draft_rows(Neutrino2Engine& e, const Ids& long_prompt, const s
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]]\n"); return 2; }
+    const char* int8_arg = "0";
+    if (argc > 2 && std::string(argv[argc - 2]) == "--int8-passes") { int8_arg = argv[argc - 1]; argc -= 2; }
+    if (argc < 2) { fprintf(stderr, "usage: test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]] [--int8-passes N]\n"); return 2; }
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("n2_prefix_test_" + std::to_string(std::random_device{}()));
     try {
@@ -107,8 +109,10 @@ int main(int argc, char** argv) {
         const std::string drafter = argc > 4 ? argv[4] : "";
         Neutrino2Engine e;
         e.kv_vram_rows = argc > 3 ? atoi(argv[3]) : 0;
+        e.int8_passes = Neutrino2Engine::parse_int8_passes(int8_arg);
         if (!drafter.empty()) e.extra_reserve = Neutrino2Engine::draft_reserve(e.prefill_chunk);
         e.init(argv[1], 4096, kv, 0, 0, true);
+        if (e.int8_count()) printf("[int8] attention projections in the last %d of %d passes\n", e.int8_count(), e.NUM_PASSES);
         if (!drafter.empty()) e.load_drafter(drafter);
         const bool device = argc > 5 && std::string(argv[5]) == "--gpu-checkpoints";
         const auto arena = device ? e.gpu.alloc(3 * PrefixCache::checkpoint_bytes(e), "checkpoints") : 0;

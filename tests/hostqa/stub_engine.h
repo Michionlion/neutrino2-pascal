@@ -59,6 +59,9 @@ struct Neutrino2Engine {
     int max_seq = 0, kv_vram_rows = 0, pos = 0, last_start = 0, prefill_chunk = 1024, max_chunk = 1024, min_chunk = 16, chunk_cap = 1024, small_t = SMALL_T, picture_tokens = 0;
     size_t extra_reserve = 0, kv_bytes_total = 0, scratch_bytes_total = 0;
     bool use_cuda_graphs = true, draft_on = false;
+    int int8_passes = 0;        // built like Blackwell, which has none
+    static int parse_int8_passes(const std::string& n) { if (n != "0") throw std::runtime_error("--int8-passes needs the Pascal build"); return 0; }
+    static int int8_count() { return 0; }
     KvTail tail;
     struct { int cap = 0; } wide;
     size_t decode_graph_launches() const { return 0; }
@@ -71,8 +74,11 @@ struct Neutrino2Engine {
     image::Album* album = nullptr;
     std::vector<uint32_t> kv_tokens;
     uint64_t session_budget() const { return 1ull << 30; }
+    uint64_t attached_budget() const { return session_budget(); }
 
-    void init(const std::string&, int ctx, KvMode m, uint64_t, int, bool, int) {
+    void init(const std::string&, int ctx, KvMode m, uint64_t cap_mib, int, bool, int) {
+        fprintf(stderr, "STUB: GPU INIT\n");
+        if (cap_mib && cap_mib < 1024) throw std::runtime_error("STUB: OUT OF VRAM");
         stub::bind(gpu.cu);
         gpu.ctx = (void*)1; gpu.mod = (void*)1; gpu.info.name = "HOST STUB"; gpu.info.total_vram = 96ull << 30; gpu.info.free_vram = gpu.vram_cap_bytes = 90ull << 30;
         gpu.cu.cuStreamCreate(&gpu.stream, 1);
@@ -100,6 +106,11 @@ struct Neutrino2Engine {
         draft.fin = gpu.alloc(HIDDEN * 4);
         for (int cap : { 1024, 1024, 8192 }) { const auto k = gpu.alloc((size_t)cap * 2048), v = gpu.alloc((size_t)cap * 2048); draft.L.push_back({ cap, k, v }); }
         draft_on = true;
+    }
+    void attach_drafter(const Draft& owner) {
+        if (!owner.fin) throw std::logic_error("STUB: no owner drafter");
+        load_drafter({});  // Each session keeps its own input and rings.
+        draft.identity = owner.identity;
     }
     void load_vision(const std::string&, int n) { vision = std::make_unique<VisionEncoder>(); picture_tokens = n; }
     void warm_up(bool) { gpu.sealed = true; }
