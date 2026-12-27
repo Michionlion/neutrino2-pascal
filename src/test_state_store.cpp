@@ -114,6 +114,26 @@ int main(int argc, char** argv) {
     const std::string root = make_tmp_dir();
     const auto cleanup = [&]() { std::error_code ec; fs::remove_all(root, ec); };
 
+    {   // Two pictures in different requests have the same IDs but different full fingerprints.
+        const std::string d = root + "/labels";
+        const std::vector<uint32_t> ids = { 11, 12, 0x99202423, 0x99202424, 13 };
+        std::vector<StateStore::Section> a = {{ StateStore::LABEL, 2, 0, 0, 0x1920242300000001ULL }};
+        auto b = a;
+        b.front().hash++;
+        StateStore store(d, FP, 1 << 20);
+        auto e = store.save(ids, { {StateStore::ROWS, 5, 5}, a.front() }, [](size_t i, const StateStore::Put& put) {
+            check(i == 0, "labels have no payload");
+            put("12345", 5);
+        });
+        check(e && e->prefix().common({ids, b}) == 2, "stop before a picture whose IDs alias another image");
+        StateStore reopened(d, FP, 1 << 20);
+        auto shared = [&](const std::vector<StateStore::Section>& labels) {
+            auto rows = reopened.shared_rows(ids, labels);
+            return rows.empty() ? 0u : rows.back().index;
+        };
+        check(shared(a) == 5 && shared(b) == 2 && shared({}) == 2, "persisted rows require matching fingerprints");
+    }
+
     // 1. Round trip with odd section sizes and varied put() splits, plus reopen.
     {
         const std::string d = root + "/rt";

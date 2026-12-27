@@ -387,6 +387,7 @@ int main(int argc, char** argv) {
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
         eng.prefill_chunk = prefill_chunk; eng.max_chunk = max_chunk;
+        if (!vision_path.empty()) eng.min_chunk = 64;    // the encoder borrows chunk scratch
         eng.kv_vram_rows = kv_vram_rows;
         if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();

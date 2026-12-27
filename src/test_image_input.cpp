@@ -110,6 +110,8 @@ static void albums() {
     check(a.add(png).first_id == first && a.pictures.size() == 2, "the same picture twice is kept once");
     check(b.add(png).first_id == first && b.add(jpeg).first_id == second, "the same IDs in another request");
     check(a.add(small).first_id != first, "another size has other IDs");
+    const auto other = image::Picture::from_url(url(PNG), 1024, 123);
+    check(other.digest != png.digest && image::Album{}.add(other).first_id != first, "another encoder has other IDs");
     check(first >= image::FIRST_ID && a.of(first + 3).digest == png.digest && a.of(second).digest == jpeg.digest, "found by ID");
     try { a.of(first + 4); check(false, "an unknown ID"); } catch (const std::logic_error&) {}
     image::Album c;     // two whose IDs would overlap

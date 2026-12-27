@@ -58,6 +58,7 @@ struct ReadHooks {
     std::vector<size_t> marks;                  // positions to stop at on the way (0 = none), and what to do there
     std::function<void(size_t)> at_mark;
     std::function<void(size_t, double)> progress;   // position, seconds spent on this chunk (excluding the hooks)
+    size_t pictures_checked = 0;                // prefix whose picture digests were matched by PrefixCache
 };
 
 struct Neutrino2Engine {
@@ -145,6 +146,7 @@ struct Neutrino2Engine {
     // buffers (~0.2 MiB per token and 15-35 MiB for the attention) and halves it while they would push MoE layers
     // out of VRAM. Lowering it after init() is fine.
     int prefill_chunk = 512;
+    int min_chunk = 16;      // floor when trading chunk scratch for resident weights
     int chunk_cap = 0;       // chunk buffers allocated at init for this many tokens
     struct ChunkBufs {
         CUdeviceptr taps = 0, prelude_h = 0, bank0 = 0, hidden = 0, stack = 0, msgs = 0, mg_g = 0, eora_u = 0, n_segs = 0, seg_info = 0;
@@ -483,7 +485,8 @@ struct Neutrino2Engine {
         if (gpu.vram_cap_bytes > 0 && prefill_chunk > 1) {
             const uint64_t fixed = weight_bytes + estimate_kv_and_scratch_bytes(max_seq, kv_mode, kv_vram_rows) + extra_reserve;
             const int asked = prefill_chunk;
-            while (prefill_chunk > 16 && fixed + chunk_scratch_bytes(prefill_chunk) > gpu.vram_cap_bytes) prefill_chunk /= 2;
+            while (prefill_chunk > min_chunk && fixed + chunk_scratch_bytes(prefill_chunk) > gpu.vram_cap_bytes)
+                prefill_chunk = std::max(min_chunk, prefill_chunk / 2);
             if (prefill_chunk != asked && !quiet)
                 printf("[engine] Prefill chunk %d -> %d tokens to keep the weights in VRAM\n", asked, prefill_chunk);
             if (extra_reserve) extra_reserve = std::max(extra_reserve, draft_reserve(prefill_chunk));       // small chunks have less room for it
@@ -1215,7 +1218,9 @@ struct Neutrino2Engine {
     // Run 1 token through all 48 passes (uses CUDA Graph automatically when available!)
     uint32_t forward_1tok(uint32_t tok_id, bool compute_head, float* out_logits_cpu = nullptr, bool sync_head = true) {
         if (pos >= max_seq) throw std::runtime_error("Context length exceeded max_seq.");
-        if (tail.on() && pos >= tail.vram_rows) return forward_chunk(&tok_id, 1, compute_head, out_logits_cpu);
+        // Tokenwise prefill can also encounter an image. Only the chunk path loads its embedding.
+        if (tok_id >= image::FIRST_ID || (tail.on() && pos >= tail.vram_rows))
+            return forward_chunk(&tok_id, 1, compute_head, out_logits_cpu);
         auto& cu = gpu.cu;
         CUstream st = gpu.stream;
         const float eps = 1e-6f;
@@ -1270,8 +1275,12 @@ struct Neutrino2Engine {
                      const ReadHooks& hooks = {}) {
         if (tokens.empty()) return 0;
         size_t start_idx = 0;
+        // Picture IDs are local to an album. A direct caller without the
+        // prefix cache has no proof that equal IDs mean equal embeddings.
         if (reuse_prefix && !kv_tokens.empty() && tokens.size() > kv_tokens.size() &&
-            memcmp(tokens.data(), kv_tokens.data(), kv_tokens.size() * sizeof(uint32_t)) == 0) {
+            memcmp(tokens.data(), kv_tokens.data(), kv_tokens.size() * sizeof(uint32_t)) == 0 &&
+            (hooks.pictures_checked >= kv_tokens.size() ||
+             std::none_of(kv_tokens.begin(), kv_tokens.end(), [](uint32_t t) { return t >= image::FIRST_ID; }))) {
             start_idx = kv_tokens.size();
         } else {
             reset_cache();

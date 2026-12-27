@@ -22,6 +22,11 @@ int main(int argc, char** argv) {
         e.init(argv[1], 4096, kv, 0, 0, true);
         if (!drafter.empty()) e.load_drafter(drafter);
         e.warm_up();
+        // The text embedding table maps out-of-vocabulary IDs to token zero.
+        // A picture without an album must instead fail, even in tokenwise prefill.
+        bool rejected = false;
+        try { e.forward_1tok(image::FIRST_ID, false); } catch (const std::logic_error&) { rejected = true; }
+        check(rejected && e.kv_tokens.empty() && e.pos == 0, "one picture token cannot silently become text");
         size_t free0 = 0, free1 = 0, total = 0;
         e.gpu.cu.cuMemGetInfo_v2(&free0, &total);
 
@@ -31,6 +36,17 @@ int main(int argc, char** argv) {
         auto cat = [](Ids a, const Ids& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
         const Ids sys = text(1100), chat1 = cat(sys, text(300)), chat2 = cat(sys, text(120));
         const Ids chat1b = cat(chat1, text(200)), other = text(1200);
+
+        // An ID by itself says nothing about the picture in a new request.
+        // Stop before reading embeddings so the test needs no vision model.
+        {
+            ReadHooks stop;
+            stop.keep_going = [] { return false; };
+            size_t reused = 1;
+            e.resume({1000, image::FIRST_ID});
+            e.prefill({1000, image::FIRST_ID, 1001}, nullptr, true, &reused, stop);
+            check(!reused && e.kv_tokens.empty(), "direct prefill rejects unverified picture IDs");
+        }
 
         std::map<const Ids*, std::vector<float>> fresh;
         for (const Ids* p : { &chat1, &chat1b, &chat2 }) { fresh[p].resize(e.VOCAB); e.prefill(*p, fresh[p].data()); }
