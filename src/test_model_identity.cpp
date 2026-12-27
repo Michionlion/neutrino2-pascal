@@ -11,15 +11,16 @@ static int failed = 0;
 static void check(bool ok, const std::string& what) { printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str()); if (!ok) ++failed; }
 
 struct FakeGpu : GpuContext {
+    static inline uint64_t uploaded = 0, uploads_done = 0;     // bytes handed over, and those sure to have arrived
+    static inline bool lost = false;
     FakeGpu() {
-        static CUdeviceptr next;
-        next = 4096;
+        static CUdeviceptr next = 4096;
         cu.cuMemAlloc_v2 = [](CUdeviceptr* p, size_t n) { *p = next; next += n; return 0; };
         cu.cuMemHostAlloc = [](void** p, size_t n, unsigned) { *p = calloc(1, n); return 0; };
         cu.cuMemHostGetDevicePointer_v2 = [](CUdeviceptr* d, void* p, unsigned) { *d = (CUdeviceptr)p; return 0; };
-        cu.cuMemcpyHtoD_v2 = [](CUdeviceptr, const void*, size_t) { return 0; };
+        cu.cuMemcpyHtoD_v2 = [](CUdeviceptr, const void*, size_t n) { uploaded += n; return 0; };
         cu.cuModuleGetFunction = [](CUfunction*, CUmodule, const char*) { return 0; };
-        cu.cuStreamSynchronize = [](CUstream) { return 0; };
+        cu.cuStreamSynchronize = [](CUstream s) { if (lost) return 719; if (!s) uploads_done = uploaded; return 0; };
     }
     ~FakeGpu() { for (auto& h : host_allocs) free(h.host); }     // no context, so the base class frees nothing
 };
@@ -75,6 +76,26 @@ template <class Load> static void covers(Model& m, const char* magic, const std:
     check(load(m.path) != first, what + ": the manifest counts");
 }
 
+// The session that loads the weights reads them on its own stream, which waits for no upload.
+template <class Weights, class Load> static void arrives(const std::string& what, Load load) {
+    {
+        FakeGpu gpu;
+        gpu.stream = &gpu;      // null is the stream that synchronous copies use
+        Weights w;
+        const uint64_t before = FakeGpu::uploaded;
+        load(w, gpu);
+        check(w.identity && FakeGpu::uploaded > before && FakeGpu::uploads_done == FakeGpu::uploaded, what + ": every upload has arrived when loading returns");
+    }
+    FakeGpu gpu;
+    gpu.stream = &gpu;
+    Weights w;
+    bool failed_load = false;
+    FakeGpu::lost = true;
+    try { load(w, gpu); } catch (const std::runtime_error&) { failed_load = true; }
+    FakeGpu::lost = false;
+    check(failed_load && !w.identity, what + ": no identity unless the uploads arrived");
+}
+
 int main() {
     const fs::path dir = fs::temp_directory_path() / ("n2_identity_test_" + std::to_string(std::random_device{}()));
     fs::create_directories(dir);
@@ -106,6 +127,7 @@ int main() {
             const uint64_t all = load(m.path);
             int spilled = 0;
             check(load(m.path, used - 8 * 256, &spilled) == all && spilled == 4, "model: experts in RAM do not matter");
+            arrives<Neutrino2Weights>("model", [&](Neutrino2Weights& w, FakeGpu& gpu) { w.load(m.path.string(), gpu, 0, true); });
             covers(m, "FV51MAC1", "model", [&](const fs::path& p) { return load(p); });
         }
         {
@@ -123,10 +145,36 @@ int main() {
                 mat(e + "mlp.gate_proj", 9216, H); mat(e + "mlp.up_proj", 9216, H); mat(e + "mlp.down_proj", H, 9216);
             }
             m.write("FEAG3M01");
+            arrives<DraftWeights>("drafter", [&](DraftWeights& w, FakeGpu& gpu) { w.upload(gpu, m.path.string()); });
+            {
+                FakeGpu gpu, second;
+                gpu.stream = &gpu; second.stream = &second;
+                DraftHead owner, d;
+                bool refused = false;
+                try { d.attach(second, owner, 512, 4096); } catch (const std::logic_error&) { refused = true; }
+                check(refused && second.allocs.empty(), "drafter: sharing needs a loaded owner");
+                const uint64_t before = FakeGpu::uploaded;
+                owner.load(gpu, m.path.string(), 512, 4096);
+                const uint64_t bytes = FakeGpu::uploaded - before;
+                d.attach(second, owner, 512, 8192);
+                check(bytes == DraftWeights::vram_bytes() && FakeGpu::uploaded == before + bytes &&
+                      gpu.vram_allocated - second.vram_allocated == bytes, "drafter: an attached session saves exactly the weights");
+                check(d.identity == owner.identity && d.tap_norm == owner.tap_norm && d.W[2].down.pay == owner.W[2].down.pay, "drafter: attached weights");
+                auto own = [](const DraftHead& a) {
+                    std::set<CUdeviceptr> s{ a.fused, a.k_raw, a.v_raw, a.x, a.h, a.emb, a.fin, a.q_raw, a.q, a.part, a.part_ml, a.o_in, a.o_out, a.g, a.u,
+                                             a.dn, a.x_norm, a.x_rot, a.logits, a.top_part, a.top, a.d_args, (CUdeviceptr)a.h_emb, (CUdeviceptr)a.h_out };
+                    for (const auto& l : a.L) s.insert({ l.k_ring, l.v_ring, l.own_k, l.own_v });
+                    return s;
+                };
+                auto both = own(owner);
+                const size_t each = both.size();
+                both.merge(own(d));
+                check(both.size() == 2 * each && !both.count(0), "drafter: state, scratch and host buffers are each session's own");
+            }
             covers(m, "FEAG3M01", "drafter", [](const fs::path& p) {
                 FakeGpu gpu;
                 DraftHead d;
-                d.load(gpu, p.string(), 512, 0, 4096);
+                d.load(gpu, p.string(), 512, 4096);
                 return d.identity;
             });
         }

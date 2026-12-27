@@ -68,7 +68,7 @@ struct VisionEncoder {
             need(layer(l, "mlp.c_proj.weight"), { WIDTH, MLP }); need(layer(l, "mlp.c_proj.bias"), { WIDTH });
             need(layer(l, "ls_1.gamma"), { WIDTH }); need(layer(l, "ls_2.gamma"), { WIDTH });
         }
-        const CUmodule mod = gpu.open_module(g_n2_vision_sm61_cubin, g_n2_vision_sm61_cubin_len, g_n2_vision_compute61_ptx, g_n2_vision_compute61_ptx_len);
+        const CUmodule mod = gpu.open_module(g_n2_vision_native, g_n2_vision_native_len, g_n2_vision_ptx, g_n2_vision_ptx_len);
         fn_linear = gpu.get_fn("n2v_linear", mod);
         fn_norm = gpu.get_fn("n2v_norm", mod);
         fn_rope = gpu.get_fn("n2v_rope", mod);

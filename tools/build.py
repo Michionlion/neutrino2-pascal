@@ -85,6 +85,7 @@ def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin
         b"--fmad=false",    # a * b + c stays two roundings unless written as __fmaf_rn: kernels for 1 and for many tokens must round alike
         b"-lineinfo",
         f"-I{cuda_inc}".encode(),
+        f"-I{cu_path.parent}".encode(),
     ]
     opts = (ctypes.c_char_p * len(opts_list))(*opts_list)
     rc = nvrtc.nvrtcCompileProgram(prog, len(opts_list), opts)
@@ -144,8 +145,8 @@ def emit_embedded_header(out_h: pathlib.Path, out_cpp: pathlib.Path, modules: di
     """modules: name -> (cubin, ptx)"""
     blobs = {}
     for name, (cubin, ptx) in modules.items():
-        blobs[f"g_{name}_sm61_cubin"] = cubin
-        blobs[f"g_{name}_compute61_ptx"] = ptx
+        blobs[f"g_{name}_native"] = cubin
+        blobs[f"g_{name}_ptx"] = ptx
     h_txt = "#pragma once\n#include <cstddef>\n\n" + "".join(
         f"extern const unsigned char {n}[];\nextern const size_t {n}_len;\n" for n in blobs)
     out_h.write_text(h_txt, encoding="utf-8")

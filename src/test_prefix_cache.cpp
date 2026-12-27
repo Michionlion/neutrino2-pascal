@@ -1,5 +1,5 @@
 // Checks that reusing a prompt gives exactly the logits of reading all of it.
-// test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER]]]
+// test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]]
 // Takes about 2 minutes on a GTX 1060 and writes ~3 GB to a temporary directory.
 #include "n2_prefix_cache.h"
 #include <fstream>
@@ -10,7 +10,7 @@ static void check(bool ok, const std::string& what) { printf("%s %s\n", ok ? "ok
 
 // A read stopped before the first short draft window expires can become
 // the prefix of a much shorter prompt. Target logits cannot detect stale draft rows.
-static void check_draft_rows(Neutrino2Engine& e, const Ids& long_prompt, const std::filesystem::path& dir) {
+static void check_draft_rows(Neutrino2Engine& e, const Ids& long_prompt, const std::filesystem::path& dir, CUdeviceptr arena) {
     // Stay strictly below the allocation, so offload cannot borrow wider staging buffers.
     int cut = 128;
     while (cut >= e.chunk_cap) cut /= 2;
@@ -72,7 +72,7 @@ static void check_draft_rows(Neutrino2Engine& e, const Ids& long_prompt, const s
     // checkpoint and the earlier state in its file must own their draft rows.
     e.reset_cache();
     {
-        PrefixCache c(e, 1);
+        PrefixCache c(e, 1, arena);
         TokenDecoder d(e, 0, 1, 0, rng, ~0u);
         c.start(d, shorter, 0, nullptr);
         poison();
@@ -98,7 +98,7 @@ static void check_draft_rows(Neutrino2Engine& e, const Ids& long_prompt, const s
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER]]]\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]]\n"); return 2; }
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("n2_prefix_test_" + std::to_string(std::random_device{}()));
     try {
@@ -110,7 +110,17 @@ int main(int argc, char** argv) {
         if (!drafter.empty()) e.extra_reserve = Neutrino2Engine::draft_reserve(e.prefill_chunk);
         e.init(argv[1], 4096, kv, 0, 0, true);
         if (!drafter.empty()) e.load_drafter(drafter);
+        const bool device = argc > 5 && std::string(argv[5]) == "--gpu-checkpoints";
+        const auto arena = device ? e.gpu.alloc(3 * PrefixCache::checkpoint_bytes(e), "checkpoints") : 0;
         e.warm_up();
+        if (e.draft_on && e.use_cuda_graphs && e.gpu.cu.has_graphs) {
+            // A failed capture is also final. Either way, no first attempt in a request.
+            for (const auto& slot : e.draft.step_graph) check(slot.owner != nullptr, "draft step warmed");
+            if (e.use_single_token(0)) check(e.graph_spec[1].owner != nullptr, "single-token verification warmed");
+            if (kv != KV_FP16) for (int n = 2; n <= std::min(e.SMALL_T, e.tail.vram_rows); ++n)
+                check(e.graph_spec[n].owner != nullptr, "verification warmed for width " + std::to_string(n));
+            check(!e.spec_pick && e.spec_buf.row == -1, "verification state reset");
+        }
         // The text embedding table maps out-of-vocabulary IDs to token zero.
         // A picture without an album must instead fail, even in tokenwise prefill.
         bool rejected = false;
@@ -137,11 +147,12 @@ int main(int argc, char** argv) {
             check(!reused && e.kv_tokens.empty(), "direct prefill rejects unverified picture IDs");
         }
 
-        if (e.draft_on) check_draft_rows(e, chat1b, dir / "draft");
+        if (e.draft_on) check_draft_rows(e, chat1b, dir / "draft", arena);
         std::map<const Ids*, std::vector<float>> fresh;
         for (const Ids* p : { &chat1, &chat1b, &chat2 }) { fresh[p].resize(e.VOCAB); e.prefill(*p, fresh[p].data()); }
 
-        auto cache = std::make_unique<PrefixCache>(e, 3);
+        auto cache = std::make_unique<PrefixCache>(e, 3, arena);
+        check(bool(cache->points[0].device) == device, "checkpoint storage");
         const uint32_t none = ~0u;
         // Reads p through the cache; `want` tokens should come from it. Then generates n tokens.
         auto run = [&](const Ids& p, size_t want, const std::string& what, int n = 0) {
@@ -171,19 +182,20 @@ int main(int argc, char** argv) {
         e.reset_cache();
         run(chat1, 0, "first prompt", 40);
         check(cache->store->entries.size() == 1, "the system message is in a file");
+        const auto system_bytes = cache->store->total_bytes();
         run(other, 0, "an unrelated prompt", 5);
         check(cache->store->entries.size() == 3, "so is the first chat, and the other system message");
         run(chat1b, chat1.size() - 1, "back to the first chat", 40);
         cache->save_live();
         check(cache->store->entries.size() == 3, "saving it again replaces its older file");
         e.reset_cache();
-        cache = std::make_unique<PrefixCache>(e, 3);
+        cache = std::make_unique<PrefixCache>(e, 3, arena);
         cache->open(dir.string(), 4ull << 30);
         run(chat2, sys.size(), "after a restart: a new chat", 5);
         run(chat1b, chat1b.size() - 1, "after a restart: the first chat");
 
         // Room for the system messages and one chat, but not for the one that is left as well.
-        cache->open(dir.string(), 800'000'000);
+        cache->open(dir.string(), cache->store->total_bytes() + system_bytes);
         cache->min_save = 150;
         const Ids more = text(1400);
         run(more, 0, "a third system message", 5);
@@ -279,6 +291,13 @@ int main(int argc, char** argv) {
         restart();
         Ids edited = short_prompt;
         ++edited.back();
+        const std::vector<StateStore::Section> labels, other_picture = {{ StateStore::LABEL, 5, 0, 0, 123 }};
+        const StateStore::Prefix incoming{ short_prompt, labels };
+        check(cache->affinity(incoming, key) == short_prompt.size() &&
+              cache->affinity(incoming, key + 1) < short_prompt.size() &&
+              cache->affinity({ edited, labels }, key) < short_prompt.size() &&
+              cache->affinity({ short_prompt, other_picture }, key) < short_prompt.size(),
+              "only matching messages, pictures and reply parameters get full affinity");
         TokenDecoder edit(e, 0.85f, 0.95f, 64, rng, none);
         cache->start(edit, edited, 0, &reused, {}, key);
         check(!reused && !edit.pending() && !cache->store->entries.empty() && cache->store->entries[0]->unfinished(),
@@ -301,6 +320,7 @@ int main(int argc, char** argv) {
         }
         check(got == expected && chosen == expected && rng == expected_rng && resumed.recent == baseline.recent,
               "tokens, rule transitions, RNG and repetition history match the uninterrupted run");
+        check(cache->affinity(incoming, key) < short_prompt.size(), "a consumed reply loses full affinity");
         restart();
         TokenDecoder retry(e, 0.85f, 0.95f, 64, rng, none);
         cur = cache->start(retry, short_prompt, 0, &reused, {}, key);
@@ -320,6 +340,7 @@ int main(int argc, char** argv) {
         cur = cache->start(cancelled, short_prompt, 0, &reused, {}, key);
         check(pending && !reused && !cancelled.pending(), "a client disconnect leaves no reply to resume");
         cache->finish(cancelled, cur, true);
+        check(cache->affinity(incoming, key) == short_prompt.size(), "a new reply is eligible before reopening the store");
         std::string damaged_path;
         for (const auto& file : cache->store->entries) if (file->unfinished()) {
             const auto* meta = file->find(PrefixCache::REPLY, (uint32_t)short_prompt.size());
@@ -331,6 +352,10 @@ int main(int argc, char** argv) {
             io.seekp(off); io.put(digit == '1' ? '2' : '1');
         }
         restart();
+        check(cache->affinity(incoming, key) < short_prompt.size(), "damaged metadata cannot win a slot on restart");
+        // Simulate a reply damaged after startup, when the in-memory hint still matches.
+        for (const auto& file : cache->store->entries) if (file->unfinished()) file->reply_key = key;
+        check(cache->affinity(incoming, key) == short_prompt.size(), "stale hint selects the slot");
         TokenDecoder damaged(e, 0.85f, 0.95f, 64, rng, none);
         cache->start(damaged, short_prompt, 0, &reused, {}, key);
         check(!damaged_path.empty() && !reused && !damaged.pending() && !fs::exists(damaged_path), "a damaged sampler state is discarded");

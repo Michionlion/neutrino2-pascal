@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
 #endif
         KvMode kv = KV_FP16;
         int ctx = 4096;
-        uint64_t cap_mib = 5350;
+        uint64_t cap_mib = POLARIS || BLACKWELL ? 0 : 5350;
         int n_steps = 8;
         bool do_profile = false;
         bool compare = false, no_graph = false, have_ids = false;

@@ -1,9 +1,10 @@
 // Kernels of the picture encoder (see n2_vision.h). Activations are FP32, weights BF16 as in the file.
+#include "n2_launch.h"
 typedef unsigned short bf16;
 #define DEV __device__ __forceinline__
 
 DEV float f32(unsigned x) { return __uint_as_float(x << 16); }
-DEV float warp_sum(float v) {
+DEV float warp_sum_all(float v) {
     for (int o = 16; o; o >>= 1) v = v + __shfl_xor_sync(~0u, v, o);
     return v;
 }
@@ -66,13 +67,13 @@ DEV void linear(const float* __restrict__ X, const bf16* __restrict__ W, const b
         }
     }
 }
-extern "C" __global__ void __launch_bounds__(256) n2v_linear(const float* X, const bf16* W, const bf16* bias, const bf16* gamma, float* out,
+extern "C" __global__ void N2_LAUNCH_BOUNDS(256) n2v_linear(const float* X, const bf16* W, const bf16* bias, const bf16* gamma, float* out,
                                                               int M, int N, int K, int ldo, int gelu, int add) {
     linear<8, 4, 64, 128, 32>(X, W, bias, gamma, out, M, N, K, ldo, gelu, add);
 }
 
 // Layer norm of rows of 1,024 values, one block per row. out may be x.
-extern "C" __global__ void __launch_bounds__(256) n2v_norm(const float* x, const bf16* w, const bf16* b, float* out) {
+extern "C" __global__ void N2_LAUNCH_BOUNDS(256) n2v_norm(const float* x, const bf16* w, const bf16* b, float* out) {
     __shared__ float part[8];
     const int tid = threadIdx.x;
     const size_t row = (size_t)blockIdx.x * 1024;
@@ -80,7 +81,7 @@ extern "C" __global__ void __launch_bounds__(256) n2v_norm(const float* x, const
 #pragma unroll
     for (int i = 0; i < 4; ++i) v[i] = x[row + tid + i * 256];
     auto total = [&](float s) {
-        s = warp_sum(s);
+        s = warp_sum_all(s);
         __syncthreads();
         if (tid % 32 == 0) part[tid / 32] = s;
         __syncthreads();
@@ -100,7 +101,7 @@ extern "C" __global__ void __launch_bounds__(256) n2v_norm(const float* x, const
 
 // Turn the 512 pairs of each row by the patch's place: at[row] = x | y << 16, turn[place][f] = (cos, sin). The first half of a head's 32 pairs
 // follows x, the second y.
-extern "C" __global__ void __launch_bounds__(256) n2v_rope(float2* v, const unsigned* at, const float2* turn) {
+extern "C" __global__ void N2_LAUNCH_BOUNDS(256) n2v_rope(float2* v, const unsigned* at, const float2* turn) {
     const unsigned p = at[blockIdx.x];
 #pragma unroll
     for (int i = threadIdx.x; i < 512; i += 256) {
@@ -114,7 +115,7 @@ extern "C" __global__ void __launch_bounds__(256) n2v_rope(float2* v, const unsi
 
 // Attention of T queries over all S keys, every head (64 of the 1,024 values of a row) on its own. A block has one head and 64 queries, and reads
 // 32 keys at a time. The softmax is kept relative to the largest score so far.
-extern "C" __global__ void __launch_bounds__(128, 3) n2v_attention(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
+extern "C" __global__ void N2_LAUNCH_BOUNDS(128, 3) n2v_attention(const float* __restrict__ Q, const float* __restrict__ K, const float* __restrict__ V,
                                                                  float* __restrict__ out, int T, int S) {
     constexpr int D = 64, NQ = 64, NK = 32;
     __shared__ float qs[D * (NQ + 1)];      // [dim, query]

@@ -88,11 +88,11 @@ static void print_help() {
         "  --download             Download neutrino-2-mac.weights (4.51 GiB) and exit\n"
         "  --encode \"<text>\"      Encode text with tokenizer and print token IDs\n\n"
         "Hardware & Memory Options:\n"
-        "  --kv <fp16|q8|q8q4|q4> KV cache precision (default: q8 = 16K ctx in 4.95 GiB!)\n"
+        "  --kv <fp16|q8|q8q4|q4> KV cache precision (default: q8)\n"
         "                         q8q4 = q8 for the sliding-window layers, q4 for the global ones: long\n"
         "                         contexts at nearly q4 size, with far less drift\n"
         "                         q4 supports 32K ctx in 4.97 GiB; fp16 for <=4K-8K\n"
-        "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4, 4096 for fp16)\n"
+        "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4/q8q4, 4096 for fp16)\n"
         "  --kv-vram-ctx <N>      Keep the long-range KV cache of the first N tokens in VRAM and stream the rest from RAM\n"
         "                         (default: as many as fit; 0 = all). Shorter contexts run at full speed.\n"
         "  --draft <path>         Speculative decoding with Neutrino-2-Draft (neutrino-2-draft-mac-v4.weights).\n"
@@ -471,19 +471,19 @@ int main(int argc, char** argv) {
         Neutrino2Engine eng;
         eng.use_cuda_graphs = !no_graph;
         eng.prefill_chunk = prefill_chunk; eng.max_chunk = max_chunk;
-        if (!vision_path.empty()) eng.min_chunk = 64;    // the encoder borrows chunk scratch
+        if (!vision_path.empty()) eng.min_chunk = eng.min_vision_chunk(image_tokens);    // the encoder borrows chunk scratch
         eng.kv_vram_rows = kv_vram_rows;
         if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, CUDA Graphs %s)\n",
+        printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, GPU Graphs %s)\n",
                load_s, eng.gpu.vram_peak / 1048576.0,
-               (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "ON" : "OFF");
+               (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "available" : "disabled");
 
         if (!draft_path.empty()) eng.load_drafter(draft_path);
         if (!vision_path.empty()) eng.load_vision(vision_path, image_tokens);
-        eng.warm_up();
+        eng.warm_up(mode == "bench");
         size_t free_vram = 0, total_vram = 0;
         eng.gpu.cu.check(eng.gpu.cu.cuMemGetInfo_v2(&free_vram, &total_vram), "cuMemGetInfo");
         printf("[startup] Warmed up. Memory use is final: %.0f MiB of VRAM (%.0f MiB left free), %.0f MiB of pinned RAM\n",

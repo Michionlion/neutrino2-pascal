@@ -1,4 +1,5 @@
 #pragma once
+#include "n2_launch.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -32,6 +33,7 @@ typedef uint64_t CUdeviceptr;
 
 enum {
     CUDA_SUCCESS = 0,
+    CUDA_ERROR_NOT_READY = 600,
     CU_STREAM_CAPTURE_MODE_GLOBAL = 0,
     CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1,
     CU_STREAM_CAPTURE_MODE_RELAXED = 2,
@@ -235,12 +237,17 @@ struct GpuInfo {
     size_t total_vram = 0;
     size_t free_vram = 0;
     double est_bw_gbs = 0.0;
+
+    std::string arch() const {
+        return "sm_" + std::to_string(cc_major) + std::to_string(cc_minor);
+    }
 };
 
 struct GpuContext {
     CudaDriver cu;
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
+    bool owns_context = true;
     CUstream stream = nullptr;
     CUmodule mod = nullptr;                 // the model\'s kernels
     std::vector<CUmodule> modules;
@@ -298,16 +305,34 @@ struct GpuContext {
         }
     }
 
-    void load_module(const unsigned char* cubin, size_t cubin_sz, const unsigned char* ptx, size_t ptx_sz) {
-        mod = open_module(cubin, cubin_sz, ptx, ptx_sz);
+    // Borrow the owner's context and model module. Streams, graphs, temporary
+    // modules (e.g. vision) and allocations belong to this session alone.
+    void attach(const GpuContext& owner, uint64_t budget) {
+        if (ctx || !owner.ctx || !owner.mod || !budget) throw std::logic_error("invalid session attachment");
+        cu = owner.cu;
+        dev = owner.dev;
+        info = owner.info;
+        owns_context = false;
+        ctx = owner.ctx;
+        mod = owner.mod;
+        vram_cap_bytes = budget;
+        CUstream s = nullptr;
+        cu.check(cu.cuStreamCreate(&s, CU_STREAM_NON_BLOCKING), "slot stream");
+        stream = s;
     }
 
-    CUmodule open_module(const unsigned char* cubin, size_t cubin_sz, const unsigned char* ptx, size_t ptx_sz) {
+    void load_module(const unsigned char* native, size_t native_sz, const unsigned char* ptx, size_t ptx_sz) {
+        mod = open_module(native, native_sz, ptx, ptx_sz);
+    }
+
+    CUmodule open_module(const unsigned char* native, size_t native_sz, const unsigned char* ptx, size_t ptx_sz) {
         CUmodule m = nullptr;
-        // On Pascal sm_61 (GTX 1060 / 1070 / 1080 / Titan X), load native CUBIN directly (0 ms JIT!)
-        // On newer GPUs (sm_70..sm_120, e.g., RTX 4070 Ti), JIT from embedded compute_61 PTX!
-        if (info.cc_major == 6 && info.cc_minor == 1 && cubin && cubin_sz > 0) {
-            CUresult rc = cu.cuModuleLoadData(&m, cubin);
+        // Use the native module on the selected target. Keep PTX for newer devices.
+        const int cc = 10 * info.cc_major + info.cc_minor;
+        if (BLACKWELL && cc < 120)
+            throw std::runtime_error("Blackwell build requires sm_120 or newer. Use the Pascal build on earlier GPUs.");
+        if (cc == (BLACKWELL ? 120 : 61) && native && native_sz > 0) {
+            CUresult rc = cu.cuModuleLoadData(&m, native);
             if (rc == CUDA_SUCCESS) { modules.push_back(m); return m; }
         }
         if (ptx && ptx_sz > 0) {
@@ -318,21 +343,72 @@ struct GpuContext {
             modules.push_back(m);
             return m;
         }
-        throw std::runtime_error("Failed to load embedded CUDA sm_61 module.");
+        throw std::runtime_error("Failed to load embedded CUDA module.");
+    }
+
+    // One slot per launch shape. An attempted capture without an executable falls
+    // back to ordinary launches for the rest of the session.
+    struct Graph {
+        GpuContext* owner = nullptr;
+        CUgraphExec exec = nullptr;
+        size_t launches = 0;
+        Graph() = default;
+        Graph(const Graph&) = delete;
+        Graph& operator=(const Graph&) = delete;
+        ~Graph() { if (exec) owner->cu.cuGraphExecDestroy(exec); }
+    };
+
+    template<class Emit>
+    bool replay(Graph& slot, Emit emit) {
+        if (!cu.has_graphs) return false;
+        if (!slot.owner) {
+            slot.owner = this;
+            cu.check(cu.cuStreamSynchronize(stream), "pre-capture sync");
+            if (cu.cuStreamBeginCapture_v2(stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) != CUDA_SUCCESS) return false;
+            CUgraph g = nullptr;
+            try { emit(); }
+            catch (...) {
+                cu.cuStreamEndCapture(stream, &g);
+                if (g) cu.cuGraphDestroy(g);
+                throw;
+            }
+            CUresult rc = cu.cuStreamEndCapture(stream, &g);
+            if (rc == CUDA_SUCCESS && g) {
+                // A driver may set a non-null handle even when instantiation fails.
+                CUgraphExec exec = nullptr;
+                rc = cu.cuGraphInstantiateWithFlags ? cu.cuGraphInstantiateWithFlags(&exec, g, 0ULL)
+                                                    : cu.cuGraphInstantiate_v2(&exec, g, nullptr, nullptr, 0);
+                if (rc == CUDA_SUCCESS) slot.exec = exec;
+            }
+            if (g) cu.cuGraphDestroy(g);
+        }
+        if (!slot.exec) return false;
+        const CUresult rc = cu.cuGraphLaunch(slot.exec, stream);
+        if (rc != CUDA_SUCCESS) {
+            // The failing stream may have done work. Propagate this error and
+            // use ordinary launches for subsequent requests on this slot.
+            cu.cuGraphExecDestroy(slot.exec);
+            slot.exec = nullptr;
+            cu.check(rc, "graph launch");
+        }
+        ++slot.launches;
+        return true;
     }
 
     // Needed once on every other thread that uses the engine: allocations act on the calling thread's context.
-    void make_current() { cu.check(cu.cuCtxSetCurrent(ctx), "cuCtxSetCurrent"); }
+    CUresult set_current() {
+        return cu.cuCtxSetCurrent(ctx);
+    }
+    void make_current() { cu.check(set_current(), "set current GPU"); }
 
     // After some errors (an illegal access, a launch timeout) every later call in the context fails too.
-    bool lost() { return cu.cuCtxSetCurrent(ctx) != CUDA_SUCCESS || cu.cuStreamSynchronize(stream) != CUDA_SUCCESS; }
+    bool lost() { return set_current() != CUDA_SUCCESS || cu.cuStreamSynchronize(stream) != CUDA_SUCCESS; }
 
     // Wait until everything in the stream is done.
     void wait(CUstream s, const char* what) {
 #ifndef _WIN32      // Short naps are over sooner after the end than the driver's sleep. On Windows they are too long.
-        static constexpr CUresult NOT_READY = 600;
         CUresult r;
-        while ((r = cu.cuStreamQuery(s)) == NOT_READY) std::this_thread::sleep_for(std::chrono::microseconds(20));
+        while ((r = cu.cuStreamQuery(s)) == CUDA_ERROR_NOT_READY) std::this_thread::sleep_for(std::chrono::microseconds(20));
         cu.check(r, what);
 #else
         cu.check(cu.cuStreamSynchronize(s), what);
@@ -367,9 +443,10 @@ struct GpuContext {
         }
         CUdeviceptr p = 0;
         cu.check(cu.cuMemAlloc_v2(&p, bytes), tag);
+        try { allocs.push_back({p, bytes, tag}); }
+        catch (...) { cu.cuMemFree_v2(p); throw; }
         vram_allocated += bytes;
         if (vram_allocated > vram_peak) vram_peak = vram_allocated;
-        allocs.push_back({p, bytes, tag});
         return p;
     }
 
@@ -381,9 +458,14 @@ struct GpuContext {
         void* hptr = nullptr;
         cu.check(cu.cuMemHostAlloc(&hptr, bytes, CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE), tag);
         CUdeviceptr dptr = 0;
-        cu.check(cu.cuMemHostGetDevicePointer_v2(&dptr, hptr, 0), "cuMemHostGetDevicePointer");
+        const CUresult rc = cu.cuMemHostGetDevicePointer_v2(&dptr, hptr, 0);
+        if (rc != CUDA_SUCCESS) {
+            cu.cuMemFreeHost(hptr);
+            cu.check(rc, "cuMemHostGetDevicePointer");
+        }
+        try { host_allocs.push_back({hptr, dptr, bytes, tag}); }
+        catch (...) { cu.cuMemFreeHost(hptr); throw; }
         host_pinned_allocated += bytes;
-        host_allocs.push_back({hptr, dptr, bytes, tag});
         if (out_host) *out_host = hptr;
         return dptr;
     }
@@ -400,7 +482,7 @@ struct GpuContext {
         for (CUmodule m : modules) cu.cuModuleUnload(m);
         modules.clear(); mod = nullptr;
         if (stream) { cu.cuStreamDestroy_v2(stream); stream = nullptr; }
-        cu.cuCtxDestroy_v2(ctx);
+        if (owns_context) cu.cuCtxDestroy_v2(ctx);
         ctx = nullptr;
     }
 
