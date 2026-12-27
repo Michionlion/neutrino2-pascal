@@ -726,8 +726,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) n2_msg_gate_apply_batch(
     const uint4* wp[2] = { reinterpret_cast<const uint4*>((g == 0) ? fw0 : ((g == 1) ? fw1 : fw2)) + w0,
                            reinterpret_cast<const uint4*>((g == 0) ? gw0 : ((g == 1) ? gw1 : gw2)) + w0 };
     uint4 next[2] = { __ldg(wp[0]), __ldg(wp[1]) };         // the weights of a group of 8 columns are loaded while the one before is in use
-    for (int i = tid; i < nt * 16; i += 128)
-        s_g[i >> 4][i & 15] = __ldg(reinterpret_cast<const float4*>(g_in + ((size_t)(tok0 + (i >> 4)) * gridDim.z + g) * 64) + (i & 15));
+    // All eight rows participate in the unrolled dot, including in the tail.
+    const int tok = tok0 + min(tid >> 4, nt - 1);
+    s_g[tid >> 4][tid & 15] = __ldg(reinterpret_cast<const float4*>(g_in + ((size_t)tok * gridDim.z + g) * 64) + (tid & 15));
     __syncthreads();
     float d[2][NT];                                         // forget, gain
     #pragma unroll
@@ -3089,11 +3090,11 @@ extern "C" __global__ void n2_inc_pos(int* __restrict__ d_pos_ptr) {
 }
 
 // ============================================================================
-// 17b. On-GPU Exact Top-K / Top-P / Temperature / Repetition-Penalty Sampler
+// 17b. On-GPU Top-K / Top-P / Temperature / Repetition-Penalty Sampler
 //      Eliminates 800 KB/tok (and up to 6.4 MB/spec-round) PCIe DtoH copies + CPU 200K scans!
-//      Exact match to sampler.h: rep_penalty once per unique recent token, 17.5*temp cutoff,
+//      Same steps as sampler.h: rep_penalty once per unique recent token, 17.5*temp cutoff,
 //      (logit desc, id asc) tie-breaking, top-k, top-p, and uniform u*cum draw.
-//      If >4096 candidates survive cutoff (extreme temp >= 2.5), sets out[1]=1 for CPU fallback.
+//      If >4096 candidates survive the cutoff, sets out[1]=1 for CPU fallback.
 // ============================================================================
 #define N2_SAMPLE_MAX_CAND 4096
 
@@ -3119,7 +3120,7 @@ extern "C" __global__ void n2_sample_rep_init(
         const uint32_t t = recent[tid];
         if (t < (uint32_t)vocab) {
             const float v = logits[t];
-            logits[t] = v > 0.0f ? (v / rep_penalty) : (v * rep_penalty);
+            logits[t] = v > 0.0f ? __fdiv_rn(v, rep_penalty) : (v * rep_penalty);
             if (t == *d_arg_id) s_hit = 1;
         }
     }
@@ -3218,13 +3219,9 @@ extern "C" __global__ void n2_sample_select(
     float u,
     uint32_t* __restrict__ out
 ) {
-    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int tid = threadIdx.x;
     const uint32_t cnt = *d_cand_cnt;
-    if (cnt == 0u) {
-        if (tid == 0) { out[0] = 0u; out[1] = 0u; }
-        return;
-    }
-    if (cnt > N2_SAMPLE_MAX_CAND) {
+    if (cnt == 0u || cnt > N2_SAMPLE_MAX_CAND) {
         if (tid == 0) { out[0] = 0u; out[1] = 1u; }
         return;
     }
@@ -3233,7 +3230,6 @@ extern "C" __global__ void n2_sample_select(
 
     __shared__ float s_v[N2_SAMPLE_MAX_CAND];
     __shared__ uint32_t s_i[N2_SAMPLE_MAX_CAND];
-    __shared__ float s_red[8];
 
     for (int i = tid; i < N; i += 256) {
         if (i < (int)cnt) { s_v[i] = d_cand_val[i]; s_i[i] = d_cand_id[i]; }
@@ -3263,27 +3259,28 @@ extern "C" __global__ void n2_sample_select(
 
     const int n_use = (top_k > 0 && top_k < (int)cnt) ? top_k : (int)cnt;
     const float mx = s_v[0];
-    float my_sum = 0.0f;
-    for (int i = tid; i < n_use; i += 256) {
-        const float p = expf((s_v[i] - mx) / temp);
-        s_v[i] = p;
-        my_sum += p;
+    __syncthreads();  // All warps must read the maximum before thread 0 overwrites it with exp(0).
+    // --use_fast_math makes expf and ordinary division approximate. Round the exponential back to FP32.
+    for (int i = tid; i < n_use; i += 256)
+        s_v[i] = __double2float_rn(exp((double)__fdiv_rn(s_v[i] - mx, temp)));
+    __syncthreads();
+
+    // Accumulate in the same order as sampler::sample. A different order can move the top-p boundary.
+    __shared__ float s_sum;
+    if (tid == 0) {
+        float sum = 0.0f;
+        #pragma unroll 8
+        for (int i = 0; i < n_use; ++i) sum += s_v[i];
+        s_sum = sum;
     }
-    my_sum = warp_sum(my_sum);
-    if (lane == 0) s_red[wid] = my_sum;
+    __syncthreads();
+    for (int i = tid; i < n_use; i += 256) s_v[i] = __fdiv_rn(s_v[i], s_sum);
     __syncthreads();
 
     if (tid == 0) {
-        const float sum = s_red[0]+s_red[1]+s_red[2]+s_red[3]+s_red[4]+s_red[5]+s_red[6]+s_red[7];
-        const float inv_sum = 1.0f / sum;
         float cum = 0.0f;
         int keep = 0;
-        while (keep < n_use && !(keep && cum >= top_p)) {
-            const float pr = s_v[keep] * inv_sum;
-            s_v[keep] = pr;
-            cum += pr;
-            ++keep;
-        }
+        while (keep < n_use && !(keep && cum >= top_p)) cum += s_v[keep++];
         const float r = u * cum;
         float acc = 0.0f;
         uint32_t pick = s_i[0];

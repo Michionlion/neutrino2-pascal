@@ -45,6 +45,8 @@ int main(int argc, char** argv) {
             uint32_t t = cache->start(dec, p, sys.size(), &reused);
             const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             const auto it = fresh.find(&p);
+            // A successful GPU sample need not copy logits to the host.
+            if (it != fresh.end()) e.read_head(dec.logits.data());
             const bool same = it == fresh.end() || memcmp(it->second.data(), dec.logits.data(), e.VOCAB * sizeof(float)) == 0;
             check(reused == want && same, what + ": " + std::to_string(reused) + " of " + std::to_string(p.size()) + " tokens reused" +
                   (reused == want ? "" : ", expected " + std::to_string(want)) + (same ? "" : ", WRONG LOGITS") + " (" + std::to_string(s).substr(0, 4) + " s)");

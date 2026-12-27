@@ -21,6 +21,70 @@ static std::vector<uint32_t> parse_id_list(const std::string& s) {
     return out;
 }
 
+static void check_sampling(Neutrino2Engine& eng) {
+    auto& cu = eng.gpu.cu;
+    const uint32_t best = 0;
+    std::vector<float> scores(eng.VOCAB, -30.0f), fallback(eng.VOCAB);
+    auto upload = [&] {
+        const CUstream st = eng.gpu.stream;
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.logits, scores.data(), scores.size() * sizeof(float), st), "test logits");
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.id, &best, sizeof(best), st), "test argmax");
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.val, scores.data(), sizeof(float), st), "test maximum");
+        eng.gpu.wait(st, "test upload");  // The CPU reference can modify scores in place.
+    };
+
+    // Token 0 ties token 1 after the penalty. Approximate division can break this tie.
+    scores[0] = 4.03125f;
+    scores[1] = scores[0] / 1.1f;
+    upload();
+    std::mt19937 ref(0), actual_rng(0);
+    const uint32_t want = sampler::sample(scores, 1.0f, 0.95f, 1, {0}, 1.1f, ref);
+    const uint32_t got = eng.sample_head_gpu(1.0f, 0.95f, 1, {0}, 1.1f, actual_rng, fallback);
+    if (got != want || actual_rng != ref) throw std::runtime_error("repetition penalty changed the tie break");
+
+    // The top 64 stay the same while extra low logits force a CPU handoff.
+    // A different sum order can move the first cumulative probability just below 0.5.
+    scores[0] = scores[1] = 0.0f;
+    std::fill(scores.begin() + 2, scores.begin() + 64, -16.75f);
+    for (int n : {64, 4096, 4097}) {
+        std::fill(scores.begin() + 64, scores.begin() + n, -17.0f);
+        upload();
+        for (float p : {0.5f, 0.95f}) {
+            std::mt19937 cpu(0), gpu(0);
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t expected = sampler::sample(scores, 1.0f, p, 64, {}, 1.0f, cpu);
+                const uint32_t actual = eng.sample_head_gpu(1.0f, p, 64, {}, 1.0f, gpu, fallback);
+                if (actual != expected || gpu != cpu)
+                    throw std::runtime_error("different token or RNG state at " + std::to_string(n) + " sampling candidates");
+            }
+        }
+    }
+    printf("[compare] same tokens and RNG state at 64, 4096 and 4097 sampling candidates\n");
+}
+
+// Like the CPU sampler, return token 0 and leave the RNG alone when a row has no finite score.
+// The model's head cannot write such a row, not even from a broken hidden state, so this one is made up.
+static void check_empty_row(Neutrino2Engine& eng) {
+    auto& cu = eng.gpu.cu;
+    const CUstream st = eng.gpu.stream;
+    const uint32_t best = 0;
+    const float best_val = -1e30f;          // where n2_argmax_stage1 starts
+    std::vector<float> fallback(eng.VOCAB);
+    for (float score : {-INFINITY, NAN}) for (int n_recent : {0, 1}) {     // penalizing token 0 looks for the maximum again
+        std::vector<float> scores(eng.VOCAB, score);
+        const std::vector<uint32_t> recent(n_recent, best);
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.logits, scores.data(), scores.size() * sizeof(float), st), "test logits");
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.id, &best, sizeof(best), st), "test argmax");
+        cu.check(cu.cuMemcpyHtoDAsync_v2(eng.head_out.val, &best_val, sizeof(best_val), st), "test maximum");
+        eng.gpu.wait(st, "test upload");    // The CPU reference can modify scores in place.
+        std::mt19937 cpu(0), gpu(0);
+        const uint32_t expected = sampler::sample(scores, 0.6f, 0.95f, 64, recent, 1.05f, cpu);
+        const uint32_t actual = eng.sample_head_gpu(0.6f, 0.95f, 64, recent, 1.05f, gpu, fallback);
+        if (actual != expected || gpu != cpu) throw std::runtime_error("different token or RNG state without a finite score");
+    }
+    printf("[compare] same token and RNG state without a finite score\n");
+}
+
 int main(int argc, char** argv) {
     try {
 #ifdef _WIN32
@@ -114,6 +178,8 @@ int main(int argc, char** argv) {
                     if (sp.launches[b]) printf(" %s %.2f", Neutrino2Engine::StageProfile::NAMES[b], sp.ms[b] / prompt.size());
                 printf("\n");
             }
+            check_sampling(eng);
+            check_empty_row(eng);
             printf("[compare] %s\n", ok ? "PASS" : "FAIL");
             return ok ? 0 : 1;
         }
