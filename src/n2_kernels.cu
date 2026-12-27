@@ -726,8 +726,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) n2_msg_gate_apply_batch(
     const uint4* wp[2] = { reinterpret_cast<const uint4*>((g == 0) ? fw0 : ((g == 1) ? fw1 : fw2)) + w0,
                            reinterpret_cast<const uint4*>((g == 0) ? gw0 : ((g == 1) ? gw1 : gw2)) + w0 };
     uint4 next[2] = { __ldg(wp[0]), __ldg(wp[1]) };         // the weights of a group of 8 columns are loaded while the one before is in use
-    for (int i = tid; i < nt * 16; i += 128)
-        s_g[i >> 4][i & 15] = __ldg(reinterpret_cast<const float4*>(g_in + ((size_t)(tok0 + (i >> 4)) * gridDim.z + g) * 64) + (i & 15));
+    // All eight rows participate in the unrolled dot, including in the tail.
+    const int tok = tok0 + min(tid >> 4, nt - 1);
+    s_g[tid >> 4][tid & 15] = __ldg(reinterpret_cast<const float4*>(g_in + ((size_t)tok * gridDim.z + g) * 64) + (tid & 15));
     __syncthreads();
     float d[2][NT];                                         // forget, gain
     #pragma unroll
@@ -3263,6 +3264,7 @@ extern "C" __global__ void n2_sample_select(
 
     const int n_use = (top_k > 0 && top_k < (int)cnt) ? top_k : (int)cnt;
     const float mx = s_v[0];
+    __syncthreads();  // All warps must read the maximum before thread 0 overwrites it with exp(0).
     float my_sum = 0.0f;
     for (int i = tid; i < n_use; i += 256) {
         const float p = expf((s_v[i] - mx) / temp);
