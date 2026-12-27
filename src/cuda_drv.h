@@ -18,6 +18,9 @@
 #include <chrono>
 #include <thread>
 
+#ifdef N2_POLARIS
+#include "hip_drv.h"
+#else
 // Minimal CUDA Driver API types (zero CUDA Toolkit headers needed at compile or runtime!)
 typedef int CUresult;
 typedef int CUdevice;
@@ -226,6 +229,7 @@ struct CudaDriver {
         }
     }
 };
+#endif
 
 struct GpuInfo {
     int device_index = 0;
@@ -239,15 +243,23 @@ struct GpuInfo {
     double est_bw_gbs = 0.0;
 
     std::string arch() const {
+#ifdef N2_POLARIS
+        return "gfx803";
+#else
         return "sm_" + std::to_string(cc_major) + std::to_string(cc_minor);
+#endif
     }
 };
 
 struct GpuContext {
+#ifdef N2_POLARIS
+    HipDriver cu;
+#else
     CudaDriver cu;
     CUdevice dev = 0;
     CUcontext ctx = nullptr;
     bool owns_context = true;
+#endif
     CUstream stream = nullptr;
     CUmodule mod = nullptr;                 // the model\'s kernels
     std::vector<CUmodule> modules;
@@ -267,6 +279,15 @@ struct GpuContext {
     std::vector<HostRec> host_allocs;
 
     void init(int dev_idx = 0, uint64_t cap_mib = 0) {
+#ifdef N2_POLARIS
+        const auto p = cu.init(dev_idx);
+        info.device_index = dev_idx;
+        info.name = p.name;
+        info.sm_count = p.multiProcessorCount;
+        cu.check(hipDriverGetVersion(&info.driver_version), "hipDriverGetVersion");
+        // ROCm reports the GDDR5 command clock on Polaris (four transfers per cycle).
+        info.est_bw_gbs = p.memoryClockRate * 4.0 * (p.memoryBusWidth / 8.0) / 1e6;
+#else
         cu.init();
         int count = 0;
         cu.check(cu.cuDeviceGetCount(&count), "cuDeviceGetCount");
@@ -294,6 +315,7 @@ struct GpuContext {
 
         // The CPU sleeps while it waits. In a laptop it shares a cooler with the GPU, and a core that spins costs the GPU its clocks.
         cu.check(cu.cuCtxCreate_v2(&ctx, CU_CTX_SCHED_BLOCKING_SYNC | CU_CTX_MAP_HOST, dev), "cuCtxCreate");
+#endif
         cu.check(cu.cuMemGetInfo_v2(&info.free_vram, &info.total_vram), "cuMemGetInfo");
         cu.check(cu.cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
 
@@ -308,12 +330,18 @@ struct GpuContext {
     // Borrow the owner's context and model module. Streams, graphs, temporary
     // modules (e.g. vision) and allocations belong to this session alone.
     void attach(const GpuContext& owner, uint64_t budget) {
+#ifdef N2_POLARIS
+        if (stream || !owner.stream || !owner.mod || !budget) throw std::logic_error("invalid session attachment");
+        info = owner.info;
+        make_current();  // HIP's current device is per thread.
+#else
         if (ctx || !owner.ctx || !owner.mod || !budget) throw std::logic_error("invalid session attachment");
         cu = owner.cu;
         dev = owner.dev;
         info = owner.info;
         owns_context = false;
         ctx = owner.ctx;
+#endif
         mod = owner.mod;
         vram_cap_bytes = budget;
         CUstream s = nullptr;
@@ -327,6 +355,12 @@ struct GpuContext {
 
     CUmodule open_module(const unsigned char* native, size_t native_sz, const unsigned char* ptx, size_t ptx_sz) {
         CUmodule m = nullptr;
+#ifdef N2_POLARIS
+        if (!native || !native_sz) throw std::runtime_error("Missing embedded gfx803 code object.");
+        cu.check(cu.cuModuleLoadData(&m, native), "hipModuleLoadData(gfx803)");
+        modules.push_back(m);
+        return m;
+#else
         // Use the native module on the selected target. Keep PTX for newer devices.
         const int cc = 10 * info.cc_major + info.cc_minor;
         if (BLACKWELL && cc < 120)
@@ -344,6 +378,7 @@ struct GpuContext {
             return m;
         }
         throw std::runtime_error("Failed to load embedded CUDA module.");
+#endif
     }
 
     // One slot per launch shape. An attempted capture without an executable falls
@@ -397,7 +432,11 @@ struct GpuContext {
 
     // Needed once on every other thread that uses the engine: allocations act on the calling thread's context.
     CUresult set_current() {
+#ifdef N2_POLARIS
+        return hipSetDevice(info.device_index);
+#else
         return cu.cuCtxSetCurrent(ctx);
+#endif
     }
     void make_current() { cu.check(set_current(), "set current GPU"); }
 
@@ -471,7 +510,12 @@ struct GpuContext {
     }
 
     void free_all() {
+#ifdef N2_POLARIS
+        if (!stream) return;
+        (void)set_current();
+#else
         if (!ctx) return;
+#endif
         if (stream) cu.cuStreamSynchronize(stream);
         for (auto& a : allocs) cu.cuMemFree_v2(a.ptr);
         allocs.clear();
@@ -482,8 +526,10 @@ struct GpuContext {
         for (CUmodule m : modules) cu.cuModuleUnload(m);
         modules.clear(); mod = nullptr;
         if (stream) { cu.cuStreamDestroy_v2(stream); stream = nullptr; }
+#ifndef N2_POLARIS
         if (owns_context) cu.cuCtxDestroy_v2(ctx);
         ctx = nullptr;
+#endif
     }
 
     ~GpuContext() { free_all(); }

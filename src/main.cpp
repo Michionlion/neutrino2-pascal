@@ -5,18 +5,17 @@
 #include "cache_lock.h"
 #include "state_store.h"
 #include <array>
-#include <fstream>
-#include <utility>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
-#include <memory>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #include <unistd.h>
@@ -69,7 +68,8 @@ static int int_arg(const std::string& option, const char* text) {
 
 static void print_banner() {
     printf("================================================================\n");
-    printf("  Neutrino-2 Pascal Edition v%s (GTX 1060 6GB Mobile Optimized)\n", APP_VERSION);
+    printf("  Neutrino-2 %s Edition v%s (%s)\n", n2_launch::Edition, APP_VERSION,
+           BLACKWELL ? "RTX 50 series, sm_120" : POLARIS ? "Radeon RX 580 2048SP, gfx803" : "GTX 1060 6GB Mobile Optimized");
     printf("  Powered by Neutrino, Fermion Research\n");
     printf("================================================================\n");
 }
@@ -91,8 +91,13 @@ static void print_help() {
         "  --kv <fp16|q8|q8q4|q4> KV cache precision (default: q8)\n"
         "                         q8q4 = q8 for the sliding-window layers, q4 for the global ones: long\n"
         "                         contexts at nearly q4 size, with far less drift\n"
-        "                         q4 supports 32K ctx in 4.97 GiB; fp16 for <=4K-8K\n"
+#ifdef N2_BLACKWELL
+        "  --ctx <N>              Max context length (default: 131072)\n"
+#elif defined(N2_POLARIS)
+        "  --ctx <N>              Max context length (default: 131072 for q8/q4/q8q4, 65536 for fp16)\n"
+#else
         "  --ctx <N>              Max context length (default: 16384 for q8, 32768 for q4/q8q4, 4096 for fp16)\n"
+#endif
         "  --kv-vram-ctx <N>      Keep the long-range KV cache of the first N tokens in VRAM and stream the rest from RAM\n"
         "                         (default: as many as fit; 0 = all). Shorter contexts run at full speed.\n"
         "  --draft <path>         Speculative decoding with Neutrino-2-Draft (neutrino-2-draft-mac-v4.weights).\n"
@@ -100,20 +105,29 @@ static void print_help() {
         "  --vision <path>        Read pictures, with the encoder of Inkling-2-Mini (tools/fetch_vision.py gets it).\n"
         "                         It takes no VRAM: its weights are copied from the file when a picture arrives\n"
         "  --image-tokens <N>     Scale pictures down to this many tokens of 40 x 40 pixels (default: 1024)\n"
-        "  --int8-passes <N>      Experimental: INT8 attention projections in the last N of 48 passes (default: 0)\n"
-        "                         Reads prompts faster. Answers can change. Each N keeps its own --cache-dir entries\n"
+#ifdef N2_BLACKWELL
+        "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 1024, less if VRAM is tight)\n"
+#else
         "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 512, less if VRAM is tight,\n"
         "                         up to 1024 while buffers for K/V in RAM are idle)\n"
+#endif
+#if !defined(N2_BLACKWELL) && !defined(N2_POLARIS)
+        "  --int8-passes <N>      Experimental: INT8 attention projections in the last N of 48 passes (default: 0)\n"
+        "                         Reads prompts faster. Answers can change. Each N keeps its own --cache-dir entries\n"
+#endif
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
-        "  --device <idx>         CUDA GPU index (default: 0)\n"
-        "  --no-graph             Disable CUDA Graph capture\n\n"
+        "  --device <idx>         GPU index (default: 0)\n"
+        "  --no-graph             Disable GPU graph capture\n\n"
         "Generation & Server Options:\n"
         "  --port <N>             HTTP server port (default: 8080)\n"
         "  --no-browser           Do not auto-open browser on --serve\n"
         "  --cache-dir <dir>      Save conversations and progress on disk. Retry the same request after a server\n"
         "                         failure to resume an unfinished reply (files contain unencrypted tokens)\n"
         "  --cache-size <MiB>     Limit for --cache-dir; the least recently used files go first (default: 4096)\n"
-        "  --checkpoints <n>      Points in RAM that the server can go back to in the live conversation (default: 3)\n"
+        "  --checkpoints <n>      In-memory checkpoints per live conversation (default: 3)\n"
+#ifdef N2_BLACKWELL
+        "  --host-checkpoints     Keep checkpoints in system RAM even if there is spare VRAM\n"
+#endif
         "  --effort <level>       Thinking effort: none|minimal|low|medium|high|xhigh|max (default: medium)\n"
         "  --temp <f>             Sampling temperature (default: 0.6; 0 = greedy)\n"
         "  --top-p <f>            Top-p nucleus sampling (default: 0.95)\n"
@@ -247,11 +261,11 @@ static void print_bench(const Neutrino2Engine& eng, BenchTimes short_run, BenchT
     const double dec_tps = 64.0 * 1000.0 / dec64_ms;
     const double long_tps = dl_ms > 0.0 ? 32.0 * 1000.0 / dl_ms : 0.0;
     double gtx1060_scale = (eng.gpu.info.est_bw_gbs > 10.0) ? (192.0 / eng.gpu.info.est_bw_gbs) : 1.0;
-    bool estimate = !(eng.gpu.info.cc_major == 6 && eng.gpu.info.cc_minor == 1);
+    bool estimate = !POLARIS && !BLACKWELL && !(eng.gpu.info.cc_major == 6 && eng.gpu.info.cc_minor == 1);
 
-    printf("  GPU              : %s (sm_%d%d, %d SMs, ~%.0f GB/s)\n",
-           eng.gpu.info.name.c_str(), eng.gpu.info.cc_major, eng.gpu.info.cc_minor,
-           eng.gpu.info.sm_count, eng.gpu.info.est_bw_gbs);
+    printf("  GPU              : %s (%s, %d %s, ~%.0f GB/s)\n",
+           eng.gpu.info.name.c_str(), eng.gpu.info.arch().c_str(), eng.gpu.info.sm_count,
+           POLARIS ? "CUs" : "SMs", eng.gpu.info.est_bw_gbs);
     printf("  VRAM Peak        : %.1f MiB (Weights=%.1f, KV=%.1f, Scratch=%.1f)\n",
            eng.gpu.vram_peak / 1048576.0, eng.W.gpu_weight_bytes / 1048576.0,
            eng.kv_bytes_total / 1048576.0, eng.scratch_bytes_total / 1048576.0);
@@ -284,7 +298,7 @@ static void run_bench(Neutrino2Engine& eng, int runs, const std::vector<uint32_t
     if (eng.draft_on) printf("[bench] Drafter loaded. Decode is still plain greedy, without speculation.\n");
     for (int run = 1; run <= runs; ++run) {
         printf("[bench] Run %d/%d, greedy decode after 128%s prompt tokens\n", run, runs, have_long ? " and 2049" : "");
-        printf("\n================ Neutrino-2 Pascal Benchmark ================\n");
+        printf("\n================ Neutrino-2 %s Benchmark ================\n", n2_launch::Edition);
         const auto short_run = bench_prompt(eng, p128, run, short_ids);
         BenchTimes long_run{};
         if (have_long) long_run = bench_prompt(eng, prompt, run, long_ids);
@@ -313,7 +327,7 @@ int main(int argc, char** argv) {
         int int8_passes = 0;
         std::string effort = "medium";
         int ctx = 0;
-        int prefill_chunk = 512, max_chunk = Neutrino2Engine::MAX_CHUNK, kv_vram_rows = -1;
+        int prefill_chunk = BLACKWELL ? 1024 : 512, max_chunk = Neutrino2Engine::MAX_CHUNK, kv_vram_rows = -1;
         uint64_t vram_cap_mib = 0;
         int dev_idx = 0;
         int port = 8080;
@@ -322,6 +336,7 @@ int main(int argc, char** argv) {
         bool verify_sha = false;
         std::string cache_dir;
         int checkpoints = 3, cache_mib = 4096;
+        bool host_checkpoints = !BLACKWELL;
         bool no_graph = false;
         float temp = 0.6f, top_p = 0.95f;
         int top_k = 64, max_tokens = 0;     // 0: 2048 in the terminal, what the context has room for in the server
@@ -352,14 +367,15 @@ int main(int argc, char** argv) {
             else if (a == "--image-tokens" && i + 1 < argc) image_tokens = int_arg(a, argv[++i]);
             else if (a == "--ctx" && i + 1 < argc) ctx = int_arg(a, argv[++i]);
             else if (a == "--kv-vram-ctx" && i + 1 < argc) kv_vram_rows = int_arg(a, argv[++i]);
-            else if (a == "--int8-passes" && i + 1 < argc) int8_passes = Neutrino2Engine::parse_int8_passes(argv[++i]);
             else if (a == "--prefill-chunk" && i + 1 < argc) max_chunk = prefill_chunk = std::max(1, int_arg(a, argv[++i]));
+            else if (a == "--int8-passes" && i + 1 < argc) int8_passes = Neutrino2Engine::parse_int8_passes(argv[++i]);
             else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = (uint64_t)std::max(0, int_arg(a, argv[++i]));
             else if (a == "--device" && i + 1 < argc) dev_idx = int_arg(a, argv[++i]);
             else if (a == "--port" && i + 1 < argc) port = int_arg(a, argv[++i]);
             else if (a == "--cache-dir" && i + 1 < argc) cache_dir = argv[++i];
             else if (a == "--cache-size" && i + 1 < argc) cache_mib = int_arg(a, argv[++i]);
             else if (a == "--checkpoints" && i + 1 < argc) checkpoints = int_arg(a, argv[++i]);
+            else if (a == "--host-checkpoints") host_checkpoints = true;
             else if (a == "--no-browser") open_browser = false;
             else if (a == "--no-graph") no_graph = true;
             else if (a == "--verify-sha256") verify_sha = true;
@@ -461,11 +477,13 @@ int main(int argc, char** argv) {
             if (mode == "download") return 0;
         }
 
-        // Resolve KV mode & sensible default context length for GTX 1060 6GB
+        // The 8 GiB Polaris card has room for the full Q8 context.
         KvMode kv = KV_Q8;
         if (!parse_kv_mode(kv_str, kv)) throw std::runtime_error("unknown --kv '" + kv_str + "' (use fp16, q8, q8q4 or q4)");
         if (ctx <= 0) {
-            ctx = (kv == KV_Q4 || kv == KV_Q8Q4) ? 32768 : (kv == KV_Q8 ? 16384 : 4096);
+            if (BLACKWELL) ctx = 131072;
+            else if (POLARIS) ctx = kv == KV_FP16 ? 65536 : 131072;
+            else ctx = (kv == KV_Q4 || kv == KV_Q8Q4) ? 32768 : (kv == KV_Q8 ? 16384 : 4096);
         }
 
         // Before the GPU is touched: a second server would not find room there. Released last, after every save.
@@ -485,10 +503,20 @@ int main(int argc, char** argv) {
         printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, GPU Graphs %s)\n",
                load_s, eng.gpu.vram_peak / 1048576.0,
                (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "available" : "disabled");
+
         if (eng.int8_count()) printf("[startup] Experimental INT8 attention projections in the last %d of %d passes\n", eng.int8_count(), eng.NUM_PASSES);
 
         if (!draft_path.empty()) eng.load_drafter(draft_path);
         if (!vision_path.empty()) eng.load_vision(vision_path, image_tokens);
+        // Prefer the requested context and scratch to checkpoints. Leave room for the driver.
+        CUdeviceptr checkpoint_arena = 0;
+        if (mode == "serve" && checkpoints && !host_checkpoints && !eng.W.offloaded_moe_layers && !eng.kv_vram_rows) {
+            const uint64_t wanted = PrefixCache::checkpoint_bytes(eng) * checkpoints;
+            const uint64_t free = eng.gpu.info.free_vram;
+            const uint64_t reserved = Neutrino2Engine::SLOT_HEADROOM + (96ULL << 20);
+            const uint64_t cap = std::min<uint64_t>(eng.gpu.vram_cap_bytes, free > reserved ? free - reserved : 0);
+            if (eng.gpu.vram_allocated + wanted <= cap) checkpoint_arena = eng.gpu.alloc(wanted, "checkpoints");
+        }
         eng.warm_up(mode == "bench");
         size_t free_vram = 0, total_vram = 0;
         eng.gpu.cu.check(eng.gpu.cu.cuMemGetInfo_v2(&free_vram, &total_vram), "cuMemGetInfo");
@@ -558,8 +586,9 @@ int main(int argc, char** argv) {
         }
 
         // Default: Web Chat UI + OpenAI API server
-        PrefixCache cache(eng, checkpoints);
-        printf("[cache] %d checkpoints of %.0f MiB in RAM\n", checkpoints, checkpoints ? cache.points[0].data.size() / 1048576.0 : 0.0);
+        PrefixCache cache(eng, checkpoints, checkpoint_arena);
+        printf("[cache] %d checkpoints of %.0f MiB in %s\n", checkpoints, cache.point_bytes / 1048576.0,
+               checkpoint_arena ? "VRAM" : "RAM");
         if (!cache_dir.empty()) {
             cache.open(cache_dir, (uint64_t)cache_mib << 20);
             printf("[cache] %zu saved states in %s (%.1f of %.1f GB)\n", cache.store->entries.size(), cache_dir.c_str(),

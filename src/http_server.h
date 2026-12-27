@@ -107,7 +107,7 @@ static const char* EMBEDDED_WEB_UI = R"HTML(<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Neutrino-2 · GTX 1060 Pascal Edition</title>
+<title>Neutrino-2</title>
 <style>
 :root { --bg:#0d1117; --panel:#161b22; --border:#30363d; --text:#e6edf3; --muted:#8b949e; --accent:#58a6ff; --user:#1f6feb; --think:#1c2128; }
 * { box-sizing:border-box; margin:0; padding:0; }
@@ -165,7 +165,7 @@ textarea:focus { outline:none; border-color:var(--accent); }
     <textarea id="prompt" rows="1" placeholder="Ask Neutrino-2 anything... (Enter to send, Shift+Enter for newline)"></textarea>
     <button id="send">Send</button>
   </div>
-  <div class="credit">Powered by Neutrino, Fermion Research · Pascal (sm_61) Standalone Engine · OpenAI API at /v1/chat/completions</div>
+  <div class="credit">Powered by Neutrino, Fermion Research · OpenAI API at /v1/chat/completions</div>
 </footer>
 <script>
 const chat = document.getElementById('chat');
@@ -408,7 +408,7 @@ struct HttpServer {
         } else if (method == "GET" && path == "/health") {
             const auto& info = eng.gpu.info;
             char mem[128];
-            snprintf(mem, sizeof(mem), "\"sm\":\"sm_%d%d\",\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f", info.cc_major, info.cc_minor,
+            snprintf(mem, sizeof(mem), "\"sm\":\"%s\",\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f", info.arch().c_str(),
                      eng.gpu.vram_allocated / 1048576.0, info.total_vram / 1048576.0);
             cs.respond("200 OK", "application/json",
                        "{\"status\":\"ok\",\"model\":\"neutrino-2\",\"gpu\":" + json::quote(info.name) + "," + mem + ",\"kv_mode\":\"" +
@@ -810,7 +810,7 @@ struct HttpServer {
         listen(srv, 16);
 
         printf("\n================================================================\n");
-        printf("  Neutrino-2 Pascal Server Ready!\n");
+        printf("  Neutrino-2 %s Server Ready!\n", n2_launch::Edition);
         printf("  Web Chat UI : http://127.0.0.1:%d/\n", port);
         printf("  OpenAI API  : http://127.0.0.1:%d/v1/chat/completions\n", port);
         printf("  Press Ctrl+C to stop.\n");

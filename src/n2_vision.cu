@@ -1,5 +1,8 @@
 // Kernels of the picture encoder (see n2_vision.h). Activations are FP32, weights BF16 as in the file.
 #include "n2_launch.h"
+#ifdef __HIP__
+#include "polaris_device.h"
+#endif
 typedef unsigned short bf16;
 #define DEV __device__ __forceinline__
 
