@@ -38,20 +38,13 @@ struct PrefixCache {
         for (auto& c : points) c.data.assign(bytes(state()), 1);        // touched now, so that RAM use does not grow later
     }
     ~PrefixCache() { if (copy) { eng.gpu.cu.cuStreamSynchronize(copy); eng.gpu.cu.cuStreamDestroy_v2(copy); } }
-    // Keep states in files too. `weights` identifies the model.
-    void open(const std::string& dir, uint64_t max_bytes, const std::string& weights, const std::string& drafter = {}) {
+    // Identify the bytes that were loaded. The file at this path can be replaced
+    // between startup and opening the cache, and samples can miss changes.
+    void open(const std::string& dir, uint64_t max_bytes) {
         uint64_t id = 2 /* layout or arithmetic changed: raise it */ * 1000 + (uint64_t)eng.kv_mode * 10 + (eng.draft_on ? 1 : 0);
         auto mix = [&](uint64_t x) { id = (id ^ x) * 0x9E3779B97F4A7C15ULL; id ^= id >> 32; };
-        for (const auto* path : { &weights, &drafter }) if (!path->empty()) {
-            std::ifstream f(*path, std::ios::binary | std::ios::ate);
-            if (!f || f.tellg() <= 0) throw std::runtime_error("cannot identify weights " + *path);
-            const uint64_t size = (uint64_t)f.tellg();
-            mix(size);
-            for (uint64_t i = 0; i < 256; ++i) {                    // samples from all over the file
-                uint64_t w[8] = {}; f.seekg((std::streamoff)(size / 256 * i)); f.read((char*)w, sizeof(w)); f.clear();
-                for (uint64_t x : w) mix(x);
-            }
-        }
+        mix(eng.W.identity);
+        if (eng.draft_on) mix(eng.draft.identity);
         // Favour shared states even when the cache size has been reduced since the last start.
         store = std::make_unique<StateStore>(dir, id, max_bytes, [](const StateStore::Entry& e) { return e.find(SHARED, 0) != nullptr; });
         buf.resize(8u << 20);

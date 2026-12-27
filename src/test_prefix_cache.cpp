@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
         run(chat2, sys.size(), "a new chat with the same system message", 5);
 
         printf("-- files\n");
-        cache->open(dir.string(), 4ull << 30, argv[1], drafter);
+        cache->open(dir.string(), 4ull << 30);
         cache->min_save = 150;
         e.reset_cache();
         run(chat1, 0, "first prompt", 40);
@@ -88,12 +88,12 @@ int main(int argc, char** argv) {
         check(cache->store->entries.size() == 3, "saving it again replaces its older file");
         e.reset_cache();
         cache = std::make_unique<PrefixCache>(e, 3);
-        cache->open(dir.string(), 4ull << 30, argv[1], drafter);
+        cache->open(dir.string(), 4ull << 30);
         run(chat2, sys.size(), "after a restart: a new chat", 5);
         run(chat1b, chat1b.size() - 1, "after a restart: the first chat");
 
         // Room for the system messages and one chat, but not for the one that is left as well.
-        cache->open(dir.string(), 800'000'000, argv[1], drafter);
+        cache->open(dir.string(), 800'000'000);
         cache->min_save = 150;
         const Ids more = text(1400);
         run(more, 0, "a third system message", 5);
@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
         printf("-- interrupted read\n");
         e.reset_cache();
         cache = std::make_unique<PrefixCache>(e, 0);
-        cache->open((dir / "progress").string(), 1ull << 30, argv[1], drafter);
+        cache->open((dir / "progress").string(), 1ull << 30);
         // Force a save at each chunk boundary, then fail after the first chunk beyond the system prompt.
         cache->interval = 0;
         e.prefill_chunk = std::min(e.prefill_chunk, 256);
@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
         printf("-- interrupted reply\n");
         const auto path = (dir / "reply").string();
         const Ids short_prompt = text(77);
-        auto restart = [&] { e.reset_cache(); cache->open(path, 1ull << 30, argv[1], drafter); };
+        auto restart = [&] { e.reset_cache(); cache->open(path, 1ull << 30); };
         restart();
         size_t reused = 0;
         constexpr uint64_t key = 17;

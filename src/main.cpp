@@ -477,7 +477,7 @@ int main(int argc, char** argv) {
         PrefixCache cache(eng, checkpoints);
         printf("[cache] %d checkpoints of %.0f MiB in RAM\n", checkpoints, checkpoints ? cache.points[0].data.size() / 1048576.0 : 0.0);
         if (!cache_dir.empty()) {
-            cache.open(cache_dir, (uint64_t)cache_mib << 20, weights_path, draft_path);
+            cache.open(cache_dir, (uint64_t)cache_mib << 20);
             printf("[cache] %zu saved states in %s (%.1f of %.1f GB)\n", cache.store->entries.size(), cache_dir.c_str(),
                    cache.store->total_bytes() / 1e9, ((uint64_t)cache_mib << 20) / 1e9);
         }

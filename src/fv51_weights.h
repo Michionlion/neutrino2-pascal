@@ -1,5 +1,6 @@
 #pragma once
 #include "cuda_drv.h"
+#include "state_store.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -243,6 +244,7 @@ struct LayerWeights {
 };
 
 struct Neutrino2Weights {
+    uint64_t identity = 0;    // manifest and every tensor as read, before device-specific packing
     CpuEmbedTable embed;
     LayerWeights layers[24];
 
@@ -326,6 +328,8 @@ struct Neutrino2Weights {
         std::string hdr((size_t)hdr_len, '\0');
         if (!f.read(hdr.data(), (std::streamsize)hdr_len)) throw std::runtime_error("Weights file is truncated: " + path);
         auto entries = parse_manifest(hdr);
+        StateStore::Hash hash;
+        hash.update(hdr.data(), hdr.size());
         if (!quiet) {
             printf("[weights] Parsed FV51MAC1 manifest: %zu tensors\n", entries.size());
         }
@@ -334,6 +338,7 @@ struct Neutrino2Weights {
             f.seekg((std::streamoff)e.offset);
             if (!f.read(reinterpret_cast<char*>(dst), (std::streamsize)e.nbytes))
                 throw std::runtime_error("Weights file is truncated at " + e.name + ": " + path);
+            hash.update(dst, (size_t)e.nbytes);
         };
         std::vector<uint8_t> io_buf;
 
@@ -528,6 +533,7 @@ struct Neutrino2Weights {
             L.moe_dn_pay = upload_gpu(P + "moe.dn_pay", /*allow_spill=*/true);
             if (host_weight_bytes > before_host) offloaded_moe_layers++;
         }
+        identity = hash.finish();
 
         if (!quiet) {
             printf("[weights] Loaded! GPU VRAM=%.1f MiB, Host RAM=%.1f MiB (embed=121 MiB, spilled_moe_layers=%d)\n",
