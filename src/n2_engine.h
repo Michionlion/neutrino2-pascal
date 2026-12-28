@@ -1688,10 +1688,26 @@ struct Neutrino2Engine {
     }
 
     // Tokens for the next chunk at position `at` when `left` are to be read before the end or a checkpoint.
-    static size_t next_chunk(size_t at, size_t left, size_t step) {
-        // The attention works on groups that start at multiples of 16, so chunks do too. Two chunks of 8 are faster than one of 9 to 16.
+    static size_t next_chunk(size_t at, size_t left, size_t step, bool int8 = false, size_t resident = INT_MAX) {
+        // Align interior chunks to the attention groups.
         if (left > step) return step > 16 ? step - (at + step) % 16 : step;
-        return left > SMALL_T && left <= 2 * SMALL_T ? std::min<size_t>(step, SMALL_T) : left;
+        if constexpr (POLARIS) {
+            // Split off a nearly empty projection tile only in VRAM. A
+            // second forward in RAM would fetch the same K/V rows again.
+            constexpr size_t wide = n2_launch::WideQKV;
+            const size_t tile = int8 || left > 2 * wide ? wide : DENSE_NT;
+            if (left > tile && left % tile == 1 && at + left <= resident) return left - 1;
+            // FP32 wins as one batch from 11 tokens, or earlier with an
+            // existing tail. INT8 still benefits from the two small grids.
+            if (!int8 && (left > 10 || at > resident)) return left;
+        }
+        return left > SMALL_T && left <= 2 * SMALL_T ? SMALL_T : left;
+    }
+
+    // A resident prefix can borrow a larger buffer while the K/V tail is idle.
+    size_t prefill_size(size_t at, size_t left, size_t step) const {
+        const bool roomy = wide.cap && (int)step == chunk_cap && at + wide.cap <= (size_t)tail.vram_rows;
+        return next_chunk(at, left, roomy ? wide.cap : step, int8_count() != 0, tail.vram_rows);
     }
 
     // After a CANCELLED read (see ReadHooks), what has been read stays in the cache, so a repeated request goes on from there.
@@ -1716,8 +1732,7 @@ struct Neutrino2Engine {
             size_t stop = n;
             if (std::find(hooks.marks.begin(), hooks.marks.end(), i) != hooks.marks.end() && i > 0) hooks.at_mark(i);
             for (size_t m : hooks.marks) if (m > i) stop = std::min(stop, m);
-            const bool roomy = wide.cap && (int)step == chunk_cap && i + wide.cap <= (size_t)tail.vram_rows;
-            const size_t T = next_chunk(i, stop - i, roomy ? wide.cap : step);
+            const size_t T = prefill_size(i, stop - i, step);
             const bool last = i + T == n;
             float* out = last ? out_logits_cpu : nullptr;
             const auto t0 = hooks.progress ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

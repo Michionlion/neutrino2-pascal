@@ -228,7 +228,8 @@ int main(int argc, char** argv) {
         // Force a save at each chunk boundary, then fail after the first chunk beyond the system prompt.
         cache->interval = 0;
         e.prefill_chunk = std::min(e.prefill_chunk, 256);
-        const size_t at = sys.size() + Neutrino2Engine::next_chunk(sys.size(), chat1b.size() - sys.size(), e.prefill_chunk);
+        const size_t left = chat1b.size() - 1 - sys.size();  // retry checkpoint before the final token
+        const size_t at = sys.size() + e.prefill_size(sys.size(), left, e.prefill_chunk);
         bool threw = false;
         try {
             TokenDecoder dec(e, 0, 1, 0, rng, none);

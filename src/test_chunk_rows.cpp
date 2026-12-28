@@ -497,6 +497,27 @@ static void check_polaris_dense() {
 
 int main() {
     try {
+        // Check prompt tails on both projection paths and with a narrower chunk cap.
+        for (bool int8 : {false, true}) {
+            auto next = [=](size_t n) { return Engine::next_chunk(7, n, 1024, int8); };
+            check(next(10) == 8 && next(11) == (POLARIS && !int8 ? 11 : 8), "small prompt boundary");
+            check(next(16) == (POLARIS && !int8 ? 16 : 8) && next(17) == 17, "two small batches");
+            for (size_t n : {32, 64, 96, 128, 160, 224, 256, 288, 320, 352, 512, 992}) {
+                const bool single = POLARIS && (n % 64 == 0 || (!int8 && n <= 128));
+                check(next(n) == n && next(n + 2) == n + 2, "full projection tile and two extra rows");
+                check(next(n + 1) == (single ? n : n + 1), "one extra row");
+            }
+            check(Engine::next_chunk(959, 65, 512, int8, 1024) == (POLARIS ? 64 : 65), "resident last token");
+            check(Engine::next_chunk(960, 65, 512, int8, 1024) == 65, "first RAM token");
+            check(Engine::next_chunk(4096, 65, 512, int8, 1024) == 65, "no extra K/V fetch");
+            for (size_t n = 9; n <= 16; ++n) {
+                const size_t crossing = POLARIS && !int8 && n > 10 ? n : 8;
+                check(Engine::next_chunk(1016, n, 512, int8, 1024) == crossing, "crossing into RAM");
+                check(Engine::next_chunk(1024, n, 512, int8, 1024) == crossing, "empty RAM tail");
+                check(Engine::next_chunk(4096, n, 512, int8, 1024) == (POLARIS && !int8 ? n : 8), "existing RAM tail");
+            }
+            check(Engine::next_chunk(7, 65, 32, int8) == 25 && Engine::next_chunk(7, 33, 7, int8) == 7, "chunk cap");
+        }
         draft_launches();
         check_q8_dispatch();
         if constexpr (POLARIS) {

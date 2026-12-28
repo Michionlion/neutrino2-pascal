@@ -90,8 +90,8 @@ struct Chunks {
     static constexpr uint64_t DEFAULT_MIB = 512;    // enough for 128K tokens in chunks of 256
     std::vector<size_t> ends;
     std::vector<float> last;
-    void plan(size_t tokens, int width, uint64_t limit_mib) {
-        for (size_t at = 0; at < tokens; ends.push_back(at)) at += Neutrino2Engine::next_chunk(at, tokens - at, width);
+    void plan(size_t tokens, int width, uint64_t limit_mib, bool int8) {
+        for (size_t at = 0; at < tokens; ends.push_back(at)) at += Neutrino2Engine::next_chunk(at, tokens - at, width, int8);
         // --ctx is an int and limits the number of chunks, so the product cannot overflow. limit_mib << 20 was checked.
         static_assert(ROW < (UINT64_MAX >> 32));
         const uint64_t need = ends.size() * ROW, mib = (need + (1 << 20) - 1) >> 20;
@@ -243,7 +243,7 @@ int main(int argc, char** argv) {
         if (chunk_ram && !chunk) throw std::runtime_error("--chunk-ram needs --chunk");
         if (chunk_ram > (UINT64_MAX >> 20)) throw std::runtime_error("invalid --chunk-ram");
         Chunks chunks;
-        if (chunk) chunks.plan(ids.size() - 1, chunk, chunk_ram ? chunk_ram : Chunks::DEFAULT_MIB);
+        if (chunk) chunks.plan(ids.size() - 1, chunk, chunk_ram ? chunk_ram : Chunks::DEFAULT_MIB, int8_passes != 0);
 
         NewFile tsv, dump;
         tsv.open(tsv_path);
