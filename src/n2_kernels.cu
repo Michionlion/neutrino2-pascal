@@ -86,7 +86,9 @@ __device__ __forceinline__ float short_conv(float x, float h1, float h2, float h
 // Expert inputs are quantized once, by the kernel that rotates them: per sub-block of 576 values N2_XQ int4, namely 144 x int8x4, then
 // { scale as float, 128 * sum of the quantized values (see trellis_decode), 0, 0 }.
 #define N2_XQ 37
-// One warp quantizes one sub-block, from global or shared memory, into q[0..35] and returns that last int4.
+// Fused Polaris decode packs (|q2|, |q0|) and (|q3|, |q1|) into two 24-bit operands.
+// The upper byte of the first holds signs for the next int4. The bias is 128 * sum(abs(q)).
+template <bool PACKED = false>
 __device__ __forceinline__ int4 quantize_576(const float4* x, int4* q, int lane) {
     float am = 0.0f;
     #pragma unroll
@@ -97,25 +99,56 @@ __device__ __forceinline__ int4 quantize_576(const float4* x, int4* q, int lane)
     #pragma unroll
     for (int m = 16; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, m));
     const float inv_s = (am > 1e-12f) ? (127.0f / am) : 0.0f;
+#ifdef __HIP__
+    uint32_t signs[5] = {};
+    uint2 pairs[5];
+#endif
     int sum = 0;
     #pragma unroll
     for (int i = lane; i < 144; i += 32) {
         const float4 v = x[i];
         const int q0 = max(-127, min(127, __float2int_rn(v.x * inv_s))), q1 = max(-127, min(127, __float2int_rn(v.y * inv_s)));
         const int q2 = max(-127, min(127, __float2int_rn(v.z * inv_s))), q3 = max(-127, min(127, __float2int_rn(v.w * inv_s)));
-        reinterpret_cast<uint32_t*>(q)[i] = (q0 & 255) | ((q1 & 255) << 8) | ((q2 & 255) << 16) | ((uint32_t)q3 << 24);
-        sum += q0 + q1 + q2 + q3;
+        const uint32_t word = (q0 & 255) | ((q1 & 255) << 8) | ((q2 & 255) << 16) | ((uint32_t)q3 << 24);
+#ifdef __HIP__
+        if constexpr (PACKED) {
+            const uint32_t sign = (word >> 7) & 0x01010101u;
+            const uint32_t mag = (word ^ (sign * 255u)) + sign;
+            signs[i >> 5] = (sign * 0x08102040u) & 0x78000000u;
+            pairs[i >> 5] = make_uint2(__builtin_amdgcn_perm(mag, mag, 0x0c000c02u),
+                                       __builtin_amdgcn_perm(mag, mag, 0x0c010c03u));
+            sum = __builtin_amdgcn_sad_u8(mag, 0, sum);
+        } else
+#endif
+        {
+            reinterpret_cast<uint32_t*>(q)[i] = word;
+            sum += q0 + q1 + q2 + q3;
+        }
     }
+#ifdef __HIP__
+    if constexpr (PACKED) {
+        // Five strips of 32, 32, 32, 32 and 16 words. At a strip boundary,
+        // lanes 0 and 1 supply the first two signs of the next strip (with wrap).
+        #pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            const int i = k * 32 + lane;
+            const uint32_t mask = lane < 2 ? signs[k == 4 ? 0 : k + 1] : signs[k];
+            const uint32_t next = __shfl_sync(0xffffffffu, mask, (lane + 2) & (k == 4 ? 15 : 31));
+            if (i < 144) reinterpret_cast<uint2*>(q)[i] = make_uint2(pairs[k].x | next, pairs[k].y);
+        }
+    }
+#endif
     #pragma unroll
     for (int m = 16; m >= 1; m >>= 1) sum += __shfl_xor_sync(0xFFFFFFFFu, sum, m);
     return make_int4(__float_as_int((am > 1e-12f) ? (am * (1.0f / 127.0f)) : 0.0f), sum * 128, 0, 0);
 }
 // Load a quantized sub-block into shared memory. Returns { scale, 128 * sum }.
-template <int LANES = 32>
+template <int LANES = 32, int STRIDE = N2_XQ>
 __device__ __forceinline__ int4 load_xq(const int4* __restrict__ x, int4* s_xq, int lane) {
+    constexpr int count = STRIDE - 1;
     #pragma unroll
-    for (int i = lane; i < 36; i += LANES) s_xq[i] = __ldg(x + i);
-    return __ldg(x + 36);
+    for (int i = lane; i < count; i += LANES) s_xq[i] = __ldg(x + i);
+    return __ldg(x + count);
 }
 #ifdef N2_BLACKWELL
 // Loads that are issued before the next barrier. ptxas may postpone an __ldg to its first use, past a barrier or into a
@@ -779,7 +812,7 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(128, 4) n2_msg_gate_apply_batch(
 // row, except row eight, which uses the whole block. A split block rotates
 // three rows. Quantized group g starts at 576*g = 256*(2*g) + 64*g, so two
 // neighbors recompute their boundary row but write disjoint 576-value groups.
-template <bool QUANT, bool SPLIT = false>
+template <bool QUANT, bool SPLIT = false, bool PACKED = false>
 __device__ __forceinline__ void r51_rotate_2304(const float* vals, const float* Q, float (*buf)[256],
                                                  void* out, size_t offset, int tok, int group = 0) {
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
@@ -816,9 +849,10 @@ __device__ __forceinline__ void r51_rotate_2304(const float* vals, const float* 
         __syncthreads();
         if (wid < (SPLIT ? 1 : 4)) {
             const int g = SPLIT ? group : wid;
-            int4* dst = static_cast<int4*>(out) + ((size_t)tok * 4 + g) * N2_XQ;
-            const int4 e = quantize_576(reinterpret_cast<const float4*>(xr) + g * (SPLIT ? 16 : 144), dst, lane);
-            if (lane == 0) dst[36] = e;
+            constexpr int stride = PACKED ? n2_launch::DecodeXQ : N2_XQ;
+            int4* dst = static_cast<int4*>(out) + ((size_t)tok * 4 + g) * stride;
+            const int4 e = quantize_576<PACKED>(reinterpret_cast<const float4*>(xr) + g * (SPLIT ? 16 : 144), dst, lane);
+            if (lane == 0) dst[stride - 1] = e;
         }
     }
 }
@@ -2677,7 +2711,7 @@ __device__ __forceinline__ bool norm_project(
         }
         #pragma unroll
         for (int b = 0; b < 9; ++b) x[b] *= sn[b];
-        r51_rotate_2304<ROUTER, true>(x, s_Q, reinterpret_cast<float (*)[256]>(s_x), x_rot_out, st * 2304, 0, group);
+        r51_rotate_2304<ROUTER, true, POLARIS && ROUTER>(x, s_Q, reinterpret_cast<float (*)[256]>(s_x), x_rot_out, st * 2304, 0, group);
         return false;
     }
     #pragma unroll
@@ -2846,9 +2880,24 @@ __device__ __forceinline__ uint32_t trellis_mix(uint32_t h) {
     return h ^ bfe32<7, 9>(h);
 }
 #ifdef __HIP__
-__device__ __forceinline__ uint2 trellis_indices(uint32_t h) {
+template <bool PACKED = false>
+__device__ __forceinline__ uint2 trellis_indices(uint32_t h, bool high = false) {
+    if (high) {
+        asm("v_mul_u32_u24_sdwa %0, %1, %2 dst_unused:UNUSED_PAD src0_sel:WORD_1 src1_sel:DWORD"
+            : "=v"(h) : "v"(h), "v"(34997));
+        h ^= bfe32<7, 9>(h);
+    } else h = trellis_mix(h);
     // Fold the four-byte LDS stride into the multiply. Hash bits 0..15 now occupy bits 2..17.
-    h = mulw16<56109 * 4>(trellis_mix(h));
+    h = mulw16<56109 * 4>(h);
+    if constexpr (PACKED) {
+        // Keep the masks in scalar registers and both offsets aligned.
+        uint32_t top, lo;
+        asm("v_and_b32 %0, %2, %1" : "=v"(top) : "v"(h >> 9), "s"(0x1fc));
+        asm("v_and_b32 %0, %2, %1" : "=v"(lo)  : "v"(h),      "s"(0xffc));
+        __builtin_assume(!(lo & 3));
+        __builtin_assume(!(top & 3));
+        return make_uint2((lo ^ top) >> 2, 1024 + (top >> 2));
+    }
     const uint32_t top = (h >> 9) & 0x1fcu;
     return make_uint2(((h ^ top) & 0xffcu) >> 2, 1024 + (top >> 2));
 }
@@ -2887,7 +2936,7 @@ __device__ __forceinline__ uint32_t trellis_decode(uint32_t h, const uint32_t* _
 // Reads the states of one lane's sub-block of 576 weights: 9 chunks of 16 states. A state is 16 bits of a bit stream (first bit = highest
 // bit of the first word) and ends RATE bits after the one before; the first ones begin in the last word of the sub-block. A chunk has
 // RATE * 16 bits per lane: 32-bit words, then 16 bits if RATE is odd, each word stored for all 32 lanes (the first 2 or 4 as a vector).
-template <int RATE, bool STREAM = false>
+template <int RATE, bool STREAM = false, bool FUSED = false>
 struct TrellisReader {
     static constexpr int N = (RATE + 1) / 2;        // words per chunk. An odd rate's last word repeats 16 bits of the one before.
     const uint8_t* ch;
@@ -2953,6 +3002,20 @@ struct TrellisReader {
 #endif
         load(ahead, false);
     }
+#ifdef __HIP__
+    // For fused decode, keep a compact window until each pair of LDS reads.
+    __device__ __forceinline__ static uint2 indices(const uint32_t* h, int j) {
+        if constexpr (!FUSED) return trellis_indices(h[j]);
+        if constexpr (RATE == 4 || RATE == 8)
+            return trellis_indices<true>(h[j], j & (8 / RATE));
+        const int i = word(j) + 1, r = shift(j);
+        const uint32_t st = r > 16 ? __funnelshift_r(h[i], h[i - 1], r) : h[i] >> r;
+        uint32_t v;
+        asm("v_xor_b32_sdwa %0, %1, %1 dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:DWORD"
+            : "=v"(v) : "v"(st));
+        return trellis_indices<true>(v);
+    }
+#endif
     // State j ends this many bits before the end of its word.
     __device__ static constexpr int word(int j) { return ((j + 1) * RATE - 1) / 32; }
     __device__ static constexpr int shift(int j) { return 32 * (word(j) + 1) - (j + 1) * RATE - ((RATE & 1) && word(j) == N - 1 ? 16 : 0); }
@@ -2981,13 +3044,21 @@ struct TrellisReader {
         } else
 #endif
         if (prefetch && k < 8) { ch += 64 * RATE; load(ahead, false); }
+        if constexpr (FUSED && RATE != 4 && RATE != 8) {
+            #pragma unroll
+            for (int i = 0; i <= N; ++i) h[i] = w[i];
+            w0 = w[N];
+            return;
+        }
         #pragma unroll
         for (int j = 0; j < 16; ++j) {
             const int i = word(j) + 1, r = shift(j);
             if (shared(j) || (r & 7) == 0) {
                 const uint32_t xs = r & 7 ? __funnelshift_r(x[i], x[i - 1], r & 7) : x[i];
                 const uint32_t ps = r & 7 ? __funnelshift_r(p[i], p[i - 1], r & 7) : p[i];
-                h[j] = prmt32(xs, ps, (r >> 3) | ((4u + (r >> 3)) << TRELLIS_SEL_BITS));
+                // At rates 4 and 8 both halfwords feed the hash, so one permutation serves two states.
+                if constexpr (FUSED) h[j] = prmt32(xs, ps, (r & 16) ? 0x06020703u : 0x04000501u);
+                else h[j] = prmt32(xs, ps, (r >> 3) | ((4u + (r >> 3)) << TRELLIS_SEL_BITS));
             } else {
                 const uint32_t st = r > 16 ? __funnelshift_r(w[i], w[i - 1], r) : w[i] >> r;
 #ifdef __HIP__
@@ -3044,15 +3115,49 @@ __device__ __forceinline__ void trellis_short_pair(
 }
 #endif
 
+#ifdef __HIP__
+__device__ __forceinline__ uint2 trellis_abs_signs(uint2 p, int previous) {
+    // XOR the four activation signs into the selector byte offset, bits 3..6.
+    uint32_t offset;
+    asm("v_xor_b32_sdwa %0, %1, %2 dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:BYTE_3"
+        : "=v"(offset) : "v"((p.y - 1024) << 2), "v"(previous));
+    __builtin_assume(!(offset & 3));
+    return make_uint2(p.x, 1024 + (offset >> 2));
+}
+__device__ __forceinline__ uint32_t trellis_abs_product(uint32_t w, int x) {
+    uint32_t p;
+    asm("v_mul_u32_u24 %0, %1, %2" : "=v"(p) : "v"(w), "v"(x));
+    return p;
+}
+// For unsigned biased weights and |x|, each low product fits 16 bits and
+// each high cross sum is at most 2*255*127. Add the two high halves in 32 bits.
+__device__ __forceinline__ int trellis_abs_dot(uint2 pair, int x, int y, int acc) {
+    uint32_t neg, lo;
+    asm("v_sub_u32 %0, vcc, %2, %1" : "=v"(neg) : "v"(pair.x), "s"(0x01010100) : "vcc");
+    const uint32_t w = prmt32(pair.x, neg, pair.y);
+    asm("v_and_b32 %0, %2, %1" : "=v"(lo) : "v"(w), "s"(0x00ff00ff));
+    const uint32_t p = trellis_abs_product(lo, x);
+    const uint32_t q = trellis_abs_product(prmt32(w, w, 0x0c030c01u), y);
+    int sum;
+    asm("v_add_u32_sdwa %0, vcc, %1, %2 dst_unused:UNUSED_PAD src0_sel:WORD_1 src1_sel:WORD_1"
+        : "=v"(sum) : "v"(p), "v"(q) : "vcc");
+    return acc + sum;
+}
+#endif
+
 // Small groups share the same decoded weights. On Blackwell y_v4 holds
 // the remaining NT - 1 inputs, each packed into 36 consecutive int4s.
 // Only the Polaris two-token kernel uses signed pairs without the +128 weight bias.
-template <int RATE, int NT>
+template <int RATE, int NT, bool PACKED>
 __device__ __forceinline__ auto trellis_subblock_dot(
     const uint8_t* __restrict__ sub_ptr, const int4* __restrict__ x_v4, const int4* __restrict__ y_v4,
     const uint32_t* __restrict__ s_lut, const uint32_t* __restrict__ codebook, int lane
 ) {
-    TrellisReader<RATE, POLARIS> reader(sub_ptr, lane);
+    TrellisReader<RATE, POLARIS, PACKED> reader(sub_ptr, lane);
+#ifdef __HIP__
+    int4 x;
+    if constexpr (PACKED) x = x_v4[n2_launch::DecodeXQ - 2];  // Last int4 carries the first signs.
+#endif
 #ifdef N2_BLACKWELL
     int32_t more[3][4] = {};
 #endif
@@ -3065,19 +3170,24 @@ __device__ __forceinline__ auto trellis_subblock_dot(
         // Overlap two random LUT lookups with the next pair of hashes.
         // Schedule barriers constrain the compiler only, with no device synchronization.
         uint2 words[2];
-        int4 x, y;
+        int4 y;
         #pragma unroll
         for (int j = 0; j <= 16; j += 2) {
             uint2 p0, p1;
             if (j < 16) {
-                p0 = trellis_indices(h[j]);
-                p1 = trellis_indices(h[j + 1]);
+                p0 = reader.indices(h, j);
+                p1 = reader.indices(h, j + 1);
             }
             __builtin_amdgcn_sched_barrier(0);
             if (j) {
                 if constexpr (NT == 2) {
                     trellis_short_pair(trellis_unpack(words[0]), x.x, x.y, y.x, y.y, a0, a2);
                     trellis_short_pair(trellis_unpack(words[1]), x.z, x.w, y.z, y.w, a1, a3);
+                } else if constexpr (PACKED) {
+                    // Wait for the four random LDS words together.
+                    asm("" : "+v"(words[0].x), "+v"(words[0].y), "+v"(words[1].x), "+v"(words[1].y));
+                    a0 = trellis_abs_dot(words[0], x.x, x.y, a0);
+                    a1 = trellis_abs_dot(words[1], x.z, x.w, a1);
                 } else {
                     a0 = trellis_dot4(trellis_unpack(words[0]), (j & 2) ? x.x : x.z, a0);
                     a1 = trellis_dot4(trellis_unpack(words[1]), (j & 2) ? x.y : x.w, a1);
@@ -3088,6 +3198,10 @@ __device__ __forceinline__ auto trellis_subblock_dot(
                 if constexpr (NT == 2) {
                     x = x_v4[k * 8 + j / 2];
                     y = y_v4[k * 8 + j / 2];
+                } else if constexpr (PACKED) {
+                    p0 = trellis_abs_signs(p0, x.x);
+                    p1 = trellis_abs_signs(p1, x.z);
+                    x = x_v4[k * 8 + j / 2];
                 } else if (!(j & 2)) x = x_v4[k * 4 + j / 4];
                 words[0] = trellis_read(p0, s_lut);
                 words[1] = trellis_read(p1, s_lut);
@@ -3136,23 +3250,24 @@ __device__ __forceinline__ auto trellis_subblock_dot(
     return make_int2((a0 + a1) + (a2 + a3), 0);
 #endif
 }
-template <int NT>
+template <int NT, bool PACKED = false>
 __device__ __forceinline__ auto trellis_short_rate(
     int rate, const uint8_t* sp, const int4* x, const int4* y, const uint32_t* s_lut, const uint32_t* codebook, int lane
 ) {
     switch (rate) {
-        case 4:  return trellis_subblock_dot<4, NT>(sp, x, y, s_lut, codebook, lane);
-        case 5:  return trellis_subblock_dot<5, NT>(sp, x, y, s_lut, codebook, lane);
-        case 6:  return trellis_subblock_dot<6, NT>(sp, x, y, s_lut, codebook, lane);
-        case 7:  return trellis_subblock_dot<7, NT>(sp, x, y, s_lut, codebook, lane);
-        default: return trellis_subblock_dot<8, NT>(sp, x, y, s_lut, codebook, lane);
+        case 4:  return trellis_subblock_dot<4, NT, PACKED>(sp, x, y, s_lut, codebook, lane);
+        case 5:  return trellis_subblock_dot<5, NT, PACKED>(sp, x, y, s_lut, codebook, lane);
+        case 6:  return trellis_subblock_dot<6, NT, PACKED>(sp, x, y, s_lut, codebook, lane);
+        case 7:  return trellis_subblock_dot<7, NT, PACKED>(sp, x, y, s_lut, codebook, lane);
+        default: return trellis_subblock_dot<8, NT, PACKED>(sp, x, y, s_lut, codebook, lane);
     }
 }
+template <bool PACKED = false>
 __device__ __forceinline__ float trellis_subblock_rate1(
     const uint8_t* __restrict__ sub_ptr, const int4* __restrict__ s_xq, int4 xe, const uint32_t* __restrict__ s_lut,
     const uint32_t* __restrict__ codebook, int lane, int rate
 ) {     // xe: what load_xq returned
-    const int32_t acc = trellis_short_rate<1>(rate, sub_ptr, s_xq, nullptr, s_lut, codebook, lane).x;
+    const int32_t acc = trellis_short_rate<1, PACKED>(rate, sub_ptr, s_xq, nullptr, s_lut, codebook, lane).x;
     return (float)(acc - xe.y) * __int_as_float(xe.x);
 }
 
@@ -3270,9 +3385,10 @@ __device__ __forceinline__ void swiglu_rotate_dn(
     __syncthreads();
 }
 
+template <bool PACKED = false>
 __device__ __forceinline__ void store_rotated_dn(float (&buf)[9][128], int4* dst, int wid, int lane) {
-    const int4 e = quantize_576(reinterpret_cast<const float4*>(&buf[0][0]) + wid * 144, dst, lane);
-    if (lane == 0) dst[36] = e;
+    const int4 e = quantize_576<PACKED>(reinterpret_cast<const float4*>(&buf[0][0]) + wid * 144, dst, lane);
+    if (lane == 0) dst[(PACKED ? n2_launch::DecodeXQ : N2_XQ) - 1] = e;
 }
 
 // ============================================================================
@@ -3291,7 +3407,7 @@ extern "C" __global__ void n2_moe_gu_swiglu_1tok(
     float* __restrict__ gu_out,              // [8, 2304]
     const float* __restrict__ dn_signs,      // [1152]
     const float* __restrict__ dn_Q9,         // [9, 9]
-    int4* __restrict__ dn_rot_out,           // [8, 2, N2_XQ]
+    int4* __restrict__ dn_rot_out,           // [8, 2, DecodeXQ]
     uint32_t* __restrict__ done_cnt          // [8], zero-initialized (self-resets to 0!)
 ) {
     constexpr int THREADS = n2_launch::GateUpThreads;
@@ -3306,7 +3422,7 @@ extern "C" __global__ void n2_moe_gu_swiglu_1tok(
 
     // last_block synchronizes the projection before the last CTA reuses its scratch.
     union Scratch {
-        struct { uint32_t lut[N2_TRELLIS_LUT]; int4 xq[4][36]; float red[THREADS]; } dot;
+        struct { uint32_t lut[N2_TRELLIS_LUT]; int4 xq[4][n2_launch::DecodeXQ - 1]; float red[THREADS]; } dot;
         struct { float buf[9][128]; float q[81]; } rotation;
     };
     __shared__ Scratch scratch;
@@ -3315,8 +3431,8 @@ extern "C" __global__ void n2_moe_gu_swiglu_1tok(
     auto& s_red = scratch.dot.red;
 
     stage_trellis_lut<THREADS>(s_lut, exp_lut_i8);
-    const int4* xq = x_rot + (size_t)sub * N2_XQ;
-    const int4 xe = POLARIS && tid >= 128 ? __ldg(xq + 36) : load_xq(xq, s_xq[sub], lane);
+    const int4* xq = x_rot + (size_t)sub * n2_launch::DecodeXQ;
+    const int4 xe = load_xq<POLARIS ? 64 : 32, n2_launch::DecodeXQ>(xq, s_xq[sub], POLARIS ? lane + (tid >> 7) * 32 : lane);
     __syncthreads();
 
     uint32_t eid = top8_ids[slot];
@@ -3331,7 +3447,7 @@ extern "C" __global__ void n2_moe_gu_swiglu_1tok(
     for (int t = 0; t < TILES; ++t) {
         int tile = tile0 + t;
         const uint8_t* sub_ptr = ebase + ((size_t)tile * 4 + sub) * sub_bytes;
-        float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, exp_lut_i8, lane, rate);
+        float part = trellis_subblock_rate1<POLARIS>(sub_ptr, s_xq[sub], xe, s_lut, exp_lut_i8, lane, rate);
         s_red[tid] = part;
         __syncthreads();
 
@@ -3349,7 +3465,7 @@ extern "C" __global__ void n2_moe_gu_swiglu_1tok(
 
     auto& s_buf = scratch.rotation.buf;
     swiglu_rotate_dn<THREADS>(out_base, dn_signs, dn_Q9, scratch.rotation.q, s_buf);
-    if (wid < 2) store_rotated_dn(s_buf, dn_rot_out + ((size_t)slot * 2 + wid) * N2_XQ, wid, lane);
+    if (wid < 2) store_rotated_dn<POLARIS>(s_buf, dn_rot_out + ((size_t)slot * 2 + wid) * n2_launch::DecodeXQ, wid, lane);
 }
 
 // ============================================================================
@@ -3463,7 +3579,7 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(128, 4) n2_moe_dn_reduce_1tok(
     const uint4* __restrict__ moe_meta,      // [128]
     const uint32_t* __restrict__ top8_ids,   // [8]
     const float* __restrict__ top8_weights,  // [8]
-    const int4* __restrict__ dn_rot,         // [8, 2, N2_XQ], quantized
+    const int4* __restrict__ dn_rot,         // [8, 2, DecodeXQ], quantized
     const uint32_t* __restrict__ exp_lut_i8, // [1024]
     float* __restrict__ dn_out,              // [8, 2304]
     const float* __restrict__ sconv_w,       // [2304, 4]
@@ -3481,13 +3597,13 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(128, 4) n2_moe_dn_reduce_1tok(
     const int lane = tid & 31;
 
     __shared__ uint32_t s_lut[N2_TRELLIS_LUT];
-    __shared__ int4 s_xq[2][36];
+    __shared__ int4 s_xq[2][n2_launch::DecodeXQ - 1];
     __shared__ float s_red[128];
 
     stage_trellis_lut<128>(s_lut, exp_lut_i8);
-    const int4* xq = dn_rot + ((size_t)slot * 2 + sub) * N2_XQ;
-    if (t_in == 0) load_xq(xq, s_xq[sub], lane);
-    const int4 xe = __ldg(xq + 36);
+    const int4* xq = dn_rot + ((size_t)slot * 2 + sub) * n2_launch::DecodeXQ;
+    if (POLARIS || t_in == 0) load_xq<POLARIS ? 64 : 32, n2_launch::DecodeXQ>(xq, s_xq[sub], lane + t_in * 32);
+    const int4 xe = __ldg(xq + n2_launch::DecodeXQ - 1);
     __syncthreads();
 
     const uint32_t eid = top8_ids[slot];
@@ -3497,7 +3613,7 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(128, 4) n2_moe_dn_reduce_1tok(
     const int tile = tile_pair + t_in;
     const uint8_t* sub_ptr = dn_pay + (size_t)meta.w + ((size_t)tile * 2 + sub) * sub_bytes;
 
-    const float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, exp_lut_i8, lane, rate);
+    const float part = trellis_subblock_rate1<POLARIS>(sub_ptr, s_xq[sub], xe, s_lut, exp_lut_i8, lane, rate);
     s_red[tid] = part;
     __syncthreads();
 
@@ -5119,10 +5235,7 @@ __device__ __forceinline__ void dense_rows(const void* __restrict__ pay, const u
             // Wider tiles keep more warps resident with the running totals in the output rows.
             #pragma unroll
             for (int t = 0; t < NT; ++t) {
-                if (t >= nt) {
-                    if constexpr (POLARIS) continue;
-                    else break;
-                }
+                if (t >= nt) break;
                 float* o = out + (size_t)(tok0 + t) * width + (tile0 << 5) + lane;
                 #pragma unroll
                 for (int r = 0; r < R; ++r) o[r << 5] = (s == 0) ? part[r][t] : o[r << 5] + part[r][t];
@@ -5154,6 +5267,20 @@ __device__ __forceinline__ void eora_rows(float* __restrict__ out, int width, co
 }
 
 #ifdef __HIP__
+// Each lane supplies one row's weights to its quad. DPP broadcasts each
+// weight in the MAC, preserving native_mac's FP32 order and rounding.
+// On gfx803, source the broadcast weights directly from LDS. Recheck DPP
+// wait states with a new compiler or if a VALU instruction produces them.
+template <int R>
+__device__ __forceinline__ float quad_dot4(float a, const float* w, float4 x) {
+    auto mac = [&](float weight, float input) {
+        asm("v_mac_f32_dpp %0, %1, %2 quad_perm:[%3,%3,%3,%3]"
+            : "+v"(a) : "v"(weight), "v"(input), "n"(R));
+    };
+    mac(w[0], x.x); mac(w[1], x.y); mac(w[2], x.z); mac(w[3], x.w);
+    return a;
+}
+
 // In a long prompt, amortize each NF4/NF5 decode across 32 or 64 tokens.
 // Each of 256 threads stages eight weights and updates four rows of 2 or 4 tokens.
 // Keep the same group order and 384-column partials as dense_rows_split.
@@ -5164,7 +5291,9 @@ __device__ __forceinline__ void dense_tiled(
     float* __restrict__ out, int width, const uint16_t* __restrict__ A, const float* __restrict__ u) {
     constexpr int N = NT / 16;
     static_assert(NT == 32 || NT == 64);
-    const int tid = threadIdx.x, row = tid % 16, tok = tid / 16;
+    // A quad updates four consecutive rows, with different tokens in each lane.
+    const int tid = threadIdx.x, lane = tid % 64;
+    const int row = lane & ~3, tok = tid / 64 * 4 + lane % 4;
     const int t0 = blockIdx.x * NT;
     const int rx = tid / 4;
     constexpr int group = NF5 ? 64 : 128, groups = 384 / group;
@@ -5226,18 +5355,26 @@ __device__ __forceinline__ void dense_tiled(
 
                 #pragma unroll
                 for (int c = 0; c < 8; ++c) {
-                    float weights[4][4];
+                    // Issue the LDS reads before consuming the tile.
+                    float weights[4];
                     #pragma unroll
-                    for (int r = 0; r < 4; ++r)
-                        #pragma unroll
-                        for (int k = 0; k < 4; ++k) weights[r][k] = w[c][row + 16 * r][k];
-                    fma_rows_tokens<4, N, 9, 16>(weights, in + tok, c, a);
+                    for (int k = 0; k < 4; ++k) weights[k] = w[c][lane][k];
+                    float4 input[N];
+                    #pragma unroll
+                    for (int n = 0; n < N; ++n) input[n] = in[tok + 16 * n][c];
+                    #pragma unroll
+                    for (int n = 0; n < N; ++n) {
+                        a[0][n] = quad_dot4<0>(a[0][n], weights, input[n]);
+                        a[1][n] = quad_dot4<1>(a[1][n], weights, input[n]);
+                        a[2][n] = quad_dot4<2>(a[2][n], weights, input[n]);
+                        a[3][n] = quad_dot4<3>(a[3][n], weights, input[n]);
+                    }
                 }
             }
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
-                const unsigned step = ((tile + r / 2) * (K / group) + g) * 64 + (r % 2) * 32;
-                const float scale = h2f(__builtin_amdgcn_raw_buffer_load_b16(scales, row * 2, step, 0));
+                const unsigned step = (tile * (K / group) + g) * 64 + r * 2;
+                const float scale = h2f(__builtin_amdgcn_raw_buffer_load_b16(scales, (row / 32) * (K / group) * 64 + (row % 32) * 2, step, 0));
                 #pragma unroll
                 for (int n = 0; n < N; ++n) part[r][n] = __fmaf_rn(a[r][n], scale, part[r][n]);
             }
@@ -5252,7 +5389,7 @@ __device__ __forceinline__ void dense_tiled(
         const int t = t0 + tok + 16 * n;
         if (t < T)
             #pragma unroll
-            for (int r = 0; r < 4; ++r) out[t * width + tile * 32 + row + 16 * r] = sum[r][n];
+            for (int r = 0; r < 4; ++r) out[t * width + tile * 32 + row + r] = sum[r][n];
     }
     if (A && u) {
         __syncthreads();
@@ -5265,7 +5402,7 @@ __device__ __forceinline__ void dense_tiled(
 
 // Run adjacent blocks over different tokens of the same rows so their weight loads hit L2.
 // Batched q (96 row tiles), o_gate (96) and rel (12) projections of n2_attn_qkv_uber.
-// Each of DenseWarps groups handles R row tiles. Each block handles NT tokens.
+// A block handles NT tokens, with R row tiles per group.
 template <int R, int NT>
 __device__ __forceinline__ void attn_q_batch(
     const uint4* __restrict__ q_pay,   const uint16_t* __restrict__ q_sc,
@@ -5274,6 +5411,13 @@ __device__ __forceinline__ void attn_q_batch(
     const float* __restrict__ x_rot, const uint16_t* __restrict__ q_eora_A, const float* __restrict__ q_eora_u,
     float* __restrict__ q_out, float* __restrict__ og_out, float* __restrict__ rel_out, int x_stride, int T
 ) {
+#ifdef __HIP__
+    const int tile = blockIdx.y * R;
+    const bool rel = tile >= 192, gate = tile >= 96;
+    dense_tiled<2304, NT>(rel ? rel_pay : gate ? og_pay : q_pay, rel ? rel_sc : gate ? og_sc : q_sc,
+        x_rot, x_stride, tile - (rel ? 192 : gate ? 96 : 0), T, rel ? rel_out : gate ? og_out : q_out, rel ? 384 : 3072,
+        gate ? nullptr : q_eora_A, gate ? nullptr : q_eora_u);
+#else
     __shared__ float4 s_x[NT][N2_XCH / 4];
     const int tok0 = blockIdx.x * NT;
     const int nt = min(NT, T - tok0);
@@ -5287,11 +5431,12 @@ __device__ __forceinline__ void attn_q_batch(
     const bool active = 204 % (n2_launch::DenseWarps * R) == 0 || gt < 204;
     dense_rows<R, NT, 2304, false>(p, s, tile, x_rot, x_stride, tok0, nt, active, s_x, out, width);
     if (gt < 96 && q_eora_A && q_eora_u) eora_rows<R, NT>(out, width, q_eora_A, q_eora_u, tile, tok0, nt);
+#endif
 }
 
 // Batched k (32 row tiles) and v (32) projections.
 // Global layers read k and v inputs from streams 1 and 2 of x_rot.
-template <int R, int NT, bool NF5, bool WIDE, bool EXPANDED = false>
+template <int R, int NT, bool NF5, bool EXPANDED>
 __device__ __forceinline__ void attn_kv_batch(
     const void* __restrict__ k_pay, const uint16_t* __restrict__ k_sc,
     const void* __restrict__ v_pay, const uint16_t* __restrict__ v_sc,
@@ -5299,24 +5444,22 @@ __device__ __forceinline__ void attn_kv_batch(
     int is_sliding, int x_stride, int T
 ) {
     const int tok0 = blockIdx.x * NT;
-    const int nt = min(NT, T - tok0);
-    constexpr int warps = WIDE ? 1 : n2_launch::DenseWarps;
-    static_assert(32 % (warps * R) == 0);
-    const int gt = (blockIdx.y * warps + (WIDE ? 0 : threadIdx.x >> 5)) * R;
+    [[maybe_unused]] const int nt = min(NT, T - tok0);
+    constexpr int groups = n2_launch::DenseGroups;
+    static_assert(32 % (groups * R) == 0);
+    const int gt = (blockIdx.y * groups + (POLARIS ? 0 : threadIdx.x >> 5)) * R;
     const bool is_v = gt >= 32;
     const float* x = x_rot + (is_sliding ? 0 : (is_v ? 4608 : 2304));
     const void* pay = is_v ? v_pay : k_pay;
     auto sc = is_v ? v_sc : k_sc;
     auto out = is_v ? v_out : k_out;
 #ifdef __HIP__
-    if constexpr (WIDE)
-        dense_tiled<2304, NT, NF5>(pay, sc, x, x_stride, gt & 31, T, out, 1024, nullptr, nullptr);
-    else
+    dense_tiled<2304, NT, NF5>(pay, sc, x, x_stride, gt & 31, T, out, 1024, nullptr, nullptr);
+#else
+    __shared__ float4 s_x[NT][N2_XCH / 4];
+    dense_rows<R, NT, 2304, NF5, EXPANDED ? DensePath::ExpandedNF5 : DensePath::Standard>(
+        pay, sc, gt & 31, x, x_stride, tok0, nt, true, s_x, out, 1024);
 #endif
-    {
-        __shared__ float4 s_x[NT][N2_XCH / 4];
-        dense_rows<R, NT, 2304, NF5, EXPANDED ? DensePath::ExpandedNF5 : DensePath::Standard>(pay, sc, gt & 31, x, x_stride, tok0, nt, true, s_x, out, 1024);
-    }
 }
 
 // Batched O projection (3072 -> 2304) with EoRA.
@@ -5325,6 +5468,9 @@ __device__ __forceinline__ void oproj_batch(
     const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
     const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
 ) {
+#ifdef __HIP__
+    dense_tiled<3072, NT>(o_pay, o_sc, o_rot, 3072, blockIdx.y * R, T, out, 2304, o_eora_A, o_eora_u);
+#else
     __shared__ float4 s_x[NT][N2_XCH / 4];
     const int tok0 = blockIdx.x * NT;
     const int nt = min(NT, T - tok0);
@@ -5332,6 +5478,7 @@ __device__ __forceinline__ void oproj_batch(
     const int tile = (blockIdx.y * n2_launch::DenseWarps + (threadIdx.x >> 5)) * R;
     dense_rows<R, NT, 3072, false>(o_pay, o_sc, tile, o_rot, 3072, tok0, nt, true, s_x, out, 2304);
     if (o_eora_A && o_eora_u) eora_rows<R, NT>(out, 2304, o_eora_A, o_eora_u, tile, tok0, nt);
+#endif
 }
 
 #define N2_DENSE_NT n2_launch::QTokens        // Q tokens per block (engine: DENSE_NT)
@@ -5345,11 +5492,8 @@ extern "C" __global__ void __launch_bounds__(256) n2_attn_q_batch_wide(
     const float* __restrict__ x_rot, const uint16_t* __restrict__ q_eora_A, const float* __restrict__ q_eora_u,
     float* __restrict__ q_out, float* __restrict__ og_out, float* __restrict__ rel_out, int x_stride, int T
 ) {
-    int tile = blockIdx.y * 2;
-    const bool rel = tile >= 192, gate = tile >= 96;
-    dense_tiled<2304, n2_launch::WideQKV>(rel ? rel_pay : gate ? og_pay : q_pay, rel ? rel_sc : gate ? og_sc : q_sc,
-        x_rot, x_stride, tile - (rel ? 192 : gate ? 96 : 0), T, rel ? rel_out : gate ? og_out : q_out, rel ? 384 : 3072,
-        gate ? nullptr : q_eora_A, gate ? nullptr : q_eora_u);
+    attn_q_batch<N2_DENSE_ROWS, n2_launch::WideQKV>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, x_rot, q_eora_A, q_eora_u,
+                                                       q_out, og_out, rel_out, x_stride, T);
 }
 #endif
 extern "C" __global__ void N2_LAUNCH_BOUNDS(n2_launch::DenseThreads, n2_launch::DenseMinBlocks) n2_attn_q_batch(
@@ -5362,29 +5506,29 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(n2_launch::DenseThreads, n2_launch::
     attn_q_batch<N2_DENSE_ROWS, N2_DENSE_NT>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, x_rot, q_eora_A, q_eora_u,
                                              q_out, og_out, rel_out, x_stride, T);
 }
-#define N2_KV_BATCH(NAME, NF5, R, NT, WIDE, EXPANDED) \
-extern "C" __global__ void N2_LAUNCH_BOUNDS(WIDE ? 256 : n2_launch::DenseThreads, n2_launch::DenseMinBlocks) NAME( \
+#define N2_KV_BATCH(NAME, NF5, R, NT, EXPANDED) \
+extern "C" __global__ void N2_LAUNCH_BOUNDS(n2_launch::DenseThreads, n2_launch::DenseMinBlocks) NAME( \
     const void* __restrict__ k_pay, const uint16_t* __restrict__ k_sc, \
     const void* __restrict__ v_pay, const uint16_t* __restrict__ v_sc, \
     const float* __restrict__ x_rot, float* __restrict__ k_out, float* __restrict__ v_out, \
     int is_sliding, int x_stride, int T \
 ) { \
-    attn_kv_batch<R, NT, NF5, WIDE, EXPANDED>(k_pay, k_sc, v_pay, v_sc, x_rot, k_out, v_out, is_sliding, x_stride, T); \
+    attn_kv_batch<R, NT, NF5, EXPANDED>(k_pay, k_sc, v_pay, v_sc, x_rot, k_out, v_out, is_sliding, x_stride, T); \
 }
 // NF5 spends more instructions decoding a weight. 13 tokens give 160 blocks for T = 256, four waves on GP106.
-N2_KV_BATCH(n2_attn_kv_batch_nf4, false, n2_launch::KV4Rows, n2_launch::KV4Tokens, false, false)
-N2_KV_BATCH(n2_attn_kv_batch_nf5, true, n2_launch::KV5Rows, n2_launch::KV5Tokens, false, false)
+N2_KV_BATCH(n2_attn_kv_batch_nf4, false, n2_launch::KV4Rows, n2_launch::KV4Tokens, false)
+N2_KV_BATCH(n2_attn_kv_batch_nf5, true, n2_launch::KV5Rows, n2_launch::KV5Tokens, false)
 #ifdef N2_BLACKWELL
-N2_KV_BATCH(n2_attn_kv_batch_nf5_expanded, true, n2_launch::KV5ExpandedRows, n2_launch::KV5ExpandedTokens, false, true)
+N2_KV_BATCH(n2_attn_kv_batch_nf5_expanded, true, n2_launch::KV5ExpandedRows, n2_launch::KV5ExpandedTokens, true)
 #endif
 #ifdef __HIP__
-N2_KV_BATCH(n2_attn_kv_batch_nf4_wide, false, 2, n2_launch::WideQKV, true, false)
-N2_KV_BATCH(n2_attn_kv_batch_nf5_wide, true,  2, n2_launch::WideQKV, true, false)
+N2_KV_BATCH(n2_attn_kv_batch_nf4_wide, false, n2_launch::KV4Rows, n2_launch::WideQKV, false)
+N2_KV_BATCH(n2_attn_kv_batch_nf5_wide, true,  n2_launch::KV5Rows, n2_launch::WideQKV, false)
 extern "C" __global__ void __launch_bounds__(256) n2_oproj_batch_wide(
     const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
     const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
 ) {
-    dense_tiled<3072, n2_launch::WideO>(o_pay, o_sc, o_rot, 3072, blockIdx.y * 2, T, out, 2304, o_eora_A, o_eora_u);
+    oproj_batch<N2_DENSE_ROWS, n2_launch::WideO>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, out, T);
 }
 #endif
 extern "C" __global__ void N2_LAUNCH_BOUNDS(n2_launch::DenseThreads, n2_launch::DenseMinBlocks) n2_oproj_batch(
@@ -5889,7 +6033,7 @@ template <int NT, int ACTIVE, bool SPLIT>
 __device__ __forceinline__ void trellis_chunk_dot(
     const uint32_t* h, const uint32_t* lut, const int* rows, int* dots
 ) {
-    constexpr int UNROLL = SPLIT ? 1 : 16;
+    constexpr int UNROLL = SPLIT ? 1 : ACTIVE < NT ? 4 : 16;
     #pragma unroll UNROLL
     for (int q = 0; q < 16; ++q) {
         const uint2 w = trellis_w_pairs(trellis_decode(h[q], lut));
@@ -5910,6 +6054,15 @@ __device__ __forceinline__ void trellis_chunk_dot(
     }
 }
 
+// Skip padding tokens by rounding the count up to an even width, from 4 in mid segments and 10 in large ones.
+template <int NT, int ACTIVE = NT == N2_MOE_MID ? 4 : N2_MOE_MID + 2>
+__device__ __forceinline__ void trellis_chunk_even(
+    int cnt, const uint32_t* h, const uint32_t* lut, const int* rows, int* dots
+) {
+    if constexpr (ACTIVE < NT) if (cnt > ACTIVE) return trellis_chunk_even<NT, ACTIVE + 2>(cnt, h, lut, rows, dots);
+    trellis_chunk_dot<NT, ACTIVE, false>(h, lut, rows, dots);
+}
+
 // Only the bitstream read depends on rate. Share the unrolled dot loop across all rates.
 template <int RATE>
 __device__ __forceinline__ void trellis_chunk(const uint8_t* p, int lane, int k, uint32_t& carry, uint32_t* h) {
@@ -5918,9 +6071,9 @@ __device__ __forceinline__ void trellis_chunk(const uint8_t* p, int lane, int k,
     carry = r.w0;
 }
 
-template <int NT, int ACTIVE = NT>
+template <int NT>
 __device__ __forceinline__ void trellis_subblock_packed(
-    int rate, const uint8_t* __restrict__ sp, const float* __restrict__ x,
+    int rate, int cnt, const uint8_t* __restrict__ sp, const float* __restrict__ x,
     const uint32_t* __restrict__ lut, int lane, int* dots
 ) {
     const int* rows = reinterpret_cast<const int*>(x);
@@ -5938,8 +6091,9 @@ __device__ __forceinline__ void trellis_subblock_packed(
         }
         const unsigned split = rows[n2_launch::MoEFlags * NT + k];
         const int* const data = rows + k * 16 * 2 * NT;
-        if (__builtin_expect(!split, 1)) trellis_chunk_dot<NT, ACTIVE, false>(h, lut, data, dots);
-        else trellis_chunk_dot<NT, ACTIVE, true>(h, lut, data, dots);
+        if (__builtin_expect(!split, 1)) trellis_chunk_even<NT>(cnt, h, lut, data, dots);
+        else if (NT == N2_MOE_MID && cnt <= 4) trellis_chunk_dot<NT, 4, true>(h, lut, data, dots);
+        else trellis_chunk_dot<NT, NT, true>(h, lut, data, dots);
     }
 }
 
@@ -6058,8 +6212,7 @@ __device__ __forceinline__ void moe_grouped(
         const float* data = reinterpret_cast<const float*>(x) + (blockIdx.y * NSUB + sub) * NT * n2_launch::MoEPack;
         __syncthreads();
         int32_t iacc[NT] = {};
-        if (NT == 8 && cnt <= 4) trellis_subblock_packed<NT, 4>(rate, sp, data, scratch, lane, iacc);
-        else trellis_subblock_packed<NT>(rate, sp, data, scratch, lane, iacc);
+        trellis_subblock_packed<NT>(rate, cnt, sp, data, scratch, lane, iacc);
         #pragma unroll
         for (int t = 0; t < NT; ++t)
             sum[t] = __fmul_rn((float)iacc[t], data[n2_launch::MoEScales * NT + t]);
@@ -6683,10 +6836,11 @@ __device__ __forceinline__ void gqa_batch_stage1(
     const int first0 = window > 0 ? max(0, p0 + 1 - window) : 0;
     const int split = window > 0 ? 64 : max(64, (p0 >> 4) + 1);
     const int beg0 = first0 + sp * split;
-#if defined(N2_BLACKWELL) || (!defined(__HIP__) && __CUDA_ARCH__ == 610)
+#if defined(__HIP__) || defined(N2_BLACKWELL) || __CUDA_ARCH__ == 610
     // A whole prompt group can miss this split. With zero denominators the
     // reducer skips the 128 output floats per head, so only write the metadata.
-    if constexpr (N2_GQ == 16) {
+    // On Polaris this check slows the shared Q4/Q8 kernel on full windows.
+    if constexpr (N2_GQ == 16 && (!POLARIS || N2_GKEYS == 64)) {
         if (!q4 && beg0 >= t_end) {
             const int pos = p0 + tid / 3;
             if (tid < N2_GQH && pos >= pos_base && pos < q_end) {

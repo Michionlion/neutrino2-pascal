@@ -41,6 +41,9 @@ __device__
 constexpr int router_warps(int tokens) { return BLACKWELL && tokens == 1 ? 8 : 4; }
 // One-token norm + rotation + projection: blocks for the rotation, then blocks for the router or the EoRA rows.
 constexpr int NormProjectBlocks = 16;
+// int4s per 576 activations in the fused decoder, including one scale and bias record.
+// Use enumerators for the Polaris layout so CUDA adds no device globals.
+enum : int { DecodeXQ = POLARIS ? 73 : 37 };
 // At most eight verification tokens select eight experts each. Splitting
 // their runs into pairs on Polaris needs at most 64 segment descriptors.
 constexpr int SmallMoE = POLARIS ? 2 : 8;
@@ -54,15 +57,19 @@ constexpr int GateUpBlocks = 72 / GateUpTiles;
 // Interleave expert slots after each run of adjacent gate-up blocks.
 constexpr int GateUpRun = POLARIS ? 4 : GateUpBlocks;
 static_assert(GateUpBlocks % GateUpRun == 0);
-constexpr int DenseWarps = POLARIS ? 2 : 4, DenseThreads = DenseWarps * 32;
+// Polaris shares one 64-row group across the block. CUDA handles one group per warp.
+constexpr int DenseWarps = POLARIS ? 8 : 4, DenseThreads = DenseWarps * 32;
+enum : int { DenseGroups = POLARIS ? 1 : DenseWarps };
 // SM120 trades a fourth resident block for enough registers to accumulate
 // complete rows. The smaller row tiles also expose more blocks on short prompts.
 constexpr int DenseMinBlocks = BLACKWELL ? 3 : 4;
-constexpr int DenseRows = BLACKWELL ? 2 : 3;
+constexpr int DenseRows = POLARIS || BLACKWELL ? 2 : 3;
+// The 32-token tile keeps more blocks resident for short prompts. Longer prompts reuse weights across 64 tokens.
 constexpr int WideQKV = 64, WideO = POLARIS ? 64 : BLACKWELL ? 48 : 32;
-constexpr int QTokens = POLARIS ? 4 : BLACKWELL ? 16 : 8, OTokens = POLARIS ? 4 : 10;
+enum : int { WideStart = WideQKV + WideQKV / 2 + 1 };
+constexpr int QTokens = POLARIS ? 32 : BLACKWELL ? 16 : 8, OTokens = POLARIS ? 32 : 10;
 constexpr int KV4Rows = POLARIS || BLACKWELL ? 2 : 4, KV5Rows = BLACKWELL ? 1 : 2;
-constexpr int KV4Tokens = POLARIS ? 4 : BLACKWELL ? 12 : 7, KV5Tokens = POLARIS ? 4 : BLACKWELL ? 20 : 13;
+constexpr int KV4Tokens = POLARIS ? 32 : BLACKWELL ? 12 : 7, KV5Tokens = POLARIS ? 32 : BLACKWELL ? 20 : 13;
 // Reuse one lossless NF5 expansion across all token tiles of a Blackwell prompt.
 constexpr int KV5ExpandedRows = 2, KV5ExpandedTokens = 12, KV5ExpandStart = 64;
 constexpr int KV5Groups = (1024 / 32) * (2304 / 64), KV5MatrixBytes = 1024 * 2304 * 2;

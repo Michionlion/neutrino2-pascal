@@ -38,16 +38,21 @@ Compare the two output directories with `python3 tools/compare_logits.py [--exac
 
 ## Checking draft verification
 
-After changing kernel arguments or launch dimensions, rebuild the kernels once. Set `WEIGHTS` and `DRAFT` to the target and V4 weight files. Run the following from the repository root on Linux.
+Set `WEIGHTS` and `DRAFT` to the target and V4 weight files. Choose `pascal`, `polaris` or `blackwell` and run from the repository root on Linux.
 
 ```sh
-python3 tools/build.py --src src/test_verify.cpp --out build/test_verify
-build/test_verify --self-test
-build/test_verify "$WEIGHTS" "$DRAFT" q8 0 --require-graphs
-build/test_verify "$WEIGHTS" "$DRAFT" q8 512
+target=polaris
+verify=build/test_verify_$target
+python3 tools/build.py --target "$target" --src src/test_verify.cpp --out "$verify"
+"$verify" --self-test
+"$verify" "$WEIGHTS" "$DRAFT" q8 0 --require-graphs
+"$verify" "$WEIGHTS" "$DRAFT" q8 512
+"$verify" "$WEIGHTS" "$DRAFT" q8 1024 --require-graphs
 ```
 
-The self-test requires no GPU at runtime. The hardware test compares the verification rows to single-token execution, including partial acceptance across the 1,024-token window. The last invocation streams older K/V rows through host memory. When a CUDA graph cannot be captured, subsequent calls of that shape launch directly. Use `--require-graphs` to check replay of every eligible batch.
+The self-test needs no GPU at runtime. The hardware test checks logits, samples, token history and the drafter’s K/V rows against one-token execution. After a partial acceptance it also checks that rejected proposals leave live rows intact across the 1,024-token ring boundary.
+
+On Polaris, use `q8 1 --require-graphs` to check direct decode with just one resident row. The 512-row command tests early rejections in VRAM and later batches in host memory. The 1,024-row command also checks partial commits that straddle the VRAM boundary. If graph capture fails, the engine can launch directly. Add `--require-graphs` to require every eligible width to be ready after warm-up and every eligible batch to replay.
 
 ## V4 recurrent steps
 

@@ -4,34 +4,55 @@
 #include "n2_engine.h"
 #include <climits>
 
-// Cross the direct-Q8 boundary, reset the cache and cross it again using the
-// decode graphs. One-token chunks provide an independent attention reference.
+static size_t target_launches(const Neutrino2Engine& e) {
+    size_t total = e.decode_graph_launches() + e.graph_body.launches;
+    for (const auto& graph : e.graph_spec) total += graph.launches;
+    return total;
+}
+
+// reset_cache() preserves target rows. Old values could hide a missing write.
+static void reset_kv(Neutrino2Engine& e, unsigned char fill) {
+    e.reset_cache();
+    e.fill_kv(fill);
+    if (e.tail.on()) memset(e.tail.host, fill, e.tail.host_bytes());
+}
+
+// Compare one-token chunks with eager and replayed decode. Start at zero as
+// well so we still exercise the direct graph when the boundary lies in RAM.
 static void check_short_decode(Neutrino2Engine& e, bool strict) {
     constexpr int edge = n2_launch::GqaDirectKeys, count = 4;
-    const std::vector<uint32_t> prompt(edge - 2, 1024);
-    std::vector<float> ref((size_t)count * e.VOCAB), got(e.VOCAB);
     const uint32_t ids[count] = { 41, 782, 270, 89 };
+    std::vector<float> ref((size_t)count * e.VOCAB), got(e.VOCAB);
     auto row = [&](int i) { return ref.data() + (size_t)i * e.VOCAB; };
-    e.prefill(prompt);
-    for (int i = 0; i < count; ++i) e.forward_chunk(ids + i, 1, true, row(i));
-    for (bool graphs : { false, true }) {
-        e.use_cuda_graphs = graphs;
-        e.prefill(prompt);
-        for (int i = 0; i < count; ++i) {
-            const int pos = e.pos;
-            const auto& graph = pos < edge ? e.graph_direct : e.graph_decode;
-            const bool resident = pos < e.tail.vram_rows;
-            if (strict && graphs && resident && !graph.exec)
-                throw std::runtime_error("decode graph missing after benchmark warm-up at " + std::to_string(pos));
-            const auto before = graph.launches, all = e.decode_graph_launches();
-            e.forward_1tok(ids[i], true, got.data());
-            const size_t expected = graphs && resident && graph.exec ? 1 : 0;
-            if (graph.launches - before != expected || e.decode_graph_launches() - all != expected ||
-                e.pos != pos + 1 || memcmp(row(i), got.data(), got.size() * sizeof(float)))
-                throw std::runtime_error("short decode mismatch at " + std::to_string(pos));
+    for (int begin : { 0, edge - 2 }) {
+        const std::vector<uint32_t> prompt(begin, 1024);
+        auto reset = [&](unsigned char fill) {
+            reset_kv(e, fill);
+            if (begin) e.prefill(prompt);
+        };
+        reset(0);
+        uint32_t best[count];
+        for (int i = 0; i < count; ++i) best[i] = e.forward_chunk(ids + i, 1, true, row(i));
+        for (bool graphs : { false, true }) {
+            e.use_cuda_graphs = graphs;
+            reset(0xff);
+            for (int i = 0; i < count; ++i) {
+                const int pos = begin + i;
+                const auto& graph = pos < edge ? e.graph_direct : e.graph_decode;
+                const bool eligible = graphs && pos < e.tail.vram_rows;
+                if (strict && eligible && !graph.exec)
+                    throw std::runtime_error("decode graph missing after warm-up at " + std::to_string(pos));
+                const auto before = graph.launches, all = target_launches(e);
+                e.forward_1tok(ids[i], true, nullptr, false);
+                const uint32_t pick = e.read_head(got.data());
+                const size_t expected = eligible && graph.exec ? 1 : 0;
+                if (graph.launches - before != expected || target_launches(e) - all != expected ||
+                    e.pos != pos + 1 || pick != best[i] || memcmp(row(i), got.data(), got.size() * sizeof(float)))
+                    throw std::runtime_error("short decode mismatch at " + std::to_string(pos));
+            }
         }
     }
-    printf("PASS direct and split decode around position %d\n", edge);
+    printf("PASS decode from position zero and around position %d\n", edge);
 }
 
 // The final four activations of the last token must split the entire chunk,
@@ -296,45 +317,73 @@ int main(int argc, char** argv) {
         if constexpr (BLACKWELL) check_short_experts(e);
         e.load_drafter(argv[2]);
         e.warm_up(true);
+
+        // Check that warm-up actually created each graph, before any replay can create it lazily.
+        auto one = [&](int pos) { return !e.tail.on() || (!BLACKWELL && pos < e.tail.vram_rows); };
+        auto resident = [&](int pos, int n) {
+            return n == 1 ? one(pos) : kv != KV_FP16 && pos + n <= e.tail.vram_rows;
+        };
+        if (strict) {
+            int required = 0;
+            for (int n = 1; n <= e.SMALL_T; ++n) if (resident(0, n)) {
+                ++required;
+                if (!e.graph_spec[n].exec)
+                    throw std::runtime_error("missing verification graph after warm-up at width " + std::to_string(n));
+            }
+            if (!required) throw std::runtime_error("no verification width is eligible for graphs");
+        }
+
         if (POLARIS && (kv == KV_Q8 || kv == KV_Q8Q4)) check_short_decode(e, strict);
 
-        // Accept whole batches of 1..7 tokens, up to position 1020. Then take every
-        // width from 8 down with every accepted length. The first three of those
-        // reject a suffix that crosses the end of the sliding window, the rest run past it.
-        std::vector<std::pair<int, int>> batches;       // width, accepted
-        for (int n = 1; n < e.SMALL_T; ++n) batches.push_back({ n, n });
-        for (int n = e.SMALL_T; n >= 1; --n) for (int a = 1; a <= n; ++a) batches.push_back({ n, a });
-        constexpr int prefix = 992, rows = 152;         // the last four decode on
+        constexpr int anchor = 992;
         std::mt19937 rng(47);
-        auto sequence = [&](int n) {
-            std::vector<uint32_t> ids(n);
-            for (auto& id : ids) id = 1000 + rng() % 95000;
-            return ids;
+        std::vector<uint32_t> tokens(anchor + 152 + e.SMALL_T);
+        for (auto& id : tokens) id = 1000 + rng() % 95000;
+        auto check_history = [&] {
+            if (e.kv_tokens.size() != (size_t)e.pos || !std::equal(e.kv_tokens.begin(), e.kv_tokens.end(), tokens.begin()))
+                throw std::runtime_error("wrong token history at position " + std::to_string(e.pos));
         };
-        const auto prompt = sequence(prefix), ids = sequence(rows + e.SMALL_T);
-        std::vector<float> ref((size_t)rows * e.VOCAB), got(e.VOCAB);
-        auto expected = [&](int i) { return ref.data() + (size_t)i * e.VOCAB; };
+        constexpr size_t tap_bytes = e.HIDDEN * sizeof(float), kv_bytes = 1024 * sizeof(uint16_t);
         auto start = [&](unsigned char fill) {
-            e.reset_cache();
-            e.fill_kv(fill);
-            if (e.tail.on()) memset(e.tail.host, fill, e.tail.host_bytes());
-            e.prefill(prompt);
+            reset_kv(e, fill);
+            // A previous run may have written exactly the expected draft rows.
+            for (const auto& layer : e.draft.L)
+                for (CUdeviceptr ring : {layer.k_ring, layer.v_ring})
+                    e.gpu.cu.check(e.gpu.cu.cuMemsetD8Async(ring, fill, layer.cap * kv_bytes, e.gpu.stream), "fill draft K/V");
         };
-        // Compute eligibility independently of the implementation.
-        auto one = [&](int pos) { return !e.tail.on() || (!BLACKWELL && pos < e.tail.vram_rows); };
-        if (one(0)) {
-            // Target logits alone cannot catch missing (or stale) draft taps.
-            // Compare the four original inputs, all three K/V rows and the fused
-            // input at the first eligible token, the sliding-window wrap and a possible RAM boundary.
-            constexpr size_t tap_bytes = e.HIDDEN * sizeof(float), kv_bytes = 1024 * sizeof(uint16_t);
-            auto draft_fields = [&](int pos, int stride, auto visit) {
-                for (int i = 0; i < 4; ++i) visit(e.C.taps + i * stride * tap_bytes, tap_bytes);
-                for (const auto& layer : e.draft.L) {
+        // Check the preceding row for stray writes, every accepted row and any live
+        // ring slots the rejected suffix would overwrite. Unused slots are undefined.
+        // A nonzero stride also checks the four raw taps of a single-token call.
+        auto draft_fields = [&](int begin, int n, int stride, auto visit) {
+            if (stride) for (int i = 0; i < 4; ++i) visit(e.C.taps + i * stride * tap_bytes, tap_bytes);
+            for (const auto& layer : e.draft.L) {
+                for (int pos = begin; pos < begin + n; ++pos) {
+                    if (!stride && pos >= e.pos && pos < layer.cap) continue;
                     const size_t row = (pos % layer.cap) * kv_bytes;
                     for (CUdeviceptr ring : {layer.k_ring, layer.v_ring}) visit(ring + row, kv_bytes);
                 }
-                visit(e.draft.fin, tap_bytes);
-            };
+            }
+            visit(e.draft.fin, tap_bytes);
+        };
+        auto draft_state = [&](int begin, int n, int stride = 0) {
+            std::vector<uint8_t> state(2 * std::size(e.draft.L) * (n + 1) * kv_bytes + (stride ? 5 : 1) * tap_bytes);
+            size_t offset = 0;
+            // Read the preceding live row on singleton replays too. Never poison it.
+            const int previous = begin > 0 ? 1 : 0;
+            draft_fields(begin - previous, n + previous, stride, [&](CUdeviceptr src, size_t bytes) {
+                e.gpu.cu.check(e.gpu.cu.cuMemcpyDtoHAsync_v2(state.data() + offset, src, bytes, e.gpu.stream), "draft state");
+                offset += bytes;
+            });
+            e.gpu.wait(e.gpu.stream, "draft state");
+            state.resize(offset);
+            return state;
+        };
+        if (one(0)) {
+            unsigned single_replays = 0;
+            std::vector<uint32_t> picks;
+            // Target logits alone cannot catch missing (or stale) draft taps.
+            // Compare the four original inputs, all three K/V rows and the fused
+            // input from position zero, even when the 992-token prefix would already reach RAM.
             std::vector<std::vector<uint8_t>> saved;
             enum { Chunk, Eager, Replay };
             for (auto path : {Chunk, Eager, Replay}) {
@@ -342,98 +391,147 @@ int main(int argc, char** argv) {
                 const unsigned char fill = path == Chunk ? 0 : 0xff;
                 start(fill);
                 size_t index = 0;
-                for (int begin : {prefix, 1022, 1090}) {
+                for (int begin : {0, anchor, 1022, 1090}) {
                     while (e.pos < begin)
-                        e.forward_chunk(ids.data() + (e.pos - prefix), std::min(e.chunk_cap, begin - e.pos), false);
+                        e.forward_chunk(tokens.data() + e.pos, std::min(e.chunk_cap, begin - e.pos), false);
                     for (int t = 0; t < 4; ++t) {
                         const int pos = e.pos;
                         const bool fast = path != Chunk && one(pos);
                         const int stride = fast ? 1 : e.C.cap;
                         // Stale data from the reference or a previous lap must not pass as a write.
-                        draft_fields(pos, stride, [&](CUdeviceptr dst, size_t bytes) {
+                        draft_fields(pos, 1, stride, [&](CUdeviceptr dst, size_t bytes) {
                             e.gpu.cu.check(e.gpu.cu.cuMemsetD8Async(dst, fill, bytes, e.gpu.stream), "poison draft state");
                         });
-                        const uint32_t* next = &ids[pos - prefix];
-                        if (path == Chunk) e.forward_chunk(next, 1, true);
+                        const uint32_t* next = &tokens[pos];
+                        if (path == Chunk) picks.push_back(e.forward_chunk(next, 1, true));
                         else {
                             const auto& slot = e.graph_spec[1];
-                            const auto before = slot.launches;
-                            e.verify(next, 1, [&](int) { return e.read_head(nullptr); });
-                            if (slot.launches - before != (path == Replay && fast && slot.exec ? 1u : 0u))
+                            const auto before = slot.launches, all = target_launches(e);
+                            e.spec_accepted = 0;
+                            int calls = 0;
+                            e.verify(next, 1, [&](int row) {
+                                if (row != 0 || ++calls != 1) throw std::runtime_error("wrong single-token callback");
+                                return e.read_head(nullptr);
+                            });
+                            if (calls != 1 || e.spec_accepted != 1 || e.spec_next != picks[index])
+                                throw std::runtime_error("wrong single-token prediction at " + std::to_string(pos));
+                            const auto replays = slot.launches - before;
+                            if (replays != (path == Replay && fast && (strict || slot.exec) ? 1u : 0u) ||
+                                target_launches(e) - all != replays)
                                 throw std::runtime_error("unexpected single-token replay at " + std::to_string(pos));
+                            single_replays += (unsigned)replays;
                         }
                         if (e.pos != pos + 1) throw std::runtime_error("single-token commit did not advance by one");
-                        std::vector<uint8_t> state(6 * kv_bytes + 5 * tap_bytes);
-                        size_t offset = 0;
-                        draft_fields(pos, stride, [&](CUdeviceptr src, size_t bytes) {
-                            e.gpu.cu.check(e.gpu.cu.cuMemcpyDtoHAsync_v2(state.data() + offset, src, bytes, e.gpu.stream), "draft state");
-                            offset += bytes;
-                        });
-                        e.gpu.wait(e.gpu.stream, "draft state");
+                        check_history();
+                        auto state = draft_state(pos, 1, stride);
                         if (path == Chunk) saved.push_back(std::move(state));
                         else if (state != saved[index++])
                             throw std::runtime_error("wrong single-token draft state at " + std::to_string(pos));
                     }
                 }
             }
-            puts("single-token taps, draft inputs and K/V identical at 992..995, 1022..1025 and 1090..1093");
+            printf("single-token taps, draft inputs and K/V identical at 0..3, 992..995, 1022..1025 and 1090..1093 (%u replays)\n", single_replays);
         }
-        e.use_cuda_graphs = false;
-        start(0);
-        std::vector<uint32_t> samples(rows);
-        auto sample = [&](std::mt19937& gen) { return e.sample_head_gpu(0.6f, 0.95f, 64, {}, 1.0f, gen, got); };
-        std::mt19937 reference(37);
-        for (int i = 0; i < rows; ++i) {
-            e.forward_1tok(ids[i], true, expected(i));
-            samples[i] = sample(reference);
-        }
-        for (float f : ref) if (!std::isfinite(f)) throw std::runtime_error("nonfinite reference");
 
-        for (bool graphs : { false, true }) {
-            std::mt19937 gen(37);
-            e.use_cuda_graphs = graphs;
-            start(0xff);
-            auto compare = [&](int i) {
-                if (memcmp(expected(i), got.data(), got.size() * sizeof(float)))
-                    throw std::runtime_error("verification logits differ at position " + std::to_string(prefix + i));
-                if (sample(gen) != samples[i])
-                    throw std::runtime_error("verification sample differs at position " + std::to_string(prefix + i));
+        using Batch = std::pair<int, int>;  // width, accepted
+        auto check_batches = [&](int prefix, const std::vector<Batch>& batches) {
+            int rows = 4;    // decode four more tokens after the last verification
+            for (Batch b : batches) rows += b.second;
+            if (prefix + rows + e.SMALL_T > (int)tokens.size()) throw std::runtime_error("not enough test tokens");
+            const std::vector<uint32_t> prompt(tokens.begin(), tokens.begin() + prefix);
+            const uint32_t* ids = tokens.data() + prefix;
+            std::vector<float> ref((size_t)rows * e.VOCAB), got(e.VOCAB);
+            auto expected = [&](int i) { return ref.data() + (size_t)i * e.VOCAB; };
+            e.use_cuda_graphs = false;
+            start(0);
+            if (prefix) e.prefill(prompt);
+            std::vector<uint32_t> samples(rows);
+            auto sample = [&](std::mt19937& gen) { return e.sample_head_gpu(0.6f, 0.95f, 64, {}, 1.0f, gen, got); };
+            std::mt19937 reference(37);
+            std::vector<std::vector<uint8_t>> committed;
+            auto step = [&](int i) {
+                e.forward_1tok(ids[i], true, expected(i), true, true);
+                samples[i] = sample(reference);
             };
-            int i = 0, launches = 0, eligible = 0;
             for (const auto& [n, accept] : batches) {
-                std::vector<uint32_t> proposal(ids.begin() + i, ids.begin() + i + n);
-                for (int t = accept; t < n; ++t) proposal[t] ^= 1;
-                const auto& slot = e.graph_spec[n];
-                const auto before = slot.launches;
-                const bool can_replay = graphs && (n == 1 ? one(e.pos)
-                                                          : kv != KV_FP16 && e.pos + n <= e.tail.vram_rows);
-                if (can_replay) ++eligible;
-                e.verify(proposal.data(), n, [&](int row) {
-                    const uint32_t best = e.read_head(got.data());
-                    if (best != (uint32_t)(std::max_element(got.begin(), got.end()) - got.begin()))
-                        throw std::runtime_error("wrong verification argmax at position " + std::to_string(prefix + i + row));
-                    compare(i + row);
-                    return ids[i + row + 1];  // force the chosen acceptance length
-                });
-                const auto replays = slot.launches - before;
-                // A failed capture leaves no executable. Direct launches are then valid.
-                if (replays != (can_replay && slot.exec ? 1u : 0u))
-                    throw std::runtime_error("wrong graph replay count at width " + std::to_string(n));
-                launches += (int)replays;
-                i += accept;
-                if (e.pos != prefix + i || e.spec_buf.row != -1 || e.spec_pick || e.spec_next != ids[i])
-                    throw std::runtime_error("wrong verification commit");
+                const int begin = e.pos;
+                for (int t = 0; t < accept; ++t) step(begin + t - prefix);
+                committed.push_back(draft_state(begin, n));
             }
-            for (; i < rows; ++i) {
-                e.forward_1tok(ids[i], true, got.data());
-                compare(i);
+            for (int i = e.pos - prefix; i < rows; ++i) step(i);
+            for (float f : ref) if (!std::isfinite(f)) throw std::runtime_error("nonfinite reference");
+
+            for (bool graphs : { false, true }) {
+                std::mt19937 gen(37);
+                e.use_cuda_graphs = graphs;
+                start(0xff);
+                if (prefix) e.prefill(prompt);
+                auto compare = [&](int i) {
+                    if (memcmp(expected(i), got.data(), got.size() * sizeof(float)))
+                        throw std::runtime_error("verification logits differ at position " + std::to_string(prefix + i));
+                    if (sample(gen) != samples[i])
+                        throw std::runtime_error("verification sample differs at position " + std::to_string(prefix + i));
+                };
+                int i = 0, launches = 0, eligible = 0;
+                size_t batch = 0;
+                for (const auto& [n, accept] : batches) {
+                    std::vector<uint32_t> proposal(ids + i, ids + i + n);
+                    for (int t = accept; t < n; ++t) proposal[t] ^= 1;
+                    const auto& slot = e.graph_spec[n];
+                    const auto before = slot.launches, all = target_launches(e);
+                    const bool can_replay = graphs && resident(e.pos, n);
+                    if (can_replay) ++eligible;
+                    e.spec_accepted = 0;
+                    int calls = 0;
+                    e.verify(proposal.data(), n, [&](int row) {
+                        if (row != calls++ || row >= accept) throw std::runtime_error("wrong verification callback");
+                        const uint32_t best = e.read_head(got.data());
+                        if (best != (uint32_t)(std::max_element(got.begin(), got.end()) - got.begin()))
+                            throw std::runtime_error("wrong verification argmax at position " + std::to_string(prefix + i + row));
+                        compare(i + row);
+                        return ids[i + row + 1];  // force the chosen acceptance length
+                    });
+                    const auto replays = slot.launches - before;
+                    // A failed capture leaves no executable. Direct launches are then valid.
+                    if (replays != (can_replay && slot.exec ? 1u : 0u) || target_launches(e) - all != replays)
+                        throw std::runtime_error("wrong graph replay count at width " + std::to_string(n));
+                    launches += (int)replays;
+                    i += accept;
+                    if (calls != accept || e.spec_accepted != accept || e.pos != prefix + i ||
+                        e.spec_buf.row != -1 || e.spec_pick || e.spec_next != ids[i])
+                        throw std::runtime_error("wrong verification commit");
+                    check_history();
+                    if (draft_state(e.pos - accept, n) != committed[batch++])
+                        throw std::runtime_error("wrong draft commit at " + std::to_string(e.pos - accept));
+                }
+                for (; i < rows; ++i) {
+                    e.forward_1tok(ids[i], true, got.data());
+                    compare(i);
+                }
+                if (gen != reference) throw std::runtime_error("wrong verification sampler RNG state");
+                if (strict && graphs && launches != eligible)
+                    throw std::runtime_error("expected graph replay for every eligible verification");
+                printf("prefix %d, graphs %s, replayed %d/%d eligible batches, %d rows identical (%d logits each)\n",
+                       prefix, graphs ? "on" : "off", launches, eligible, rows, e.VOCAB);
             }
-            if (gen != reference) throw std::runtime_error("wrong verification sampler RNG state");
-            if (strict && graphs && (!eligible || launches != eligible))
-                throw std::runtime_error("expected graph replay for every eligible verification");
-            printf("graphs %s, replayed %d/%d eligible batches, %d rows identical (%d logits each)\n",
-                   graphs ? "on" : "off", launches, eligible, rows, e.VOCAB);
+        };
+        // With a RAM tail the later sweep may not reject a single proposal in VRAM.
+        // Reject on the first prediction for every width that fits, starting
+        // with the widest. All of those batches end at the same resident row.
+        if (e.tail.on()) {
+            std::vector<Batch> early;
+            for (int n = std::min(e.SMALL_T, e.tail.vram_rows); n >= 1; --n) early.push_back({ n, 1 });
+            for (int n = 2; n <= e.SMALL_T; ++n) early.push_back({ n, n });
+            check_batches(0, early);
         }
+
+        // Accept full widths 1..7 to reach 1020. Reject across the wrap of the
+        // sliding window, then try every remaining width and acceptance length.
+        std::vector<Batch> batches;
+        for (int n = 1; n < e.SMALL_T; ++n) batches.push_back({ n, n });
+        for (int n = e.SMALL_T; n >= 1; --n)
+            for (int a = 1; a <= n; ++a) batches.push_back({ n, a });
+        check_batches(anchor, batches);
         return 0;
     } catch (const std::exception& ex) {
         fprintf(stderr, "FAIL: %s\n", ex.what());

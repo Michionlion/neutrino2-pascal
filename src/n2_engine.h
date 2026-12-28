@@ -355,7 +355,7 @@ struct Neutrino2Engine {
     CUdeviceptr d_top8_ids = 0;      // [8]
     CUdeviceptr d_top8_wts = 0;      // [8]
     CUdeviceptr d_moe_gu = 0;        // [8, 2304]
-    CUdeviceptr d_moe_dn_rot = 0;    // [DN_ROT]
+    CUdeviceptr d_moe_dn_rot = 0;    // [8, 2, n2_launch::DecodeXQ] int4
     CUdeviceptr d_moe_dn = 0;        // [8, 2304]
     HeadOut head_out;                // for 1 token
     CUdeviceptr d_pos = 0;           // [1] int32 device-side token position (for CUDA Graphs!)
@@ -777,7 +777,10 @@ struct Neutrino2Engine {
         d_top8_ids    = gpu.alloc(8 * sizeof(uint32_t), "top8_ids");
         d_top8_wts    = gpu.alloc(8 * sizeof(float), "top8_wts");
         d_moe_gu      = gpu.alloc(8 * 2304 * sizeof(float), "moe_gu");
-        d_moe_dn_rot  = gpu.alloc(DN_ROT * sizeof(float), "moe_dn_rot");
+        // The two packed inputs occupy disjoint slices of the three-stream rotation scratch.
+        constexpr int decode_words = 4 * n2_launch::DecodeXQ;
+        static_assert((4 + 8 * 2) * decode_words <= 3 * HIDDEN);
+        d_moe_dn_rot = POLARIS ? d_x_rot + 4 * decode_words * sizeof(float) : gpu.alloc(DN_ROT * sizeof(float), "moe_dn_rot");
         d_moe_dn      = gpu.alloc(8 * 2304 * sizeof(float), "moe_dn");
         head_out      = alloc_head_out(1);
         d_pos         = gpu.alloc(sizeof(int32_t), "pos");
@@ -965,10 +968,10 @@ struct Neutrino2Engine {
         fill_kv(0);       // the passes below run at positions no prompt has filled yet
         int prompt = std::min(chunk_cap, max_seq);
         if constexpr (POLARIS) {
-            // Warm the wide kernels if a full tile fits, including borrowed staging space.
-            constexpr int tile = n2_launch::WideQKV;
-            prompt = std::max(prompt, std::min({ wide.cap, max_seq, tile }));
-            if (prompt > tile && !wide_dense(prompt)) prompt = tile;
+            // Warm both projection sizes when available. The 9-token pass below covers the smaller tile.
+            constexpr int first = n2_launch::WideStart;
+            prompt = std::max(prompt, std::min({ wide.cap, max_seq, first }));
+            if (prompt > first && !wide_polaris(prompt)) prompt = first;
         }
         const std::vector<uint32_t> toks((size_t)std::max(prompt, SMALL_T), 1000);
         if (vision) {
@@ -1192,10 +1195,10 @@ struct Neutrino2Engine {
         launch_b(8, fn_router_select, 1, T, 1, 32, 1, 1, a_s);
     }
 
-    // At 48 tokens the wide projections pay off on Polaris. The second
-    // 64-token tile needs at least 32 live tokens to beat the small blocks.
-    static bool wide_dense(int tokens) {
-        return POLARIS && ((tokens >= 48 && tokens <= n2_launch::WideQKV) || tokens >= 96);
+    static bool wide_polaris(int tokens) {
+        // Up to four 64-token tiles, keep the smaller shape when the last tile would be half empty.
+        constexpr int tile = n2_launch::WideQKV;
+        return POLARIS && tokens >= n2_launch::WideStart && (tokens > 4 * tile || (tokens - 1) % tile >= tile / 2);
     }
 
     // At 512 tokens the wide projection tiles keep the 5070 Ti busy.
@@ -1207,13 +1210,13 @@ struct Neutrino2Engine {
 
     void project_dense(bool output, int tokens, void** args) {
         const int wide_nt = output ? n2_launch::WideO : n2_launch::WideQKV;
-        const bool wide = wide_dense(tokens) || wide_blackwell(tokens, false);
+        const bool wide = wide_polaris(tokens) || wide_blackwell(tokens, false);
         const int nt = wide ? wide_nt : output ? O_NT : DENSE_NT;
-        const int tiles = wide ? (BLACKWELL ? 4 : 2) : n2_launch::DenseWarps * n2_launch::DenseRows;
+        const int tiles = wide && BLACKWELL ? 4 : n2_launch::DenseGroups * n2_launch::DenseRows;
         const auto fn = output ? (wide ? fn_oproj_batch_wide : fn_oproj_batch)
                                : (wide ? fn_attn_q_batch_wide : fn_attn_q_batch);
         launch_b(output ? 7 : 4, fn, (tokens + nt - 1) / nt, ((output ? 72 : 204) + tiles - 1) / tiles, 1,
-                 wide && POLARIS ? 256 : n2_launch::DenseThreads, 1, 1, args);
+                 n2_launch::DenseThreads, 1, 1, args);
     }
 
     // Quantize the rotated inputs of an INT8 projection in place, groups of 128 values. Nothing else reads them afterwards.
@@ -1935,7 +1938,6 @@ struct Neutrino2Engine {
                     constexpr int kv_nt = n2_launch::WideQKV;
                     if (i8) launch_b(4, fn_i8.kv_batch[L.kv_is_nf5], (uT + n2_launch::I8KVTokens - 1) / n2_launch::I8KVTokens,
                                      64 / (4 * n2_launch::I8Rows), 1, 128, 1, 1, args_kv);
-                    else if (wide_dense(T)) launch_b(4, fn_attn_kv_batch_wide[L.kv_is_nf5], (uT + kv_nt - 1) / kv_nt, 32, 1, 256, 1, 1, args_kv);
                     else if (BLACKWELL && L.kv_is_nf5 && T >= n2_launch::KV5ExpandStart &&
                              C.k_stage + 2 * n2_launch::KV5MatrixBytes <= C.start + chunk_bytes_total) {
                         // k_stage follows all live projection inputs and outputs. Attention
@@ -1949,11 +1951,15 @@ struct Neutrino2Engine {
                         const int rows = wide ? 1 : n2_launch::KV5ExpandedRows;
                         launch_b(4, wide ? fn_attn_kv_expanded_wide : fn_attn_kv_expanded, (uT + nt - 1) / nt,
                                  64 / (n2_launch::DenseWarps * rows), 1, n2_launch::DenseThreads, 1, 1, args_kv);
+                    } else {
+                        const bool wide = wide_polaris(T) || (!L.kv_is_nf5 && wide_blackwell(T, true));
+                        const int nt = wide ? kv_nt : L.kv_is_nf5 ? KV5_NT : KV4_NT;
+                        const int rows = wide && BLACKWELL ? 1 : L.kv_is_nf5 ? n2_launch::KV5Rows : n2_launch::KV4Rows;
+                        const auto fn = wide ? fn_attn_kv_batch_wide[L.kv_is_nf5]
+                                             : L.kv_is_nf5 ? fn_attn_kv_batch_nf5 : fn_attn_kv_batch_nf4;
+                        launch_b(4, fn, (uT + nt - 1) / nt, 64 / (n2_launch::DenseGroups * rows), 1,
+                                 n2_launch::DenseThreads, 1, 1, args_kv);
                     }
-                    else if (L.kv_is_nf5) launch_b(4, fn_attn_kv_batch_nf5, (uT + KV5_NT - 1) / KV5_NT, 64 / (n2_launch::DenseWarps * n2_launch::KV5Rows), 1, n2_launch::DenseThreads, 1, 1, args_kv);
-                    else if (wide_blackwell(T, true))
-                        launch_b(4, fn_attn_kv_batch_wide[0], (uT + kv_nt - 1) / kv_nt, 64 / 4, 1, n2_launch::DenseThreads, 1, 1, args_kv);
-                    else             launch_b(4, fn_attn_kv_batch_nf4, (uT + KV4_NT - 1) / KV4_NT, 64 / (n2_launch::DenseWarps * n2_launch::KV4Rows), 1, n2_launch::DenseThreads, 1, 1, args_kv);
                 }
             }
 
