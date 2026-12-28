@@ -1,0 +1,46 @@
+--- a/src/n2_engine.h
++++ b/src/n2_engine.h
+@@ -13,6 +13,8 @@
+ #include <algorithm>
+ #include <charconv>
+ #include "n2_draft.h"
++#include "v4_trace.h"
++void v4_capture_head();
+ #include "copy_draft.h"
+ #include "n2_kv_tail.h"
+ #include "n2_vision.h"
+@@ -1072,7 +1074,7 @@
+         }
+         for (int k = 0; k < max_k && pos > 0 && T == k + 1; ++k) {
+             W.embeddings->lookup_normed(toks[k], draft.h_emb, 1e-6f);
+-            const DraftHead::Out o = draft.step(k, pos - 1, W.head_sg, W.head_Q, W.head_inv_perm, head, use_cuda_graphs && !prof);
++            const DraftHead::Out o = trace::draft(k, draft.step(k, pos - 1, W.head_sg, W.head_Q, W.head_inv_perm, head, use_cuda_graphs && !prof));
+             spec_stats.drafted++;
+             conf *= o.p;
+             if (conf < min_conf || (uint32_t)o.id == stop_tok) break;   // never commit an end token: the caller stops at it
+@@ -1080,6 +1082,7 @@
+         }
+         const double t1 = now();
+         verify(toks, T, pick);
++        trace::round(toks, T, spec_accepted, spec_next);
+         for (int t = 1; t < spec_accepted; ++t) out.push_back(toks[t]);
+         out.push_back(spec_next);
+         spec_stats.rounds++; spec_stats.tokens += spec_accepted; spec_stats.draft_ms += t1 - t0; spec_stats.verify_ms += now() - t1;
+@@ -2305,7 +2308,7 @@
+         eng.speculate(cur, std::min(max_draft, budget - 1), min_conf, [&](int t) {
+             if (t > 0) remember(last);
+             if (gpu_sampling()) {
+-                last = eng.sample_head_gpu(temp, top_p, top_k, recent, rep_penalty, rng, logits);
++                last = (v4_capture_head(), trace::pick(eng.sample_head_gpu(temp, top_p, top_k, recent, rep_penalty, rng, logits)));
+                 if (chosen) chosen(last);
+                 return last;
+             }
+@@ -2325,7 +2328,7 @@
+     void remember(uint32_t t) { recent.push_back(t); if (recent.size() > 64) recent.erase(recent.begin()); }
+     // The next token, from `logits` when sampling, else `best`, the model's favourite.
+     uint32_t pick(uint32_t best) {
+-        if (gpu_sampling()) best = eng.sample_head_gpu(temp, top_p, top_k, recent, rep_penalty, rng, logits);
++        if (gpu_sampling()) best = (v4_capture_head(), trace::pick(eng.sample_head_gpu(temp, top_p, top_k, recent, rep_penalty, rng, logits)));
+         else if (sampling()) best = sampler::sample(logits, temp, top_p, top_k, recent, rep_penalty, rng, allowed);
+         else if (allowed && !allowed(best)) {
+             eng.read_head(logits.data());
