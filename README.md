@@ -7,7 +7,7 @@ A zero-dependency native **Windows & Linux** CUDA inference engine for **[Fermio
 
 ---
 
-For the **Radeon RX 580 2048SP (8 GiB, gfx803)**, use the [Linux Polaris build](#linux-on-amd-polaris-gfx803). For **GeForce RTX 50 series (sm_120)**, see the [native Blackwell build and concurrent server](tests/slots.md). The targets share the model files, drafter, image encoder, sampling and API. The prebuilt Pascal packages below require NVIDIA hardware.
+**Pascal is the default build.** The packages below run on NVIDIA hardware. The same source also has optional [Blackwell CUDA](LOCAL_INFERENCE.md#rtx-5070-ti-on-windows) and [Linux Polaris HIP](#linux-on-amd-polaris-gfx803) builds. They use the same model, tokenizer, drafter and image encoder. Keep a separate checkpoint directory for each GPU.
 
 ## Download & Run (Zero Installs)
 
@@ -54,23 +54,26 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
 - **Zero-Bank-Conflict `__shfl_sync` Register LUTs:** Eliminates constant-cache serialization for `NF3` / `NF4` / `NF5` weight dequantization (`2.9x–3.3x` faster attention & O-projections).
 - **CUDA Graphs (`cuGraphLaunch`):** Device-side `d_pos` captures all 48 looped passes + 4-tier LM head + argmax into a single GPU submission, eliminating ~960 Windows WDDM kernel launches per token.
 - **3:1 GQA-Shared Split-K FlashDecoding:** Reads each K/V head once across all 3 query heads (3× less KV bandwidth) and parallelizes sequence length 16× across SMs (**3.0× faster** at 2K+ context).
-- **Batched Prefill (`--prefill-chunk`, default 512 tokens per pass, about 1,000 while VRAM set aside for K/V in RAM is idle):** prompts run through all 48 passes in chunks, and the logits are **bit-identical** to a token-by-token prefill.
+- **Batched prefill** runs prompts through all 48 passes in chunks. The logits are **bit-identical** to reading one token at a time. `--prefill-chunk` defaults to 512 on Pascal and 1,024 on Polaris and Blackwell. Pascal can use up to 1,024 while the buffers for K/V in RAM are idle.
   - *Dense projections:* on Pascal a 128-bit global load that every lane shares costs ~10 SM cycles per warp, an FMA ~0.3. Each thread therefore computes 2–4 rows for 7–13 tokens at once, from inputs staged in shared memory, so that each load feeds many FMAs.
   - *MoE:* the chunk's (token, expert) pairs are grouped by expert. Each trellis-coded row is decoded once for up to 32 tokens, and 2 or 4 rows share each load of a token's input.
   - *Attention (Q8/Q4 KV):* 16 consecutive positions x 3 query heads share each decoded key and value. Batches of 2–8 tokens read the cache once, too.
   - *Small batches (up to 8 tokens):* separate kernels cut the work into many small blocks, because the prefill shapes would leave most SMs idle. One token uses the decode kernels. All of them give bit-identical results.
-  - The chunk buffers take 128 MiB for 512 tokens and 86 MiB for 256, because buffers that are never in use at the same time share memory, and the attention takes 128 tokens at a time. The chunk is halved automatically when they would push weights out of VRAM.
-- **INT8 Attention Projections (`--int8-passes <N>`, experimental, off by default):** the last N of the 48 passes use `__dp4a` for the attention projections. On one GTX 1060, 48 passes read a 2,049-token prompt 29% faster. It is an approximation, answers can change, and the quality is still being evaluated. Pascal build and `sm_61` only, see [tests/int8.md](tests/int8.md).
+  - The chunk buffers take 128 MiB for 512 tokens and 86 MiB for 256, because buffers that are never in use at the same time share memory, and the attention takes 128 tokens at a time. Under memory pressure Polaris tries smaller chunks one token at a time to keep weights and K/V in VRAM. The CUDA targets halve the chunk size.
 - **Speculative Decoding (`--draft <file>`):** [Neutrino-2-Draft](https://huggingface.co/FermionResearch/Neutrino-2-Draft) proposes up to 7 tokens, the model checks them in one pass, and only tokens it would have produced itself are kept. Greedy output is identical to plain decoding. It takes about 200 MiB of VRAM. When the last 6 tokens already occurred in the conversation, what followed them there is proposed instead, without using the drafter: on a GTX 1060, returning an edited file runs at 90 tok/s and quoting a log at 85.
+- **Experimental INT8 attention on Pascal and Polaris.** On a GTX 1060 Mobile, `--int8-passes 48` raised throughput for a new 2,049-token text prompt by 29%. Reply generation changed little on that GPU and can slow down on Polaris. Answers can change, so the default is 0. See the [measurements and checks](tests/int8.md).
 - **Prompt Reuse (`src/n2_prefix_cache.h`):** a prompt that was read before is not read again. The logits are bit-identical to reading all of it.
-  - *Rewinding* saves short-convolution state and attention rings at the end of the system messages and the last two prompts. With the drafter, each `Q8_0` checkpoint includes the 8,192-token draft ring and takes 126 MiB. A new chat, retry or edit resumes from the nearest matching checkpoint. Use `--checkpoints` to change how many the server keeps.
-  - *On disk* (`--cache-dir <dir>`, off by default). The server saves system prompts, conversations before eviction and progress about every 25 seconds during long requests. Checkpoints that share a prefix can reuse the same K/V rows. Allow enough space for both the rows and a replacement checkpoint. `--cache-size` covers the whole directory, including earlier slot layouts. The server evicts those first, then old conversations before system prompts. Give each server a private directory. On local filesystems with working locks, a second server using the same directory exits before loading the model. See [cache ownership and restart checks](tests/slots.md#one-server-per-cache-directory). Saved states contain **unencrypted conversation tokens** and include checksums.
+  - *Rewinding* saves short-convolution state and attention rings at the end of the system messages and the last two prompts. With the drafter, each `Q8_0` checkpoint includes the 8,192-token draft ring and takes 126 MiB. A new chat, retry or edit resumes from the nearest matching checkpoint. Use `--checkpoints` to change how many the server keeps. Checkpoints from earlier drafter layouts are rebuilt when needed.
+  - *On disk* (`--cache-dir <dir>`, off by default). The server saves system prompts, conversations before eviction and progress about every 25 seconds during long requests. Checkpoints that share a prefix can reuse the same K/V rows. Allow enough space for the rows and a replacement checkpoint. `--cache-size` covers the whole directory, including earlier slot layouts. The server evicts those first, then old conversations before system prompts. Files contain unencrypted tokens. See [cache ownership](tests/slots.md#one-server-per-cache-directory).
+  - *One server per cache folder.* A second server using the same folder exits before loading the GPU on local filesystems that support locks. The operating system releases the lock when the server exits, even after a crash. Windows leaves an empty `.neutrino2.lock` file in the folder. Older builds and filesystems without locks still require separate folders.
+  - *Model changes.* Saved chats now match the manifest and every tensor read from the model and optional drafter. The first run after updating rebuilds older checkpoints as needed. Moving a weights file alone does not invalidate a new checkpoint.
+  - *File errors.* If the server cannot read a saved state, it keeps the file and any rows that might belong to it. They still count toward the cache limit. Restore access to the file named in the log before the next restart. If a completed reply cannot be renamed or removed even after a retry at shutdown, it can replay after restart.
   - *After an error or restart*, retry with the same prompt, sampling settings, seed, tools, schemas, stop strings and token limit. The server replays any saved unfinished reply from the beginning, then continues it. Discard any partial stream from the first attempt. Each saved reply can be resumed once. If the client disconnected, a retry starts a fresh reply.
 - **Pictures (`--vision <file>`):** Neutrino-2 was made from Inkling-2-Mini and still understands the output of that model's vision transformer, although it is released without one. `tools/fetch_vision.py` downloads the encoder (607 MiB) from [the original](https://huggingface.co/thinkingmachines/Inkling-2-Mini).
-  - *No VRAM:* pictures are encoded in the chunk buffers, which are idle until the prompt is read. The weights are copied from the file one layer at a time. RAM holds them only as file cache, which the system can take back.
+  - *Memory.* The encoder borrows the prompt buffers before reading text and copies one layer of weights at a time. The whole encoder never has to fit in VRAM. The operating system can reclaim cached pages of the weights file.
   - *Tokens:* a cell of 40 x 40 pixels is one token. Pictures above `--image-tokens` (default 1,024) are scaled down.
   - *Time on a GTX 1060:* 640 x 480 pixels (192 tokens) encode in 0.8 s, 972 tokens in 4.5 s. The tokens are then read like text.
-  - *Prompt reuse:* a picture's tokens are numbered by its content, so the prefix cache tells pictures apart, and one that it covers is not encoded again.
+  - *Prompt reuse.* Each request numbers its own picture tokens. The cache checks the picture fingerprints before reusing those rows, even when the token IDs match.
 - **The CPU sleeps while the GPU works.** In a laptop both share a cooler. A CPU core that spins makes the GPU reach its temperature limit sooner, where the driver cuts the memory clock from 3.8 to 0.8 GHz.
 - **Native zero-dependency C++20 ByteLevel BPE tokenizer** (same token IDs as HuggingFace `tokenizers`).
 
@@ -81,6 +84,10 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
 Run `neutrino2 --bench --bench-runs 3 --kv q8 --ctx 16384` for three rounds after one model load and warm-up. Plain `--bench` runs once. Prefill includes the cache reset and first greedy token. Decode times the next 64 steps after 128 prompt tokens and, for contexts of at least 2,200 tokens, 32 steps after 2,049 tokens (labeled `2K` and `pos 2048` for compatibility). Each repeat checks every greedy token against the first round outside the timers and exits with an error on a mismatch. Omit `--draft` for comparisons. It can affect prefill and memory use even though the benchmark always measures plain decode.
 
 Add `--bench-text README.md` to benchmark real text with `tokenizer.json`. Before timing, the engine normalizes CRLF to LF, takes the first 126 and 2,047 text tokens after the two fixed start IDs, and prints a hash of each prompt’s IDs so you can match inputs across machines.
+
+For exact chunk sizes and a comparison of all 200,058 logits, follow the [parity test](tests/parity.md). With the V4 drafter, [check the accepted rows](tests/parity.md#checking-draft-verification) and [compare draft policies](tests/draft/README.md).
+
+The [quality test](tests/quality.md) measures how much probability the model gives each next token in a known text. Use the same input IDs and scoring range when comparing settings.
 
 Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vram-cap 5350` MiB cap against the official Fermion CUDA runtime oracle (`T=0`):
 
@@ -132,7 +139,7 @@ Verified on NVIDIA GeForce RTX 4070 Ti (`sm_89`, ~504 GB/s) under a strict `--vr
 
 ## Building from Source (Windows & Linux)
 
-To build from source for a GTX 1060 Mobile, RX 580 2048SP or RTX 5070 Ti, follow the [local inference guide](LOCAL_INFERENCE.md).
+Start with the [build and run guide](LOCAL_INFERENCE.md) for a checked reply, benchmark and chat session on each GPU. The following commands build the default Pascal executable.
 
 Requirements:
 - **Windows:** Visual Studio 2022/2026 (MSVC x64) + Python 3.10+
@@ -153,7 +160,7 @@ python3 -m venv .venv-linux
 ./.venv-linux/bin/python tools/build.py --src src/main.cpp --out build/neutrino2
 ```
 
-On Linux x86-64, add `--fast-embed` when rebuilding kernels to embed the same bytes through assembly. Compiling the generated file then takes about a second instead of about a minute. Later `--cpp-only` builds reuse the result. Builds of the same target in one checkout take turns; different targets can build in parallel. After changing the embedding code, run `python3 -m unittest tests.test_embed_kernels`. After changing the build lock, run `python3 -m unittest tests.test_build_lock`.
+On Linux x86-64, add `--fast-embed` when rebuilding kernels to embed the same bytes through assembly. Compiling the generated file then takes about a second instead of about a minute. Later `--cpp-only` builds reuse the result. Builds of the same target in one checkout take turns. Different targets can build in parallel. After changing the embedding code, run `python3 -m unittest tests.test_embed_kernels`. After changing the build lock, run `python3 -m unittest tests.test_build_lock`.
 
 ### Linux on AMD Polaris (gfx803)
 
@@ -170,7 +177,9 @@ build/polaris/neutrino2 --prompt 'What is 17 times 23?' --temp 0
 
 Set `ROCM_PATH` to use an existing compatible installation and `HIP_CLANG` to select a different compiler. The executable embeds native gfx803 code and links the selected HIP runtime. Keep that runtime available. The default cache is Q8 with a 131,072-token context (65,536 for FP16). Startup reports the actual allocation and any offload. Pass `--draft FILE` and `--vision FILE` to load the optional models. Device arithmetic can round differently, so disk checkpoints are target-specific.
 
-For a comparable plain decode measurement on either GPU, use `--bench --ctx 16384 --kv q8` without a drafter. To check every batch width against single-token logits locally, run the following from the project root.
+Polaris uses about 243 MiB of scratch for 1,024 prompt tokens or 128 MiB for 512. When VRAM is tight, automatic cache placement reduces the chunk toward 512 before moving long-range K/V to RAM. Use `--prefill-chunk 512` for smaller batches or more frequent cancellation checks.
+
+For a comparable measurement across GPUs, use `--bench --ctx 16384 --kv q8 --prefill-chunk 512` without a drafter. To compare several batch widths against single-token logits, run the following from the project root.
 
 ```bash
 python3 tools/build.py --target polaris --cpp-only --src src/test_parity.cpp --out build/polaris/test_parity
@@ -179,6 +188,8 @@ build/polaris/test_parity --weights build/polaris/models/neutrino-2-mac.weights 
 ```
 
 ## OpenAI-Compatible API
+
+Pascal serves one request at a time. The native Blackwell and Polaris builds also default to one slot. To serve multiple clients, use [`--slots 2` through `--slots 8`](tests/slots.md). Slots share model and drafter weights. Each has its own context, checkpoint budget and random state. All active contexts must fit in VRAM with at least 2 GiB left free. Use [the HTTP check](tests/slots_api.md) to test overlap and cancellation.
 
 `POST /v1/chat/completions` follows the OpenAI Chat Completions format, streaming or not.
 
@@ -202,25 +213,27 @@ build/polaris/test_parity --weights build/polaris/models/neutrino-2-mac.weights 
 
 ## Project Layout
 
-- `src/n2_kernels.cu` — 115 Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
+- `src/n2_kernels.cu` — Pascal `sm_61` CUDA kernels (decode, batched prefill, small batches, K/V streaming, drafter)
 - `src/n2_vision.cu`, `src/n2_vision.h` — the picture encoder; `src/image_input.h` — decoding, scaling and token IDs of pictures (tests: `src/test_image_input.cpp`); `src/third_party/` — [stb_image](https://github.com/nothings/stb) and [simplewebp](https://github.com/MikuAuahDark/simplewebp)
+- `src/n2_launch.h` — launch dimensions shared by the engine and kernels
 - `src/n2_engine.h` — 48-pass looped engine, CUDA Graph capture
 - `src/sampler.h` — picks the next token on the CPU; `src/copy_draft.h` — drafts copied from the conversation; tests: `src/test_sampler.cpp`, `src/test_copy_draft.cpp`
 - `src/n2_prefix_cache.h` manages checkpoints in RAM and saved conversations. `src/state_store.h` manages the files and `src/cache_lock.h` reserves the directory for one server. Run `src/test_state_store.cpp`, `src/test_state_store_faults.cpp`, `src/test_cache_lock.cpp` and `src/test_model_identity.cpp` on the CPU. The model identity test covers each loaded tensor. `src/test_prefix_cache.cpp` requires a GPU.
 - `src/n2_draft.h` — Neutrino-2-Draft loader and draft steps
 - `src/n2_kv_tail.h` — K/V rows beyond VRAM: pinned-RAM storage and streaming
 - `src/fv51_weights.h` — `FV51MAC1` parser, CPU 4-tier embeddings, VRAM budget + pinned-host spillover
-- `src/cuda_drv.h` — Dynamic `nvcuda.dll` Driver API loader & VRAM cap allocator
+- `src/cuda_drv.h` and `src/hip_drv.h` — driver interfaces, memory limits and graph capture
 - `src/bpe_tokenizer.h` — Zero-dependency C++20 ByteLevel BPE tokenizer; `src/unicode_classes.h` holds its character classes (written by `tools/unicode_classes.py`)
 - `src/chat_format.h` — Neutrino-2 chat template (messages, tools, tool calls, reasoning effort), checked byte-for-byte against the official jinja template
 - `src/json_guide.h` — follows a JSON document against a schema while it is written (tests: `src/test_json_guide.cpp`); `src/reply_rules.h` — which tokens tool calls and structured output allow next
 - `src/tool_parser.h` — Splits generated output into answer text, thinking, and tool calls
 - `src/json.h` — Strict JSON parser/serializer that keeps key order and prints like Python `json.dumps`
 - `src/hf_downloader.h` — Resumable weight downloader (WinHTTP, or curl on Linux) and SHA-256 verifier
-- `src/http_server.h` — Native socket HTTP/SSE OpenAI API server + embedded Web Chat UI
+- `src/http_server.h` and `src/slot_queue.h` — HTTP/SSE server, embedded chat page and request scheduling
+- `tests/hostqa` — Linux checks of server behavior with a simulated GPU
 - `src/main.cpp` — CLI, interactive chat, benchmark, and server entrypoint
 - `tools/chat_golden.py`, `src/test_chat_format.cpp` — template golden tests; `tools/tokenizer_golden.py`, `src/test_tokenizer.cpp` — tokenizer golden tests; `tools/api_test.py` — end-to-end server checks
 - `src/test_parity.cpp` — oracle parity and stage profile; `--compare --chunk 256,64` checks that chunked prefill is bit-identical to token-by-token
-- `src/test_quality.cpp` — teacher-forced loss of fixed token IDs, one token at a time or from a chunked prefill; see [tests/quality.md](tests/quality.md)
-- `tools/build.py` — NVRTC + `ptxas -arch=sm_61` register/spill audit + static `/MT` MSVC build script
+- `src/test_quality.cpp` — [score fixed token IDs](tests/quality.md) one token at a time or from a chunked prompt
+- `tools/build.py` — builds the Pascal cubin and PTX by default, with native Blackwell and Polaris targets available
 - `launchers/` — Double-click Windows `.bat` launchers

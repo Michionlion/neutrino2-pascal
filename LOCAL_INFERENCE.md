@@ -89,6 +89,8 @@ Add the model files, then run these one at a time.
 .\build\blackwell\neutrino2.exe --serve --kv q8 --ctx 16384
 ```
 
+On Blackwell the server can use available VRAM for checkpoints after loading the model. Pass `--host-checkpoints` to keep them in system RAM. To check a system prompt ending inside the first chunk, build `src/test_prompt_snapshot.cpp` with `--target blackwell` and run the resulting executable with `WEIGHTS q8 [DRAFTER]`.
+
 ## Read the results
 
 The reply should give **391**. Near the top of the output, the `[gpu]` line names your GPU and shows its free memory. `spilled_moe_layers=0` means no model layers had to move to system RAM.
@@ -107,10 +109,10 @@ Look for `Decode via graph : 64/64 short, 32/32 long`. Each run must choose the 
 
 ### Text benchmark
 
-This times real text at the same two lengths. To match the results from our test machines, use the same pinned copy of an older README. Create it once from a checkout with full Git history. On Windows, type `python` in place of `python3`.
+This times real text at the same two lengths. The following README revision reproduces the prompt hashes below. Create it once from a checkout with full Git history. On Windows, type `python` in place of `python3`.
 
 ```bash
-python3 -c "import subprocess; data = subprocess.check_output(['git', 'show', 'e2500d8eef1f0492baa380a623a03aa229fe352f:README.md']); open('build/benchmark-public.txt', 'xb').write(data)"
+python3 -c "import subprocess; data = subprocess.check_output(['git', 'show', '6471ca3435429b75b6c1d5514e67165eec1f6555:README.md']); open('build/benchmark-public.txt', 'xb').write(data)"
 ```
 
 The command keeps the original bytes on every system. If it reports `FileExistsError`, the file is already there and stays unchanged. Add `--bench-text build/benchmark-public.txt` to the benchmark command for your GPU. For example, on the GTX 1060:
@@ -206,4 +208,7 @@ With one session, the program can also shrink its buffers or move data to system
 
 - [Compare output scores between builds or GPUs](tests/parity.md)
 - [Measure prediction quality on fixed text](tests/quality.md)
+- [Check V4 checkpoints and draft policies](tests/draft/README.md)
+- [Evaluate opt-in INT8 on Pascal](tests/int8.md)
 - [Test server shutdown and restart](tests/slots.md#shutdown-and-restart-regression)
+- [Check independent draft state in two slots](tests/draft_slots.md)

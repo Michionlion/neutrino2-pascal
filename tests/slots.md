@@ -3,8 +3,8 @@
 For Blackwell, build with a C++20 compiler, Python and CUDA Toolkit 12.9 or newer. On Windows use x64 Visual Studio Build Tools. Set `WEIGHTS` and `TOKENIZER` to the local Neutrino-2 MAC weights and tokenizer JSON. These PowerShell commands build and run an isolated loopback server.
 
 ```powershell
-python tools/build.py --target blackwell --out build/neutrino2_blackwell.exe
-.\build\neutrino2_blackwell.exe --serve --no-browser --port 18080 --weights "$env:WEIGHTS" --tokenizer "$env:TOKENIZER" --kv q8 --ctx 16384 --slots 4
+python tools/build.py --target blackwell
+.\build\blackwell\neutrino2.exe --serve --no-browser --port 18080 --weights "$env:WEIGHTS" --tokenizer "$env:TOKENIZER" --kv q8 --ctx 16384 --slots 4
 ```
 
 For the 8 GiB Radeon RX 580 2048SP, follow the [Polaris setup](../README.md#linux-on-amd-polaris-gfx803) and set `WEIGHTS` and `TOKENIZER` as above.
@@ -21,7 +21,7 @@ Use one slot (the default) to minimize latency for one user. Try four on a 16 Gi
 ## Sizing and reuse
 
 - `--ctx` is per slot. Blackwell defaults to 131,072 tokens for one or two, 65,536 for three or four and 32,768 for five through eight. The prefill chunk defaults to 1,024. Explicitly choose a smaller context for larger caches, drafting or a shared GPU.
-- With multiple slots, Polaris defaults to 8,192 tokens for Q8, 16,384 for Q4 or Q8Q4, and 4,096 for FP16. With one slot it defaults to 131,072 tokens, or 65,536 for FP16. The prefill chunk starts at 512. Under memory pressure the engine shrinks it, which can reduce prompt throughput and picture resolution. The startup log reports both the selected chunk and picture limit. Drafting needs a chunk of at least eight.
+- With multiple slots, Polaris defaults to 8,192 tokens for Q8, 16,384 for Q4 or Q8Q4, and 4,096 for FP16. With one slot it defaults to 131,072 tokens, or 65,536 for FP16. The prefill chunk starts at 1,024 tokens. Under memory pressure the engine shrinks it, which can reduce prompt throughput and picture resolution. The startup log reports both the selected chunk and picture limit. Drafting needs a chunk of at least eight.
 - Multiple slots require resident weights and K/V. The server reserves at least 2 GiB for other use, checks free memory after warmup, and refuses a configuration that cannot fit. Reduce `--ctx` or `--slots` if necessary. Only the single-slot path supports K/V offload. `--vram-cap` limits explicit allocations across slots.
 - `--checkpoints` defaults to three per slot. Polaris keeps snapshots in system RAM. Blackwell uses spare VRAM for all slots' snapshots when they fit and falls back to system RAM. Use `--host-checkpoints` to force RAM on Blackwell. Use `--checkpoints 0` without a disk cache for unrelated cold prompts. This disables rewinding, while an exact continuation of the live conversation can still reuse it.
 - Disk caching is off by default. Use one private `--cache-dir` per server. Files contain unencrypted tokens. Host and VRAM snapshots use the same format. Keep the layout and slot count fixed when testing restoration of saved replies.
@@ -35,11 +35,23 @@ Use one slot (the default) to minimize latency for one user. Try four on a 16 Gi
 Run on an idle GPU with two resident Q8 slots. This test starts three private loopback servers in succession, uses a temporary cache and signals only its own child. The first records reference replies and two long conversations, then stops while clients stall in a header and a request body. The second stops with two active streams for the same prompt with different seeds, another queued and both stalled sockets open. The third retries the seeds in reverse order, checks full prompt reuse, file retirement, text and usage, then restores both completed long prompts. The first and last runs below use a cap that forces RAM snapshots on a 16 GiB RTX 5070 Ti. On Blackwell the middle run must use VRAM when testing placement. Omit `--cap` on Polaris and other configurations where the placement check does not apply. Use `--ctx 8192` for smaller GPUs.
 
 ```powershell
-python tools/slots_restart_test.py --exe build/neutrino2_blackwell.exe --weights "$env:WEIGHTS" --tokenizer "$env:TOKENIZER" --cap 5900
-python tools/slots_restart_test.py --exe build/neutrino2_blackwell.exe --weights "$env:WEIGHTS" --tokenizer "$env:TOKENIZER" --draft "$env:DRAFT" --cap 6300
+python tools/slots_restart_test.py --exe build/blackwell/neutrino2.exe --weights "$env:WEIGHTS" --tokenizer "$env:TOKENIZER" --cap 5900
+python tools/slots_restart_test.py --exe build/blackwell/neutrino2.exe --weights "$env:WEIGHTS" --tokenizer "$env:TOKENIZER" --draft "$env:DRAFT" --cap 6300
 ```
 
 The independent FIFO and cancellation test is CPU only. Compile `src/test_slot_queue.cpp` with C++20 and threads, for example `c++ -std=c++20 -pthread src/test_slot_queue.cpp -o build/test_slot_queue` on Linux. The HTTP API suite in `tools/api_test.py` can also run against a multi-slot server. Measure cold requests separately from cache hits and record the number of reused tokens.
+
+### Check the server without a GPU
+
+On Linux, use the production server with the stand-in engine below. This exercises cancellation, interrupted saves, disk budgets, restarts, waiting clients and prefix affinity. Each group starts its own loopback server. The C++ build needs a C++20 compiler and Python 3.10 or newer. It needs no driver or model.
+
+```sh
+tests/hostqa/build.sh plain asan
+python3 tests/hostqa/qa.py --bin srv_plain --jobs 2
+python3 tests/hostqa/qa.py --bin srv_asan --jobs 2
+```
+
+For hardware validation, see [concurrent HTTP requests](slots_api.md) and [two slots with the V4 drafter](draft_slots.md).
 
 ## Windows console shutdown
 

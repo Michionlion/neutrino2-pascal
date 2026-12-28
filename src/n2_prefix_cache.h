@@ -150,7 +150,7 @@ struct PrefixCache {
         // A fresh prompt can keep the system message without splitting a
         // batch. Reserve the first empty point, leaving one for the retry.
         const size_t step = (size_t)std::max(1, std::min(eng.chunk_cap, eng.prefill_chunk));
-        const size_t first = Neutrino2Engine::next_chunk(0, last, step);
+        const size_t first = eng.prefill_size(0, last, step);
         const bool capture = BLACKWELL && !store && !from && !fork && !eng.tail.on() && system_end >= 3 &&
                              system_end < first && first > (size_t)eng.small_t && first <= Neutrino2Engine::SLIDING_WINDOW &&
                              points.size() >= 2 && points[0].device && !points[0].pos;

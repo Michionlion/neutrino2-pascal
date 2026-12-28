@@ -96,15 +96,17 @@ struct Neutrino2Engine {
         after(rows.at + t + (fault == "shift" ? 0 : 1), out);
         if (fault == "drift" && rows.at + t + 1 >= fault_at) out[77] += 0.25f;
     }
-    // The engine's own rule: chunks above 16 end on multiples of 16, and 9 to 16 left tokens are split.
-    static size_t next_chunk(size_t at, size_t left, size_t step) {
+    // Use a distinct INT8 boundary to check that the planner knows the selected precision.
+    static size_t next_chunk(size_t at, size_t left, size_t step, bool int8 = false) {
+        if (int8 && left <= step && left > 64 && left % 64 == 1) return left - 1;
         return left > step ? (step > 16 ? step - (at + step) % 16 : step) : left > 8 && left <= 16 ? std::min<size_t>(step, 8) : left;
     }
     uint32_t prefill(const std::vector<uint32_t>& ids, float* out, bool reuse, size_t*, const ReadHooks& hooks) {
         if (reuse) throw std::logic_error("bad call");
         reset_cache();
         while (read.size() < ids.size()) {
-            const size_t at = read.size(), n = next_chunk(at, ids.size() - at, fault == "narrow" ? fault_at : prefill_chunk);
+            const size_t at = read.size(), width = fault == "narrow" ? fault_at : prefill_chunk;
+            const size_t n = next_chunk(at, ids.size() - at, width, int8_passes != 0);
             read.insert(read.end(), ids.begin() + at, ids.begin() + at + n);
             log += " " + std::to_string(n);
             if (fault == "short" && read.size() >= fault_at) return 0;
@@ -395,6 +397,14 @@ class QualityTest(unittest.TestCase):
         self.check(result, [1, 2, 3], 1, 0.0, {})
         self.assertIn("chunk 1 int8 24\n", result.stdout)
         self.assertIn("[quality] INT8 attention projections in the last 24 passes\n", result.stdout)
+
+    def test_precision_reaches_chunk_planner(self):
+        ids = list(range(66))
+        for passes, layout in ((0, "1x65"), (24, "1x64 1x1")):
+            result = self.run_driver(ids, 1, "--int8-passes", passes, "--chunk", 65)
+            self.check(result, ids, 1, 0.0, {})
+            self.assertIn(f"chunks {layout}\n", result.stdout)
+            self.tsv.unlink()
 
     def test_int8_passes_with_chunks(self):
         ids = list(range(100, 151))

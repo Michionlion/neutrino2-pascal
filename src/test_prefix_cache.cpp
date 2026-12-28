@@ -1,7 +1,8 @@
 // Checks that reusing a prompt gives exactly the logits of reading all of it.
-// test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]] [--int8-passes N]
+// test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER]]] [--gpu-checkpoints] [--int8-passes N]
 // Takes about 2 minutes on a GTX 1060 and writes ~3 GB to a temporary directory.
 #include "n2_prefix_cache.h"
+#include "test_cache.h"
 #include <fstream>
 
 using Ids = std::vector<uint32_t>;
@@ -98,23 +99,25 @@ static void check_draft_rows(Neutrino2Engine& e, const Ids& long_prompt, const s
 }
 
 int main(int argc, char** argv) {
-    const char* int8_arg = "0";
-    if (argc > 2 && std::string(argv[argc - 2]) == "--int8-passes") { int8_arg = argv[argc - 1]; argc -= 2; }
-    if (argc < 2) { fprintf(stderr, "usage: test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]] [--int8-passes N]\n"); return 2; }
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("n2_prefix_test_" + std::to_string(std::random_device{}()));
     try {
-        KvMode kv = KV_Q8;
-        if (argc > 2 && !parse_kv_mode(argv[2], kv)) throw std::runtime_error("unknown KV mode");
-        const std::string drafter = argc > 4 ? argv[4] : "";
+        const CacheTestArgs args(CacheTestArgs::Prefix, argc, argv);
+        // After restart we restore all but the final token of this prompt.
+        constexpr int chat_tokens = 1600;
+        if (args.rows >= chat_tokens - 1)
+            throw std::runtime_error("VRAM_ROWS must be below 1599 to restore at least one row from RAM");
+        const KvMode kv = args.kv;
+        const bool device = args.gpu_checkpoints;
         Neutrino2Engine e;
-        e.kv_vram_rows = argc > 3 ? atoi(argv[3]) : 0;
-        e.int8_passes = Neutrino2Engine::parse_int8_passes(int8_arg);
-        if (!drafter.empty()) e.extra_reserve = Neutrino2Engine::draft_reserve(e.prefill_chunk);
-        e.init(argv[1], 4096, kv, 0, 0, true);
+        e.kv_vram_rows = args.rows;
+        e.int8_passes = args.passes;
+        if (!args.drafter.empty()) e.extra_reserve = Neutrino2Engine::draft_reserve(e.prefill_chunk);
+        e.init(args.weights, 4096, kv, 0, 0, true);
+        if (args.rows > 0 && (!e.tail.on() || e.tail.vram_rows != args.rows))
+            throw std::runtime_error("requested RAM tail boundary unavailable");
         if (e.int8_count()) printf("[int8] attention projections in the last %d of %d passes\n", e.int8_count(), e.NUM_PASSES);
-        if (!drafter.empty()) e.load_drafter(drafter);
-        const bool device = argc > 5 && std::string(argv[5]) == "--gpu-checkpoints";
+        if (!args.drafter.empty()) e.load_drafter(args.drafter);
         const auto arena = device ? e.gpu.alloc(3 * PrefixCache::checkpoint_bytes(e), "checkpoints") : 0;
         e.warm_up();
         if (e.draft_on && e.use_cuda_graphs && e.gpu.cu.has_graphs) {
@@ -138,7 +141,7 @@ int main(int argc, char** argv) {
         auto text = [&](size_t n) { Ids t(n); for (auto& x : t) x = 1000 + gen() % 30000; return t; };
         auto cat = [](Ids a, const Ids& b) { a.insert(a.end(), b.begin(), b.end()); return a; };
         const Ids sys = text(1100), chat1 = cat(sys, text(300)), chat2 = cat(sys, text(120));
-        const Ids chat1b = cat(chat1, text(200)), other = text(1200);
+        const Ids chat1b = cat(chat1, text(chat_tokens - chat1.size())), other = text(1200);
 
         // An ID by itself says nothing about the picture in a new request.
         // Stop before reading embeddings so the test needs no vision model.
@@ -192,11 +195,17 @@ int main(int argc, char** argv) {
         run(chat1b, chat1.size() - 1, "back to the first chat", 40);
         cache->save_live();
         check(cache->store->entries.size() == 3, "saving it again replaces its older file");
+        std::vector<uint8_t> saved_kv, restored_kv;
+        append_host_kv(e, 0, chat_tokens - 1, saved_kv);
         e.reset_cache();
+        // A simulated restart keeps the allocation. Stale rows could hide a missing disk restore.
+        if (e.tail.on()) memset(e.tail.host, 0xff, e.tail.host_bytes());
         cache = std::make_unique<PrefixCache>(e, 3, arena);
         cache->open(dir.string(), 4ull << 30);
         run(chat2, sys.size(), "after a restart: a new chat", 5);
         run(chat1b, chat1b.size() - 1, "after a restart: the first chat");
+        append_host_kv(e, 0, chat_tokens - 1, restored_kv);
+        if (!saved_kv.empty()) check(restored_kv == saved_kv, "restart restores committed host K/V and scales");
 
         // Room for the system messages and one chat, but not for the one that is left as well.
         cache->open(dir.string(), cache->store->total_bytes() + system_bytes);
@@ -219,7 +228,8 @@ int main(int argc, char** argv) {
         // Force a save at each chunk boundary, then fail after the first chunk beyond the system prompt.
         cache->interval = 0;
         e.prefill_chunk = std::min(e.prefill_chunk, 256);
-        const size_t at = sys.size() + Neutrino2Engine::next_chunk(sys.size(), chat1b.size() - sys.size(), e.prefill_chunk);
+        const size_t left = chat1b.size() - 1 - sys.size();  // retry checkpoint before the final token
+        const size_t at = sys.size() + e.prefill_size(sys.size(), left, e.prefill_chunk);
         bool threw = false;
         try {
             TokenDecoder dec(e, 0, 1, 0, rng, none);

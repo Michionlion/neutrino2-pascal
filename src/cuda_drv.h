@@ -267,7 +267,8 @@ struct GpuContext {
 
     // Strict VRAM budget enforcement (for GTX 1060 6GB mobile guarantee & 4070 Ti simulation!)
     uint64_t vram_cap_bytes = 0;       // 0 = unlimited
-    static constexpr uint64_t VRAM_HEADROOM_MIB = 176;
+    // Warm gfx803 modules and graphs use about 300 MiB outside our allocations.
+    static constexpr uint64_t VRAM_HEADROOM_MIB = POLARIS ? 384 : 176;
     uint64_t vram_allocated = 0;
     uint64_t vram_peak = 0;
     uint64_t host_pinned_allocated = 0;
