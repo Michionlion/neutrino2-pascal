@@ -1217,7 +1217,11 @@ __device__ __forceinline__ float sc8_load(const float* __restrict__ sc, size_t r
 //      block 24..31 : K kv_head kh (sconv + clip + KV store)
 //      block 32..39 : V kv_head vh (sconv + rmsnorm + KV store)
 // ============================================================================
+#ifdef N2_BLACKWELL
+__device__ __forceinline__ void prepare_one_token(
+#else
 extern "C" __global__ void n2_kv_qkv_prep_1tok(
+#endif
     const float* __restrict__ q_raw,         // [3072]
     const float* __restrict__ rel_raw,       // [384]
     const float* __restrict__ k_raw,         // [1024]
@@ -1423,6 +1427,22 @@ extern "C" __global__ void n2_kv_qkv_prep_1tok(
         if (lane == 0) reinterpret_cast<uint8_t*>(is_v ? v_cache_sc : k_cache_sc)[row_idx * 4 + wid] = (uint8_t)sc;
     }
 }
+
+#ifdef N2_BLACKWELL
+extern "C" __global__ void n2_kv_qkv_prep_1tok(
+    const float* __restrict__ q, const float* __restrict__ rel, const float* __restrict__ k,
+    const float* __restrict__ v, const float* __restrict__ xn, const float* __restrict__ qs,
+    const float* __restrict__ rs, const float* __restrict__ proj, const float* __restrict__ sw,
+    const float* __restrict__ kc, const float* __restrict__ kd, const float* __restrict__ vc,
+    const float* __restrict__ vd, float* __restrict__ kh, float* __restrict__ vh,
+    float* __restrict__ ready, float* __restrict__ bias, float* __restrict__ sink,
+    void* __restrict__ keys, void* __restrict__ values, float* __restrict__ ks, float* __restrict__ vs,
+    int sliding, int mode, const int* __restrict__ pos, float clip, float rel_clip, float eps
+) {
+    prepare_one_token(q, rel, k, v, xn, qs, rs, proj, sw, kc, kd, vc, vd, kh, vh,
+                      ready, bias, sink, keys, values, ks, vs, sliding, mode, pos, clip, rel_clip, eps);
+}
+#endif
 
 // ============================================================================
 // 8. 3:1 GQA-Shared Split-K FlashDecoding Attention (Stage 1 + Stage 2 Reduce/OGate/FWHT128)
@@ -2025,6 +2045,37 @@ __device__ __forceinline__ void gqa_splitk_stage1(
         }
     }
 }
+
+#ifdef N2_BLACKWELL
+// Each block sees the history of one request, even when the other rows have
+// different lengths, have just been admitted or have wrapped their windows.
+extern "C" __global__ void n2_rows_prepare(
+    const float* q, const float* rel, const float* k, const float* v, const float* xn,
+    const float* qs, const float* rs, const float* proj, const float* sw,
+    const float* kc, const float* kd, const float* vc, const float* vd,
+    float* ready, float* bias, float* sink, const n2_launch::DecodeRow* rows, int pass,
+    int stride, int sliding, int mode, float clip, float rel_clip, float eps
+) {
+    const int t = blockIdx.y;
+    const auto& kv = rows[t].pass[pass];
+    prepare_one_token(q + 3072*t, rel + 384*t, k + 1024*t, v + 1024*t, xn + stride*t,
+                      qs, rs, proj, sw, kc, kd, vc, vd, kv.k_conv, kv.v_conv,
+                      ready + 3072*t, bias + 384*t, sink + 24*t, kv.k, kv.v, kv.ks, kv.vs,
+                      sliding, mode, rows[t].pos, clip, rel_clip, eps);
+}
+
+extern "C" __global__ void n2_rows_attention(
+    const float* ready, const float* bias, const float* proj,
+    float* out, float* m, float* l, const n2_launch::DecodeRow* rows, int pass, int window, int cap, int mode
+) {
+    const int t = blockIdx.z;
+    const auto& kv = rows[t].pass[pass];
+    gqa_splitk_stage1<false>(ready + 3072*t, kv.k, kv.v, kv.ks, kv.vs, bias + 384*t, proj,
+                             out + 24*16*128*t, m + 24*16*t, l + 24*16*t,
+                             rows[t].pos, window, cap, mode, nullptr, nullptr, nullptr, nullptr, 0);
+}
+#endif
+
 extern "C" __global__ void n2_gqa_splitk_stage1(
     const float* __restrict__ q_ready, const void* __restrict__ k_cache, const void* __restrict__ v_cache,
     const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc, const float* __restrict__ rel_states, const float* __restrict__ rel_proj_T,
@@ -4446,6 +4497,44 @@ extern "C" __global__ void n2_sconv_resid_chunk_inplace(
     if (replace && push_dst) push_dst[i] = b;
     dst[i] = replace ? out : __fadd_rn(b, out);
 }
+
+#ifdef N2_BLACKWELL
+// Each row advances one private convolution by exactly one position.
+extern "C" __global__ void n2_rows_residual(
+    const float* x, const float* weights, float* hidden, float* push,
+    const n2_launch::DecodeRow* rows, int pass, int mlp
+) {
+    const int t = blockIdx.y, r = blockIdx.x * 256 + threadIdx.x;
+    const auto& kv = rows[t].pass[pass];
+    float* h = (mlp ? kv.mlp_conv : kv.o_conv) + r * 3;
+    const int i = t * 2304 + r;
+    const float v = x[i], base = hidden[i];
+    const float conv = short_conv(v, h[2], h[1], h[0], weights + 4*r);
+    h[0] = h[1]; h[1] = h[2]; h[2] = v;
+    if (mlp) hidden[i] = __fmaf_rn(conv, N2_SCONV, base);
+    else {
+        const float y = __fmul_rn(conv, N2_SCONV);
+        if (push) push[i] = base;
+        hidden[i] = push ? y : __fadd_rn(base, y);
+    }
+}
+
+// Keep a full head per request. The ordinary sampler, constrained output,
+// repetition penalties and CPU fallback can run unchanged after the barrier.
+extern "C" __global__ void n2_rows_finish(
+    const float* logits, const unsigned* ids, const float* values, const n2_launch::DecodeRow* rows, int vocab
+) {
+    const int t = blockIdx.y;
+    const auto& row = rows[t];
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < vocab; i += gridDim.x * 256)
+        row.logits[i] = logits[t * vocab + i];
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *row.id = ids[t];
+        *row.value = values[t];
+        ++*row.pos;
+    }
+}
+#endif
 
 // Weighted sum of the 8 routed expert outputs per token. Grid: (9, T, 1), Block: (256, 1, 1).
 extern "C" __global__ void n2_moe_wsum_chunk(

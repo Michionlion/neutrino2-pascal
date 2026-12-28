@@ -103,6 +103,9 @@ struct CudaDriver {
                                unsigned int, unsigned int, unsigned int,
                                unsigned int, CUstream, void**, void**) = nullptr;
     CUresult (*cuStreamCreate)(CUstream*, unsigned int) = nullptr;
+#ifdef N2_BLACKWELL
+    CUresult (*cuStreamCreateWithPriority)(CUstream*, unsigned int, int) = nullptr;
+#endif
     CUresult (*cuStreamDestroy_v2)(CUstream) = nullptr;
     CUresult (*cuStreamSynchronize)(CUstream) = nullptr;
     CUresult (*cuStreamQuery)(CUstream) = nullptr;
@@ -194,6 +197,9 @@ struct CudaDriver {
         load_sym(cuModuleGetFunction, "cuModuleGetFunction");
         load_sym(cuLaunchKernel, "cuLaunchKernel");
         load_sym(cuStreamCreate, "cuStreamCreate");
+#ifdef N2_BLACKWELL
+        load_sym(cuStreamCreateWithPriority, "cuStreamCreateWithPriority", true);
+#endif
         load_sym(cuStreamDestroy_v2, "cuStreamDestroy_v2");
         load_sym(cuStreamSynchronize, "cuStreamSynchronize");
         load_sym(cuStreamQuery, "cuStreamQuery");
@@ -329,7 +335,7 @@ struct GpuContext {
 
     // Borrow the owner's context and model module. Streams, graphs, temporary
     // modules (e.g. vision) and allocations belong to this session alone.
-    void attach(const GpuContext& owner, uint64_t budget) {
+    void attach(const GpuContext& owner, uint64_t budget, [[maybe_unused]] bool prefer_decode = false) {
 #ifdef N2_POLARIS
         if (stream || !owner.stream || !owner.mod || !budget) throw std::logic_error("invalid session attachment");
         info = owner.info;
@@ -345,7 +351,14 @@ struct GpuContext {
         mod = owner.mod;
         vram_cap_bytes = budget;
         CUstream s = nullptr;
-        cu.check(cu.cuStreamCreate(&s, CU_STREAM_NON_BLOCKING), "slot stream");
+#ifdef N2_BLACKWELL
+        // A scheduling hint within this context. CUDA clamps -1 to the
+        // supported range. Ordinary slot and prefill streams stay at zero.
+        if (prefer_decode && cu.cuStreamCreateWithPriority)
+            cu.check(cu.cuStreamCreateWithPriority(&s, CU_STREAM_NON_BLOCKING, -1), "grouped decode stream");
+        else
+#endif
+            cu.check(cu.cuStreamCreate(&s, CU_STREAM_NON_BLOCKING), "slot stream");
         stream = s;
     }
 

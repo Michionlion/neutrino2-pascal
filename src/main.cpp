@@ -126,6 +126,9 @@ static void print_help() {
         "  --slots <N>            1-8 independent server requests sharing GPU weights (default: 1)\n"
         "                         --ctx and --checkpoints are per slot. All slots must fit in VRAM.\n"
 #endif
+#ifdef N2_BLACKWELL
+        "  --batch-decode         Group ready decode tokens across 2-8 resident slots (experimental, no --draft)\n"
+#endif
         "  --no-browser           Do not auto-open browser on --serve\n"
         "  --cache-dir <dir>      Save conversations and progress on disk. Retry the same request after a server\n"
         "                         failure to resume an unfinished reply (files contain unencrypted tokens)\n"
@@ -341,6 +344,8 @@ int main(int argc, char** argv) {
         int dev_idx = 0;
         int port = 8080;
         int slots = 1;
+        bool batch_decode = false;
+        uint64_t batch_reserve = 0;
         bool open_browser = true;
         bool auto_download = false;
         bool verify_sha = false;
@@ -383,6 +388,7 @@ int main(int argc, char** argv) {
             else if (a == "--device" && i + 1 < argc) dev_idx = int_arg(a, argv[++i]);
             else if (a == "--port" && i + 1 < argc) port = int_arg(a, argv[++i]);
             else if (a == "--slots" && i + 1 < argc) slots = int_arg(a, argv[++i]);
+            else if (a == "--batch-decode") batch_decode = true;
             else if (a == "--cache-dir" && i + 1 < argc) cache_dir = argv[++i];
             else if (a == "--cache-size" && i + 1 < argc) cache_mib = int_arg(a, argv[++i]);
             else if (a == "--checkpoints" && i + 1 < argc) checkpoints = int_arg(a, argv[++i]);
@@ -401,6 +407,13 @@ int main(int argc, char** argv) {
         if (double level; !chat::effort_from_key(effort, level)) throw std::runtime_error("unknown --effort '" + effort + "' (see --help)");
         if (port < 1 || port > 65535) throw std::runtime_error("--port must be 1-65535");
         if (slots < 1 || slots > CacheTotal::MAX_SLOTS) throw std::runtime_error("--slots must be 1-8");
+        if (batch_decode) {
+            if (!BLACKWELL || slots < 2 || !draft_path.empty())
+                throw std::runtime_error("--batch-decode requires Blackwell, --slots 2-8 and no --draft");
+#ifdef N2_BLACKWELL
+            batch_reserve = DecodeBatch::Budget;
+#endif
+        }
         if (slots > 1) {
             if (!BLACKWELL && !POLARIS) throw std::runtime_error("multiple slots require the Blackwell or Polaris build");
             if (mode != "serve") throw std::runtime_error("multiple slots require --serve");
@@ -516,7 +529,7 @@ int main(int argc, char** argv) {
         eng.int8_passes = int8_passes;
         if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();
-        eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false, slots);
+        eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false, slots, batch_reserve);
         double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         printf("[startup] Model ready in %.2fs (VRAM %.1f MiB, GPU Graphs %s)\n",
                load_s, eng.gpu.vram_peak / 1048576.0,
@@ -549,7 +562,7 @@ int main(int argc, char** argv) {
                 !eng.W.offloaded_moe_layers && !eng.kv_vram_rows) {
                 const uint64_t wanted = PrefixCache::checkpoint_bytes(eng) * checkpoints;
                 const uint64_t free = eng.gpu.info.free_vram;
-                const uint64_t reserved = (slots - 1) * eng.attached_budget() +
+                const uint64_t reserved = batch_reserve + (slots - 1) * eng.attached_budget() +
                     Neutrino2Engine::SLOT_HEADROOM + slots * (96ULL << 20);
                 const uint64_t cap = std::min<uint64_t>(eng.gpu.vram_cap_bytes, free > reserved ? free - reserved : 0);
                 if (eng.gpu.vram_allocated + slots * wanted <= cap) checkpoint_bytes = wanted;
@@ -569,6 +582,24 @@ int main(int argc, char** argv) {
             warm(*next);
             extra.push_back(std::move(next));
         }
+#ifdef N2_BLACKWELL
+        std::unique_ptr<DecodeBatch> batch;
+        if (batch_decode) {
+            batch = std::make_unique<DecodeBatch>();
+            batch->attach(eng);
+            Neutrino2Engine* sessions[DecodeBatch::Width] = { &eng };
+            for (int i = 1; i < slots; ++i) sessions[i] = extra[i - 1].get();
+            // Capture all widths up front using the real streams. The graph
+            // reads a fresh array of session addresses on every replay.
+            uint32_t tokens[DecodeBatch::Width] = {}, ids[DecodeBatch::Width];
+            for (int n = 2; n <= slots; ++n) batch->step(sessions, tokens, ids, n);
+            for (int i = 0; i < slots; ++i) sessions[i]->reset_cache();
+            resident += batch->bytes();
+            pinned += batch->pinned();
+            check_vram();
+            printf("[batch] decode widths 2..%d, shared scratch %.2f MiB\n", slots, batch->bytes() / 1048576.0);
+        }
+#endif
         printf("[startup] Warmed up. Memory use is final: %.0f MiB of VRAM (%.0f MiB left free), %.0f MiB of pinned RAM\n",
                resident / 1048576.0, free_vram / 1048576.0, pinned / 1048576.0);
 
@@ -660,6 +691,9 @@ int main(int argc, char** argv) {
         }
         if (POLARIS && slots > 1) check_vram();   // the cache copy streams are now live
         HttpServer srv(tok, caches, resident);
+#ifdef N2_BLACKWELL
+        if (batch) srv.batch = std::make_unique<HttpServer::ReadyRows>(*batch);
+#endif
 #ifdef _WIN32
         if (slots > 1) {
             if (!SetConsoleCtrlHandler(console_stop<HttpServer::shutdown_requested>, TRUE))

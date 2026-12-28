@@ -262,6 +262,27 @@ void self_test() {
         cu.cuEventCreate = [](CUevent* e, unsigned) { *e = &handles[4 + events++]; return 0; };
         cu.cuEventDestroy_v2 = [](CUevent) { --events; return 0; };
         cu.cuGraphExecDestroy = [](CUgraphExec) { --graphs; return 0; };
+#ifdef N2_BLACKWELL
+        {
+            GpuContext fallback;
+            fallback.attach(owner, MiB, true);
+            require(streams == 1 && fallback.stream == &handles[0], "priority fallback failed");
+        }
+        static int preferred;
+        cu.cuStreamCreateWithPriority = [](CUstream* s, unsigned flags, int priority) {
+            if (flags != CU_STREAM_NON_BLOCKING || priority != -1) return 1;
+            ++preferred;
+            *s = &handles[streams++]; return 0;
+        };
+        {
+            GpuContext group;
+            group.attach(owner, MiB, true);
+            require(preferred == 1 && streams == 1, "missing grouped decode priority");
+        }
+        cu.cuStreamCreateWithPriority = [](CUstream*, unsigned, int) { return 2; };
+        rejects([&] { GpuContext failed; failed.attach(owner, MiB, true); });
+        require(!streams && !contexts && !modules, "failed priority stream damaged the owner");
+#endif
         Neutrino2Weights model;
         model.embeddings = std::make_shared<CpuEmbedTable>();
         for (int l = 0; l < 24; ++l) model.layers[l].is_sliding = l % 6 != 5;

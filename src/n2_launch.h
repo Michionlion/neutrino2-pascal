@@ -22,6 +22,25 @@ constexpr bool POLARIS = false;
 #endif
 
 namespace n2_launch {
+#ifdef N2_BLACKWELL
+// One row of a cross-request decode. The host sends device addresses, never
+// host pointers. The captured graph reads the current membership on each replay.
+#if defined(__CUDACC__)
+template <class T> using DecodeAddress = T*;
+#else
+template <class T> using DecodeAddress = unsigned long long;
+#endif
+struct DecodeRow {
+    struct State {
+        DecodeAddress<void> k, v;
+        DecodeAddress<float> ks, vs, k_conv, v_conv, o_conv, mlp_conv;
+    } pass[48];
+    DecodeAddress<int> pos;
+    DecodeAddress<float> logits, value;
+    DecodeAddress<unsigned> id;
+};
+static_assert(sizeof(DecodeRow) == 8 * (48 * 8 + 4));
+#endif
 #if !defined(__CUDACC__) && !defined(__HIP__)
 constexpr const char* Edition = BLACKWELL ? "Blackwell" : POLARIS ? "Polaris" : "Pascal";
 #endif

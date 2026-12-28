@@ -29,6 +29,10 @@ static constexpr int SEND_FLAGS = MSG_NOSIGNAL;
 #include "n2_engine.h"
 #include "n2_prefix_cache.h"
 #include "slot_queue.h"
+#ifdef N2_BLACKWELL
+#include "decode_queue.h"
+#include "n2_batch.h"
+#endif
 #include "state_store.h"
 #include "bpe_tokenizer.h"
 #include <atomic>
@@ -286,6 +290,22 @@ struct HttpServer {
     const Caches& slots;
     const uint64_t resident;
     SlotQueue queue;
+#ifdef N2_BLACKWELL
+    using ReadyRows = DecodeQueue<Neutrino2Engine, DecodeBatch>;
+    std::unique_ptr<ReadyRows> batch;
+#endif
+    std::string batch_status() {
+#ifdef N2_BLACKWELL
+        if (batch) {
+            const auto s = batch->stats();
+            std::string out = s.failed ? ",\"batch_decode\":false,\"batch_failed\":true" : ",\"batch_decode\":true";
+            out += ",\"decode_steps_by_width\":[";
+            for (size_t n = 1; n < s.widths.size(); ++n) out += (n == 1 ? "" : ",") + std::to_string(s.widths[n]);
+            return out + "]";
+        }
+#endif
+        return {};
+    }
     HttpServer(Neutrino2Tokenizer& t, const Caches& all, uint64_t bytes)
         : eng(all.at(0)->eng), tok(t), cache(*all[0]), slots(all), resident(bytes), queue(all.size()) {}
     int port = 8080;
@@ -463,7 +483,7 @@ struct HttpServer {
                        "{\"status\":\"ok\",\"model\":\"neutrino-2\",\"gpu\":" + json::quote(info.name) + "," + mem + ",\"kv_mode\":\"" +
                        kv_mode_name(eng.kv_mode) + "\",\"max_seq\":" + std::to_string(eng.max_seq) +
                        ",\"slots\":" + std::to_string(slots.size()) + ",\"busy_slots\":" + std::to_string(counts.active) +
-                       ",\"queued_requests\":" + std::to_string(counts.waiting) + "}");
+                       ",\"queued_requests\":" + std::to_string(counts.waiting) + batch_status() + "}");
         } else if (method == "GET" && path == "/v1/models") {
             const std::string ctx = std::to_string(eng.max_seq);
             cs.respond("200 OK", "application/json",
@@ -760,6 +780,10 @@ struct HttpServer {
         int generated = 0, dec_toks = 0;
         const char* finish = "length";
         auto t_dec0 = std::chrono::steady_clock::now();
+#ifdef N2_BLACKWELL
+        ReadyRows::Client client(batch.get());
+        if (batch) dec.shared_step = [&](uint32_t token, uint32_t& id) { return client.submit(eng, token, id); };
+#endif
         while (true) {
             if (cur_tok == Neutrino2Tokenizer::EOS_ID || (rules.must_call && !calls.empty() && cur_tok == Neutrino2Tokenizer::CONTENT_TEXT_ID)) { finish = "stop"; break; }
             ++generated;
@@ -774,6 +798,9 @@ struct HttpServer {
             cur_tok = cache.next(dec, cur_tok, max_tokens - generated);
             dec_toks++;
         }
+#ifdef N2_BLACKWELL
+        client.close();   // stop counting the request before saving or releasing its slot
+#endif
         if (stopping || cut) {
             cache.finish(dec, cur_tok, !client_gone && !cs.closed());
             return;

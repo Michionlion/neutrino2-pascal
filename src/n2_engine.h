@@ -301,6 +301,11 @@ struct Neutrino2Engine {
 
     GpuContext::Graph graph_decode, graph_direct, graph_body, graph_spec[SMALL_T + 1];
 
+    // Populated only on a dedicated cross-request decoder. Its small chunks
+    // hold one token per session and share no history along the token axis.
+    CUdeviceptr d_rows = 0;
+    CUfunction fn_rows_prepare = nullptr, fn_rows_attention = nullptr, fn_rows_residual = nullptr, fn_rows_finish = nullptr;
+
     bool direct_q8() const {
         return POLARIS && (kv_mode == KV_Q8 || kv_mode == KV_Q8Q4) && pos < n2_launch::GqaDirectKeys;
     }
@@ -464,14 +469,17 @@ struct Neutrino2Engine {
         return file_bytes - std::min<uint64_t>(file_bytes, 120ULL << 20);
     }
 
-    void reserve_slots(uint64_t file_bytes, int slots, bool quiet) {
+    void reserve_slots(uint64_t file_bytes, int slots, bool quiet, uint64_t shared_reserve = 0) {
         const uint64_t shared = shared_budget();
         const uint64_t model = (POLARIS ? resident_weights(file_bytes) : file_bytes) + shared;
         // On gfx803 warmed HIP modules and graphs take ~275-320 MiB outside our
         // allocation cap. Each session budget already includes 16 MiB of slack.
         constexpr uint64_t leave = SLOT_HEADROOM + (POLARIS ? 288ULL << 20 : 0);
         const uint64_t free = gpu.info.free_vram;
-        const uint64_t cap = std::min(gpu.vram_cap_bytes, free > leave ? free - leave : uint64_t(0));
+        const uint64_t budget = std::min(gpu.vram_cap_bytes, free > leave ? free - leave : uint64_t(0));
+        // One shared decode workspace for the server. Subtract it once before
+        // dividing the rest between sessions, even if the cap is smaller.
+        const uint64_t cap = budget - std::min(budget, shared_reserve);
         const uint64_t share = cap > model ? (cap - model) / slots : 0;
         kv_vram_rows = 0;
         // Multiple sessions require resident weights, so try every usable
@@ -483,12 +491,13 @@ struct Neutrino2Engine {
                 std::to_string((model + 1048575) >> 20) + " MiB of weights" +
                 (shared ? " (" + std::to_string(shared >> 20) + " MiB for the drafter)" : "") + " and need " +
                 std::to_string((per + 1048575) >> 20) + " MiB each at prefill chunk " + std::to_string(prefill_chunk) +
-                ", with " + std::to_string(cap >> 20) + " MiB in total after headroom. Reduce --ctx or --slots.");
+                ", with " + std::to_string(cap >> 20) + " MiB in total after headroom" +
+                (shared_reserve ? " and shared scratch" : "") + ". Reduce --ctx or --slots.");
         gpu.vram_cap_bytes = cap - (slots - 1) * per;
     }
 
     void init(const std::string& weights_path, int ctx_len = 16384, KvMode mode = KV_Q8,
-              uint64_t vram_cap_mib = 0, int dev_idx = 0, bool quiet = false, int slots = 1) {
+              uint64_t vram_cap_mib = 0, int dev_idx = 0, bool quiet = false, int slots = 1, uint64_t shared_reserve = 0) {
         prefill_chunk = std::min(prefill_chunk, MAX_CHUNK);
         max_seq = ctx_len;
         kv_mode = mode;
@@ -497,7 +506,7 @@ struct Neutrino2Engine {
             throw std::runtime_error("KV offload needs an 8-bit or 4-bit cache and a prefill chunk above 1");
 
         gpu.init(dev_idx, vram_cap_mib);
-        if (slots > 1) reserve_slots(std::filesystem::file_size(weights_path), slots, quiet);
+        if (slots > 1) reserve_slots(std::filesystem::file_size(weights_path), slots, quiet, shared_reserve);
         if (!quiet) {
             printf("[gpu] %s (%s, %d %s, %.0f MiB total, %.0f MiB free, ~%.0f GB/s, cap=%.0f MiB)\n",
                    gpu.info.name.c_str(), gpu.info.arch().c_str(), gpu.info.sm_count, POLARIS ? "CUs" : "SMs",
@@ -1684,11 +1693,34 @@ struct Neutrino2Engine {
         }
     }
 
+    // Cross-request attention always covers all rows. Only the projections and reduction are shared.
+    void attention_rows(const LayerWeights& L, int p, int stride, uint32_t n, float clip, float rel_clip, float eps) {
+        int sliding = L.is_sliding, mode = (int)passes[p].mode;
+        CUdeviceptr qns = L.q_norm_scale, rns = L.rel_norm_scale, rpr = L.rel_proj, sw = L.sink_w;
+        CUdeviceptr kcw = L.k_sconv_w, kdw = L.k_dyn_wp, vcw = L.v_sconv_w, vdw = L.v_dyn_wp;
+        void* args[] = { &C.q_raw, &C.rel_raw, &C.k_raw, &C.v_raw, &C.x_norm,
+                         &qns, &rns, &rpr, &sw, &kcw, &kdw, &vcw, &vdw, &C.q_ready, &C.rel_bias, &C.sink,
+                         &d_rows, &p, &stride, &sliding, &mode, &clip, &rel_clip, &eps };
+        launch_b(5, fn_rows_prepare, 40, n, 1, 128, 1, 1, args);
+        int win = sliding ? SLIDING_WINDOW : 0, cap = passes[p].cap;
+        void* a1[] = { &C.q_ready, &C.rel_bias, &rpr, &C.part_out, &C.part_m, &C.part_l, &d_rows, &p, &win, &cap, &mode };
+        launch_b(6, fn_rows_attention, 8, 16, n, 128, 1, 1, a1);
+        CUdeviceptr osg = L.sg_o_in, q3 = L.Q_o_in, oun = L.has_eora ? C.o_unrot : 0;
+        void* a2[] = { &C.part_out, &C.part_m, &C.part_l, &C.sink, &C.og_raw, &osg, &q3, &C.o_mid, &oun, &C.o_rot, &d_sync_cnt };
+        launch_b(6, fn_gqa_reduce_h8q3, 24, n, 1, 128, 1, 1, a2);
+        if (L.has_eora) eora_b(L.o_eora_B, C.o_unrot, C.eora_u, 3072, 3072, n);
+    }
+
+    void residual_rows(int stage, CUdeviceptr x, CUdeviceptr w, CUdeviceptr hid, CUdeviceptr push, int p, int mlp, uint32_t n) {
+        void* args[] = { &x, &w, &hid, &push, &d_rows, &p, &mlp };
+        launch_b(stage, fn_rows_residual, 9, n, 1, 256, 1, 1, args);
+    }
+
     // Run T prompt tokens (positions pos .. pos+T-1) through all 48 passes together. until: where the read this chunk belongs to ends or stops
     // for a checkpoint (0 = here). Tokens too far before it for the drafter to look at are not prepared for it.
     // Each token gets exactly the arithmetic forward_1tok would give it, so the KV cache, short-conv
     // states and logits match a token-by-token prefill. With compute_head, the LM head runs for the
-    // last token only and the result is returned like forward_1tok's.
+    // last token only and the result is returned like forward_1tok's. A DecodeBatch runs the head for every row.
     // rows (tests only): also take every token through the whole last pass and the final norm, for read_row().
     uint32_t forward_chunk(const uint32_t* toks, int T, bool compute_head, float* out_logits_cpu = nullptr, int until = 0,
                            PromptSnapshot snapshot = {}, ChunkRows* rows = nullptr) {
@@ -1705,6 +1737,7 @@ struct Neutrino2Engine {
         const uint32_t uT = (uint32_t)T;
         const bool small = T <= small_t;
         const bool spec = (bool)spec_pick;
+        const bool batch = BLACKWELL && d_rows != 0;
         if (spec && T > SMALL_T) throw std::runtime_error("forward_chunk: too many drafted tokens");
         if (snapshot.rows) {
             if (!snapshot.device || !checkpoint_state || pos_base || spec || small || T > SLIDING_WINDOW ||
@@ -1719,7 +1752,7 @@ struct Neutrino2Engine {
         // Whose final hidden state does anyone read? The last token's for the head, and for the drafter those it can still see from `until` on.
         // For the others the last pass only has to leave its K/V. Its two short convs look back 3 tokens each, and so do the states they leave.
         const int first_tap = !draft_on ? T : small ? 0 : draft.first_needed(pos_base, T, until);
-        const int first_out = rows ? 0 : std::min(first_tap, compute_head ? T - 1 : T);
+        const int first_out = (batch || rows) ? 0 : std::min(first_tap, compute_head ? T - 1 : T);
         const int first_state = snapshot.rows ? std::min(snapshot.rows, first_out) : first_out;
         const int last_e = small ? 0 : std::max(0, first_state - 3), last_q = std::max(0, last_e - 3);    // the last pass' first token in the experts, and in the attention
         const auto C0 = C;
@@ -1787,8 +1820,8 @@ struct Neutrino2Engine {
         last_start = pos;
         tail.prefetch(pos_base);
 
-        const bool can_graph_spec = spec && small && T >= 2 && use_cuda_graphs && cu.has_graphs && !prof &&
-                                    kv_mode != KV_FP16 && (!tail.on() || pos_base + T <= tail.vram_rows);
+        const bool can_graph = small && T >= 2 && use_cuda_graphs && cu.has_graphs && !prof &&
+                               (batch || (spec && kv_mode != KV_FP16 && (!tail.on() || pos_base + T <= tail.vram_rows)));
 
         auto emit_chunk_body = [&](bool use_dpos) {
         int stack_len = 0;
@@ -1906,7 +1939,8 @@ struct Neutrino2Engine {
             // Rows that are out of VRAM (one-token chunks also find the token's own K/V there, hence >= for them)
             const bool streamed = !L.is_sliding && tail.on() && pos_base + (small && T == 1 ? 1 : 0) > tail.vram_rows;
             if (streamed) tail.before_attention(p / 6, pos_base);
-            for (int o = 0, n; o < T; o += n) {
+            if (batch) attention_rows(L, p, xs_attn, uT, qk_clip, rel_clip, eps);
+            else for (int o = 0, n; o < T; o += n) {
                 n = T - o;
                 if (n > attn_tokens(C.cap)) n = ((pos_base + o + attn_batch) & ~15) - (pos_base + o);
                 if (o < first_group) n = std::min(n, first_group - o);
@@ -1984,7 +2018,7 @@ struct Neutrino2Engine {
                 if (L.has_eora) eora_b(L.o_eora_B, C.o_unrot, at(C.eora_u, o, 32), 3072, 3072, un);
             }
             if (streamed) tail.after_attention(p / 6, pos_base);
-            if (!spec && kv.mode != KV_FP16 && !(small && T == 1)) store_kv(p, T);
+            if (!batch && !spec && kv.mode != KV_FP16 && !(small && T == 1)) store_kv(p, T);
             if (snapshot.rows) {
                 save_conv(5, C.k_raw, kv.k_sconv, 1024, 0);
                 save_conv(5, C.v_raw, kv.v_sconv, 1024, 0);
@@ -2022,10 +2056,11 @@ struct Neutrino2Engine {
                 int fused0 = 0;
                 CUdeviceptr hid = at(C.hidden, q0, H);          // updated in place
                 void* a_c[] = { &C.o_out, &pac, &kv.o_sconv, &hid, &push_dst, &rep, &fused0 };
-                launch_b(7, fn_sconv_resid_chunk, 9, (uint32_t)nq, 1, 256, 1, 1, a_c);
+                if (batch) residual_rows(7, C.o_out, pac, hid, push_dst, p, fused0, uT);
+                else launch_b(7, fn_sconv_resid_chunk, 9, (uint32_t)nq, 1, 256, 1, 1, a_c);
                 int c2304 = 2304, stride = 2304;
                 void* a_s[] = { &C.o_out, &stride, &kv.o_sconv, &c2304, &nq };
-                if (!spec) launch_b(7, fn_sconv_state_commit, 9, 1, 1, 256, 1, 1, a_s);
+                if (!batch && !spec) launch_b(7, fn_sconv_state_commit, 9, 1, 1, 256, 1, 1, a_s);
                 if (snapshot.rows) save_conv(7, C.o_out, kv.o_sconv, H, q0);
                 if (rep) stack_len++;
             }
@@ -2069,10 +2104,11 @@ struct Neutrino2Engine {
                 int fused1 = 1;
                 CUdeviceptr hid = at(C.hidden, e0, H);
                 void* a_c[] = { &C.moe_sum, &pmc, &kv.mlp_sconv, &hid, &no_push, &rep0, &fused1 };
-                launch_b(11, fn_sconv_resid_chunk, 9, uTe, 1, 256, 1, 1, a_c);
+                if (batch) residual_rows(11, C.moe_sum, pmc, hid, no_push, p, fused1, uT);
+                else launch_b(11, fn_sconv_resid_chunk, 9, uTe, 1, 256, 1, 1, a_c);
                 int c2304 = 2304, iT = Te, stride = 2304;
                 void* a_s[] = { &C.moe_sum, &stride, &kv.mlp_sconv, &c2304, &iT };
-                if (!spec) launch_b(11, fn_sconv_state_commit, 9, 1, 1, 256, 1, 1, a_s);
+                if (!batch && !spec) launch_b(11, fn_sconv_state_commit, 9, 1, 1, 256, 1, 1, a_s);
                 if (snapshot.rows) save_conv(11, C.moe_sum, kv.mlp_sconv, H, e0);
             }
         }
@@ -2081,15 +2117,22 @@ struct Neutrino2Engine {
         const CUdeviceptr x_norm = tap(3);
         if (first_out < T)
             head_input(at(C.stack, first_out, H), stack_stride, stack_len, at(C.hidden, first_out, H), C.ffn_mix, at(x_norm, first_out, H), at(C.x_rot, first_out, H), (uint32_t)(T - first_out));
-        if (!spec && compute_head) lm_head(at(x_norm, T - 1, H), at(C.x_rot, T - 1, H), 1, head_out);       // before the drafter uses x_rot's memory
+        if (batch) {
+            lm_head(x_norm, C.x_rot, uT, head_out);
+            int vocab = VOCAB;
+            void* args[] = { &head_out.logits, &head_out.id, &head_out.val, &d_rows, &vocab };
+            launch_b(12, fn_rows_finish, 128, uT, 1, 256, 1, 1, args);
+            cu.check(cu.cuMemcpyDtoHAsync_v2(h_argmax_id, head_out.id, T * sizeof(uint32_t), st), "batch argmax DtoH");
+        } else if (!spec && compute_head) lm_head(at(x_norm, T - 1, H), at(C.x_rot, T - 1, H), 1, head_out);       // before the drafter uses x_rot's memory
         if (spec) {
             lm_head(x_norm, C.x_rot, uT, spec_buf.head);
             cu.check(cu.cuMemcpyDtoHAsync_v2(h_argmax_id, spec_buf.head.id, T * sizeof(uint32_t), st), "argmax DtoH");
         }
         };
 
-        if (!can_graph_spec || !gpu.replay(graph_spec[T], [&] { emit_chunk_body(true); C = C0; }))
+        if (!can_graph || !gpu.replay(graph_spec[T], [&] { emit_chunk_body(true); C = C0; }))
             emit_chunk_body(false);
+        if (batch) return 0;    // the batch owner synchronizes and updates all participating histories together
         if (rows) *rows = { tap(3), C.x_rot, T };
 
         auto finish = [&](int n) {      // the first n tokens are final
@@ -2154,6 +2197,9 @@ struct TokenDecoder {
     float min_conf = 0.5f;
     std::function<bool(uint32_t)> allowed;      // rules for the reply (unset = none): may this token come next?
     std::function<void(uint32_t)> chosen;       // told about every token, in order, before `allowed` is asked about the next one
+#ifdef N2_BLACKWELL
+    std::function<bool(uint32_t, uint32_t&)> shared_step;   // one private head filled by a cross-request decode
+#endif
 
     TokenDecoder(Neutrino2Engine& e, float t, float p, int k, std::mt19937& r, uint32_t stop)
         : eng(e), temp(t), top_p(p), top_k(k), rng(r), stop_tok(stop), logits(Neutrino2Engine::VOCAB) {}
@@ -2179,6 +2225,11 @@ struct TokenDecoder {
         if (ahead_i < ahead.size()) return ahead[ahead_i++];
         remember(cur);
         if (!eng.draft_on) {
+#ifdef N2_BLACKWELL
+            uint32_t best;
+            if (shared_step && shared_step(cur, best))
+                return pick(sampling() && allowed ? eng.read_logits(logits.data()) : best);
+#endif
             return pick(eng.forward_1tok(cur, true, (sampling() && allowed) ? logits.data() : nullptr, !gpu_sampling()));
         }
         uint32_t last = cur;

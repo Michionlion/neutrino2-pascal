@@ -14,9 +14,42 @@ python3 tools/build.py --target polaris
 build/polaris/neutrino2 --serve --no-browser --port 18080 --weights "$WEIGHTS" --tokenizer "$TOKENIZER" --kv q8 --slots 2
 ```
 
-Use one slot (the default) to minimize latency for one user. Try four on a 16 GiB RTX 5070 Ti when several clients send requests at once. The server accepts 1 through 8 slots. Each has its own GPU stream, captured graphs, context, sampling state, image inputs and checkpoints. All share the target weights, the CPU embedding table and, with `--draft`, the drafter weights (129 MiB). A new request takes the next free slot as soon as another finishes. The queue serves waiting requests in order and chooses the best reusable prefix among idle slots. It never holds a request for a particular busy slot. The GPU can overlap work across streams. Each kernel processes a single request, so this does not combine different clients into one matrix operation.
+Use one slot (the default) to minimize latency for one user. Try four on a 16 GiB RTX 5070 Ti when several clients send requests at once. The server accepts 1 through 8 slots. Each has its own GPU stream, captured graphs, context, sampling state, image inputs and checkpoints. All share the target weights, the CPU embedding table and, with `--draft`, the drafter weights (129 MiB). A new request takes the next free slot as soon as another finishes. The queue serves waiting requests in order and chooses the best reusable prefix among idle slots. It never holds a request for a particular busy slot. The GPU can overlap work across streams. By default each kernel processes one request. On Blackwell you can also [group ready decode tokens](#continuous-batched-decode-on-blackwell).
 
 `GET /health` reports `slots`, `busy_slots`, `queued_requests`, `max_seq` and the model's explicit `vram_used_mib`. The driver, desktop and graphs consume additional memory. Ctrl+C stops admission and drains the multi-slot server. A client that disconnects gives up its place or stops its own generation. With disk caching, retry an interrupted request with unchanged parameters to resume it. Among idle slots, a saved reply matching the prompt, seed and generation options takes priority over an ordinary prefix. If its slot is busy, the request can run from scratch in another free slot.
+
+## Continuous batched decode on Blackwell
+
+Add `--batch-decode` to a server with two to eight resident slots to try this experimental path. It shares the dense and expert projections for clients ready to advance. Each request keeps its own token position, attention rows, convolution history, output constraints and random number generator. An active slot can finish, cancel or refill while others continue. Prompt processing stays on the individual slot streams. Omit `--draft` and `--kv-vram-ctx` when batching.
+
+```powershell
+.\build\neutrino2_blackwell.exe --serve --no-browser --port 18080 --weights "$env:WEIGHTS" --tokenizer "$env:TOKENIZER" --kv q8 --ctx 16384 --slots 4 --batch-decode
+```
+
+The planner reserves 16 MiB once for the shared workspace. The server captures the available widths during startup. The health response includes `batch_decode` and `decode_steps_by_width`. The first counter counts single steps and the second counts steps advancing two clients, continuing up to width eight. A failed grouped step fails the affected requests and disables grouping. Check `batch_failed` before interpreting measurements.
+
+The collection window is 350 microseconds. Scheduling delays may extend it. A lone request takes the usual independent path. A peer that misses a window is left out of future waits until it submits again. The shared CUDA stream requests priority over new prompt work in the same context when supported. This can smooth a running stream while extending the new prompt's time to first token. A long prompt can still delay a running stream. A smaller `--prefill-chunk` may shorten these gaps at the cost of more time to the first token of that prompt.
+
+To check the scheduler and the planner without loading weights, run the following from a Visual Studio x64 developer shell after building the Blackwell server.
+
+```powershell
+cl.exe /nologo /std:c++20 /EHsc /O2 /W4 /WX src/test_decode_queue.cpp /Fo:build/test_decode_queue.obj /Fe:build/test_decode_queue.exe
+.\build\test_decode_queue.exe
+python tools/build.py --target blackwell --cpp-only --src src/test_decode_batch.cpp --out build/test_decode_batch.exe
+.\build\test_decode_batch.exe --self-test
+```
+
+On an idle GPU run the checks one at a time. The last two arguments select graph replay and the number of extra timed steps. Use zero steps for correctness. A positive count reports aggregate decode throughput after equal 128-token prompts. It excludes client I/O, scheduling and prompt processing.
+
+```powershell
+foreach ($mode in 'q8','q4','q8q4','fp16') {
+    .\build\test_decode_batch.exe "$env:WEIGHTS" $mode 1 0
+}
+.\build\test_decode_batch.exe "$env:WEIGHTS" q8 0 0
+.\build\test_decode_batch.exe "$env:WEIGHTS" q8 1 96
+```
+
+The test rotates unequal prompts through widths one to eight, replaces a client during the run, checks 87 full logits vectors and checks the IDs and positions. Before each client retires it compares all live K/V rows, scales and short convolution histories in all 48 passes with an independent replay, including wrapped sliding rings.
 
 ## Sizing and reuse
 

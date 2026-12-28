@@ -95,6 +95,8 @@ def server(args, root, run):
            "--cache-dir", str(root), "--cache-size", "1536"]
     if args.draft:
         cmd += ["--draft", args.draft]
+    if args.batch_decode:
+        cmd += ["--batch-decode"]
     if run != 2 and args.cap:
         cmd += ["--vram-cap", str(args.cap)]
     log = root / f"server-{run}.log"
@@ -109,6 +111,8 @@ def server(args, root, run):
             c = Client(port, connections)
             h = c.request()
             check((h["slots"], h["max_seq"], h["kv_mode"]) == (2, args.ctx, "q8"), h)
+            if args.batch_decode:
+                check(h.get("batch_decode"), "expected batch decode")
             if args.cap:
                 target = "VRAM" if run == 2 else "RAM"
                 check(log.read_text(errors="replace").count("MiB in " + target) >= 2,
@@ -142,6 +146,7 @@ def main():
         parser.add_argument("--" + key, required=key != "draft", type=Path)
     parser.add_argument("--cap", type=int, help="force the first and last runs onto host checkpoints with this VRAM cap in MiB")
     parser.add_argument("--ctx", type=int, default=16384, help="context per slot")
+    parser.add_argument("--batch-decode", action="store_true", help="require grouped rows before interrupting the two replies")
     args = parser.parse_args()
     args.exe = args.exe.resolve(strict=True)
     small = [dict(prompt(0, False), seed=222 + i) for i in range(2)]
@@ -163,6 +168,11 @@ def main():
             # both slots idle and unused, the first seed goes to slot 0.
             for data in small:
                 c.begin(data)
+            if args.batch_decode:
+                end = time.monotonic() + 10
+                while c.request()["decode_steps_by_width"][1] < 8:
+                    check(time.monotonic() < end, "two decodes did not group before shutdown")
+                    time.sleep(.01)
             c.begin(large[0], queued=True)
             c.wait(2, 1)
         def pending():
