@@ -121,6 +121,53 @@ static void check_moe_split(Neutrino2Engine& e) {
     printf("PASS packed expert split on full and partial segments\n");
 }
 
+// Experts 0..7 receive 1..8 tokens respectively. Rotate the assignment order
+// so that the down projection must follow the entry, not just the token.
+static void check_short_experts(Neutrino2Engine& e) {
+    constexpr int T = 8, entries = T * 8;
+    auto& c = e.C;
+    if (c.cap < T || e.segment_width(T) != 4) throw std::runtime_error("short expert layout");
+    auto& cu = e.gpu.cu;
+    auto stream = e.gpu.stream;
+    uint32_t ids[entries];
+    for (int t = 0; t < T; ++t) for (int j = 0; j < 8; ++j)
+        ids[t * 8 + ((j + t) & 7)] = t <= j ? j : 8 + t * 8 + j;
+    cu.check(cu.cuMemcpyHtoDAsync_v2(c.top8_ids, ids, sizeof(ids), stream), "short expert IDs");
+
+    const int saved = e.small_t;
+    std::mt19937 rng(49);
+    for (bool down : {false, true}) {
+        std::vector<int> x((down ? entries * 2 : T * 4) * 37 * 4);
+        for (size_t i = 0; i < x.size(); i += 37 * 4) {
+            auto* bytes = reinterpret_cast<signed char*>(&x[i]);
+            int sum = 0;
+            for (int j = 0; j < 576; ++j) {
+                bytes[j] = (int)(rng() % 255) - 127;
+                sum += bytes[j];
+            }
+            x[i + 144] = 0x3c000000 + (rng() & 0x007fffff);
+            x[i + 145] = 128 * sum;
+        }
+        cu.check(cu.cuMemcpyHtoDAsync_v2(down ? c.moe_dn_rot : c.ffn_rot, x.data(), x.size() * 4, stream), "short expert input");
+        auto run = [&](int limit) {
+            e.small_t = limit;
+            int n = T, width = e.segment_width(T);
+            void* args[] = { &c.top8_ids, &n, &width, &c.n_segs, &c.seg_info, &c.seg_entries };
+            e.launch_b(8, e.fn_moe_group, 1, 1, 1, 256, 1, 1, args);
+            std::vector<uint32_t> words(entries * e.HIDDEN);
+            const auto dst = down ? c.moe_dn : c.moe_gu;
+            cu.check(cu.cuMemsetD8Async(dst, limit ? 0xff : 0xfe, words.size() * 4, stream), "short expert sentinel");
+            e.experts(e.W.layers[0], T, down);
+            cu.check(cu.cuMemcpyDtoHAsync_v2(words.data(), dst, words.size() * 4, stream), "short expert output");
+            e.gpu.wait(stream, "short experts");
+            return words;
+        };
+        const auto reference = run(0);
+        if (run(saved) != reference) throw std::runtime_error(down ? "short down mismatch" : "short gate/up mismatch");
+    }
+    puts("PASS short expert counts 1..8 match full projections");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--self-test") {
@@ -246,6 +293,7 @@ int main(int argc, char** argv) {
         e.init(argv[1], 2048, kv);
         if (e.int8_count()) printf("[int8] attention projections in the last %d of %d passes\n", e.int8_count(), e.NUM_PASSES);
         if constexpr (POLARIS) check_moe_split(e);
+        if constexpr (BLACKWELL) check_short_experts(e);
         e.load_drafter(argv[2]);
         e.warm_up(true);
         if (POLARIS && (kv == KV_Q8 || kv == KV_Q8Q4)) check_short_decode(e, strict);

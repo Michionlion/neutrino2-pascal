@@ -15,10 +15,20 @@ static constexpr CUdeviceptr FINAL_QUERY = 0x40;        // the final mix, told a
 static constexpr size_t ROW = Engine::HIDDEN * sizeof(float);
 static Engine* eng;
 static std::map<CUdeviceptr, int> x_norm, x_rot;        // address of a finished row -> its position in the text
+static int expanded, projected, packed_nf5;
 #ifdef N2_USE_PASCAL_REDUCER256
 static int reduced256;
 static CUdeviceptr prep_offset256;
 #endif
+static int draft_attn, draft_merge;
+struct Projection {
+    int a, b, c, cols;
+    unsigned blocks, tokens, threads;
+    bool operator==(const Projection&) const = default;
+};
+static std::vector<Projection> projections;
+static int short_gu, short_dn, expert_rows;
+static unsigned q8_sliding, q8_global;                  // queries handled by the small resident Q8 path
 static int logits, launches, quantized;                 // whose logits the head wrote (-1: nobody's)
 struct Range { int first, n; };
 static std::vector<Range> convs;                        // rows each residual conv went over
@@ -30,14 +40,45 @@ static CUresult overwrite(CUdeviceptr p, size_t n) {
     return OK;
 }
 
-static CUresult launch(CUfunction fn, [[maybe_unused]] unsigned gx, unsigned gy, [[maybe_unused]] unsigned gz,
-                       [[maybe_unused]] unsigned bx, unsigned, unsigned, unsigned, CUstream, void** args, void**) {
+static CUresult launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned, unsigned, unsigned, CUstream, void** args, void**) {
     const std::string& name = *reinterpret_cast<const std::string*>(fn);
     const auto ptr = [&](int i) { return *static_cast<CUdeviceptr*>(args[i]); };
     const auto is = [&](const char* start) { return name.rfind(start, 0) == 0; };
     const Engine::ChunkBufs& C = eng->C;
     ++launches;
-    if (is("n2_res_rmsnorm_r51_s") && ptr(2) == FINAL_QUERY && ptr(1) >= C.start && ptr(1) < C.start + eng->chunk_bytes_total) {
+    if (name == "n2_gqa_verify_q8") {
+        const auto value = [&](int i) { return *static_cast<int*>(args[i]); };
+        check(BLACKWELL && gx == 8 && gy == 16 && gz >= 2 && gz <= 8 && bx == 128, "Q8 verification grid");
+        check(ptr(0) == C.q_ready && ptr(5) == C.k_stage && ptr(6) == C.v_stage &&
+              ptr(7) == C.k_stage_sc && ptr(8) == C.v_stage_sc, "Q8 staged input rows");
+        check(ptr(9) == C.rel_bias && ptr(11) == C.part_out && ptr(12) == C.part_m && ptr(13) == C.part_l, "Q8 partial rows");
+        check(value(14) == eng->pos && !ptr(17), "Q8 direct position");
+        check(!value(15) || (value(15) == Engine::SLIDING_WINDOW && value(16) == value(15)), "Q8 sliding window");
+        (value(15) ? q8_sliding : q8_global) += gz;
+    } else if (BLACKWELL && name == "n2_moe_group") {
+        expert_rows = *static_cast<int*>(args[1]);
+        const int group = *static_cast<int*>(args[2]);
+        check(group == (eng->small_t && expert_rows <= 8 ? 4 : Engine::MOE_NT), "expert segment capacity");
+    } else if (name == "n2_moe_gu_short" || name == "n2_moe_dn_short") {
+        const bool down = name == "n2_moe_dn_short";
+        check(BLACKWELL && eng->small_t && expert_rows >= 2 && expert_rows <= 8, "unexpected short expert launch");
+        check(gx == (down ? 18u : 36u) && gy == unsigned(expert_rows * 8) && bx == 256, "short expert grid");
+        if (down) ++short_dn; else ++short_gu;
+    } else if (name == "n2d_gemv") {
+        const auto tiles = [&](int i) { return static_cast<const DraftHead::Mat*>(args[i])->tiles; };
+        projections.push_back({ tiles(0), tiles(1), tiles(2), *static_cast<int*>(args[4]), gx, gy, bx });
+    } else if (name == "n2d_attn") {
+        // One query per Blackwell block, three per Pascal block. The two paths read identical rings.
+        const int win = DraftHead::WIN[draft_attn % 3];
+        check(draft_merge == draft_attn, "unmerged draft attention");
+        check(gx == (BLACKWELL || POLARIS ? 24u : 8u) && bx == (BLACKWELL || POLARIS ? 256u : 128u), "draft query grid");
+        check(gy == unsigned(win / 1024) && *static_cast<int*>(args[7]) == win && *static_cast<int*>(args[8]) == win, "draft window");
+        ++draft_attn;
+    } else if (name == "n2d_attn_merge") {
+        check(gx == 24 && gy == 1 && bx == 128 && draft_merge + 1 == draft_attn, "draft merge grid");
+        check(*static_cast<int*>(args[3]) == DraftHead::WIN[draft_merge % 3] / 1024, "draft split count");
+        ++draft_merge;
+    } else if (is("n2_res_rmsnorm_r51_s") && ptr(2) == FINAL_QUERY && ptr(1) >= C.start && ptr(1) < C.start + eng->chunk_bytes_total) {
         const int first = (int)((ptr(1) - C.hidden) / ROW), stride = *static_cast<int*>(args[11]);
         check(ptr(0) - C.stack == ptr(1) - C.hidden && stride == Engine::HIDDEN, "the final mix reads other rows of the stack");
         for (unsigned t = 0; t < gy; ++t) {
@@ -46,6 +87,21 @@ static CUresult launch(CUfunction fn, [[maybe_unused]] unsigned gx, unsigned gy,
             check(rot >= C.shared && rot + ROW <= C.start + eng->chunk_bytes_total, "a rotated row outside the chunk buffers");
             x_norm[norm] = x_rot[rot] = eng->pos + first + (int)t;
         }
+    } else if (is("n2_expand_kv_nf5")) {
+        check(BLACKWELL && gy == 2 && ++expanded == projected + 1, "an expansion per K/V pair");
+        check(ptr(2) == C.k_stage && ptr(2) >= C.v_raw + 1024ULL * 4 * C.cap, "expansion overwrites a live projection");
+        check(ptr(2) + 2 * n2_launch::KV5MatrixBytes <= C.start + eng->chunk_bytes_total, "expansion outside scratch");
+    } else if (is("n2_attn_kv_batch_nf5_expanded")) {
+        check(++projected == expanded && ptr(0) == C.k_stage && ptr(2) == ptr(0) + n2_launch::KV5MatrixBytes, "wrong expanded K/V inputs");
+        const int n = *static_cast<int*>(args[9]);
+        const bool wide = n == 512 || n >= 896;
+        const int nt = wide ? n2_launch::WideQKV : n2_launch::KV5ExpandedTokens;
+        const int rows = wide ? 1 : n2_launch::KV5ExpandedRows;
+        check(wide == is("n2_attn_kv_batch_nf5_expanded_wide"), "wrong expanded K/V kernel");
+        check(gx == unsigned((n + nt - 1) / nt) && gy == 64u / (n2_launch::DenseWarps * rows) &&
+              bx == n2_launch::DenseThreads, "wrong expanded K/V grid");
+    } else if (name == "n2_attn_kv_batch_nf5") {
+        ++packed_nf5;
     } else if (is("n2_dense_quant")) {      // in place, over the rotated rows or the attention output
         ++quantized;
         return overwrite(ptr(0), (size_t)*static_cast<int*>(args[1]) * 128 * sizeof(float));
@@ -63,6 +119,14 @@ static CUresult launch(CUfunction fn, [[maybe_unused]] unsigned gx, unsigned gy,
         check(ptr(5) == layer.sg_o_in && ptr(6) == layer.Q_o_in && ptr(7) == (layer.has_eora ? C.o_unrot : 0), "SM61 signs, Q3 and adapter");
         check(((ptr(0) | ptr(4) | ptr(5) | ptr(7)) & 15) == 0, "SM61 reduction vector alignment");
 #endif
+    } else if (is("n2_gqa_reduce_h8q3")) {
+        const bool prompt = BLACKWELL && gy >= 32;
+        check(prompt == (name == "n2_gqa_reduce_h8q3_prompt"), "wrong attention reduction for this batch");
+        check(gx == (prompt ? 1u : 24u) && bx == (prompt ? 768u : 128u), "wrong attention reduction grid");
+        if (prompt) {
+            check(((ptr(0) | ptr(4) | ptr(5) | ptr(7)) & 15) == 0, "unaligned vector in attention reduction");
+            check(ptr(8) && ptr(4) - C.og_raw == ptr(8) - C.o_rot, "rotation and gates cover different rows");
+        }
     } else if (is("n2_sconv_resid_chunk")) convs.push_back({ (int)((ptr(3) - C.hidden) / ROW), (int)gy });
     else if (is("n2_lmhead_t1")) { check(name == "n2_lmhead_t1_nf4_t1", "a head for several rows"); logits = row_at(x_rot, ptr(2)); }
     else if (is("n2_lmhead_t0")) { if (row_at(x_norm, ptr(1)) != logits) logits = -1; }
@@ -138,7 +202,7 @@ struct TestEngine : Engine {
 static const std::vector<uint32_t> tokens(4096, 1000);
 static std::vector<float> out(Engine::VOCAB);
 
-static void forget() { x_norm.clear(); x_rot.clear(); convs.clear(); logits = -1; launches = quantized = 0; }
+static void forget() { x_norm.clear(); x_rot.clear(); convs.clear(); logits = -1; launches = quantized = expanded = projected = packed_nf5 = 0; }
 
 // What the last pass did: rows of its two residual convs.
 static bool last_convs(int attention, int experts, int T) {
@@ -156,12 +220,17 @@ static void one_chunk(Engine& e, int at, int T, const std::string& where) {
 #endif
     // An ordinary chunk takes only the last tokens through the last pass.
     e.seek(at); forget();
+    q8_sliding = q8_global = 0;
     e.forward_chunk(tokens.data(), T, true, out.data());
+    if (e.kv_mode == KV_Q4 || e.kv_mode == KV_FP16)
+        check(!q8_sliding && !q8_global, "Q8 attention used for another cache format");
     const bool small = T <= Engine::SMALL_T;
 #ifdef N2_USE_PASCAL_REDUCER256
     check(reduced256 == initial + expected256, what + " SM61 reduction count");
 #endif
     const int regular = launches;
+    const int expected = BLACKWELL && T >= n2_launch::KV5ExpandStart ? 36 : 0;
+    check(expanded == expected && projected == expected, what + ": wrong expanded K/V launch count");
     check(last_convs(small ? 0 : std::max(0, T - 7), small ? 0 : T - 4, T), what + ": the ordinary last pass changed");
     check(x_norm.size() == 1 && x_rot.size() == 1 && out[0] == at + T - 1, what + ": the ordinary chunk finished other rows than its last");
     e.seek(at); forget();
@@ -200,17 +269,97 @@ template <class F> static void refuses(Engine& e, F f, const std::string& what) 
     check(e.pos == pos && launches == 0, what + " did some work first");
 }
 
+// Exercise the first and subsequent V4 steps on either side of the long ring boundary.
+static void draft_launches() {
+    TestEngine e(KV_Q8, 16384, 64);
+    auto& d = e.draft;
+    d.start(e.gpu, 64, e.C.start);
+    for (auto& w : d.W) {
+        w.q.tiles = 3072 / 32; w.k.tiles = w.v.tiles = w.kc.tiles = w.vc.tiles = 1024 / 32;
+        w.gate.tiles = w.up.tiles = 9216 / 32; w.down.tiles = w.o.tiles = d.H / 32;
+    }
+    // Each draft layer projects QKV, output, gate/up and down in that order.
+    // Pascal handles four tiles per block and Polaris one. Blackwell uses
+    // two for gate/up and larger K/V commits, one for the other projections.
+    constexpr unsigned tiles = POLARIS ? 1 : BLACKWELL ? 2 : 4;
+    constexpr unsigned step_tiles = BLACKWELL ? 1 : tiles;
+    std::vector<Projection> step;
+    for (int layer = 0; layer < 3; ++layer) {
+        step.push_back({ 96, 32, 32, 2304, 160 / step_tiles, 1, 192 });
+        step.push_back({ 72, 0, 0, 3072, 72 / step_tiles, 1, 256 });
+        step.push_back({ 288, 288, 0, 2304, 576 / tiles, 1, 192 });
+        step.push_back({ 72, 0, 0, 9216, 72 / step_tiles, 1, 256 });
+    }
+    for (int pos : { 0, 8191, 8192 }) for (int k : { 0, 1, 6 }) {
+        draft_attn = draft_merge = 0;
+        projections.clear();
+        d.step(k, pos, 0, 0, 0, [](auto, auto, auto) {}, false);
+        check(draft_attn == 3 && draft_merge == 3, "one attention and merge per draft layer");
+        check(projections == step, "draft projection grids");
+    }
+    // At three tokens Blackwell switches from one to two K/V tiles per block.
+    auto kv = [](unsigned n) -> Projection {
+        const unsigned per_block = BLACKWELL && n <= 2 ? 1 : tiles;
+        return { 32, 32, 0, 2304, 64 / per_block, n, 192 };
+    };
+    for (unsigned n : { 1, 2, 3, 4, 7, 8, 64 }) {
+        projections.clear();
+        d.commit(e.C.taps, 64, n, 0, n);
+        check(projections == std::vector<Projection>(3, kv(n)), "draft K/V commit grids");
+    }
+    // Only two of the eight tokens are still needed in the two short windows.
+    projections.clear();
+    d.commit(e.C.taps, 64, 8, 0, 1030);
+    check(projections == std::vector<Projection>{ kv(2), kv(8), kv(2) }, "windowed draft K/V commit grids");
+}
+
+// At the VRAM boundary the new K/V rows are still in staging. One position later,
+// the global passes must also read a previously committed row from host memory.
+static void check_q8_dispatch() {
+    for (KvMode mode : { KV_Q8, KV_Q8Q4 }) {
+        TestEngine e(mode, 2048, 64, 1024);
+        for (int at : { 1023, 1024, 1025 }) for (int n = 1; n <= 9; ++n) {
+            e.seek(at); forget();
+            q8_sliding = q8_global = 0;
+            e.forward_chunk(tokens.data(), n, false);
+            const unsigned count = BLACKWELL && n >= 2 && n <= 8 ? n : 0;
+            check(q8_sliding == 40 * count, "Q8 sliding queries");
+            check(q8_global == (mode == KV_Q8 && at <= 1024 ? 8 * count : 0), "Q8 resident global queries");
+        }
+    }
+}
+
 int main() {
     try {
+        draft_launches();
+        check_q8_dispatch();
+        if constexpr (BLACKWELL) {
+            // Capture every row to prevent the last pass from shortening the expert range.
+            TestEngine e(KV_Q8, 2048, 64);
+            for (int limit : { 0, Engine::SMALL_T }) for (int n = 1; n <= 9; ++n) {
+                e.small_t = limit;
+                e.reset_cache(); forget();
+                short_gu = short_dn = 0;
+                ChunkRows rows;
+                e.forward_chunk(tokens.data(), n, true, out.data(), 0, {}, &rows);
+                const int count = limit && n >= 2 && n <= 8 ? Engine::NUM_PASSES : 0;
+                check(short_gu == count && short_dn == count, "missing or extra short expert projections");
+            }
+        }
         for (KvMode mode : { KV_Q8, KV_Q4, KV_Q8Q4, KV_FP16 }) {
             const int ctx = 2200;
             TestEngine e(mode, ctx, 256);
-            for (int T : { 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 48, 64, 96, 127, 129, 159, 255, 256 })
+            for (int T : { 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 48, 63, 64, 65, 96, 127, 129, 159, 255, 256 })
                 for (int at : { 0, 5, 16, 1023, 1024, ctx - T }) one_chunk(e, at, T, kv_mode_name(mode));
         }
-        for (int cap : { 2, 9, 37, Engine::MAX_CHUNK }) {
+        for (int cap : { 2, 9, 32, 33, 37, Engine::MAX_CHUNK }) {
             TestEngine e(KV_Q8, 2200, cap);
             for (int T : { 1, cap / 2, cap - 1, cap }) if (T) for (int at : { 0, 1000, 2200 - T }) one_chunk(e, at, T, "capacity " + std::to_string(cap));
+        }
+        if constexpr (BLACKWELL) {
+            TestEngine e(KV_Q8, 2200, Engine::MAX_CHUNK);
+            for (int T : { 511, 512, 513, 895, 896, 897 })
+                one_chunk(e, 0, T, "expanded K/V " + std::to_string(T));
         }
 #ifdef N2_USE_PASCAL_REDUCER256
         for (int cc : { 60, 61, 62, 75 }) for (KvMode mode : { KV_Q8, KV_Q8Q4 }) {
@@ -330,8 +479,21 @@ int main() {
             ChunkRows rows;
             e.reset_cache();
             refuses(e, [&] { e.forward_chunk(tokens.data(), 80, true, nullptr, 0, {}, &rows); }, "rows of a chunk in borrowed memory");
+            forget();
             e.forward_chunk(tokens.data(), 80, true, out.data());
             check(e.pos == 80, "the same chunk without rows");
+            if constexpr (BLACKWELL)
+                check(expanded == 36 && projected == 36 && !packed_nf5, "a borrowed chunk with room for both NF5 matrices");
+        }
+        if constexpr (BLACKWELL) {
+            // Same 80 tokens, but only K would fit before the staging buffers. Both must stay packed.
+            TestEngine e(KV_Q8, 8192, 48, 1024);
+            const auto end = e.C.start + e.chunk_bytes_total;
+            const auto after_k = e.wide.k_stage + n2_launch::KV5MatrixBytes;
+            check(e.wide.cap >= 80 && after_k <= end && after_k + n2_launch::KV5MatrixBytes > end, "expected room for K alone");
+            forget();
+            e.forward_chunk(tokens.data(), 80, true, out.data());
+            check(!expanded && !projected && packed_nf5 == 36, "a borrowed chunk without room for both NF5 matrices");
         }
     } catch (const std::exception& e) { check(false, e.what()); }
     printf(failed ? "%d of %ld checks FAILED\n" : "%d failures in %ld checks (%s)\n", failed, checks, n2_launch::Edition);

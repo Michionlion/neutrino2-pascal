@@ -147,7 +147,12 @@ struct DraftHead : DraftWeights {
     }
     void gemv(Mat a, Mat b, Mat c, CUdeviceptr in, int cols, int T = 1) {
         void* p[] = { &a, &b, &c, &in, &cols };
-        run(f_gemv, (unsigned)(a.tiles + b.tiles + c.tiles) / n2_launch::DraftRows, (unsigned)T, cols == H ? 192 : 256, p);
+        // On Blackwell use one tile per block for output/down (72 tiles), QKV (160)
+        // and 1-2 token K/V commits (64 per token). Reuse inputs across two tiles
+        // for gate/up and larger commits, where there are already enough blocks.
+        const int tiles = a.tiles + b.tiles + c.tiles;
+        const int rows = BLACKWELL && (cols != H || tiles * T <= 160) ? 1 : n2_launch::DraftRows;
+        run(f_gemv, tiles / rows, T, cols == H ? 192 : 256, p);
     }
     // First of the T tokens at positions pos.. that a draft can look at once the text has reached `until`.
     static int first_needed(int pos, int T, int until, int win = std::max({ WIN[0], WIN[1], WIN[2] })) { return std::clamp(until - win - pos, 0, T); }
@@ -184,7 +189,7 @@ struct DraftHead : DraftWeights {
                 gemv({ w.q, q_raw }, { w.k, k_raw }, { w.v, v_raw }, h, H);
                 { void* a[] = { &q_raw, &k_raw, &v_raw, &w.q_norm, &w.k_norm, &q, &l.own_k, &l.own_v, &d_args }; run(f_prep, 40, 1, 128, a); }
                 int win = WIN[i], splits = win / 1024;
-                { void* a[] = { &q, &l.k_ring, &l.v_ring, &l.own_k, &l.own_v, &part, &part_ml, &l.cap, &win, &d_args }; run(f_attn, POLARIS ? 24 : 8, (unsigned)splits, n2_launch::DraftWarps * 32, a); }
+                { void* a[] = { &q, &l.k_ring, &l.v_ring, &l.own_k, &l.own_v, &part, &part_ml, &l.cap, &win, &d_args }; run(f_attn, POLARIS || BLACKWELL ? 24 : 8, (unsigned)splits, n2_launch::DraftWarps * 32, a); }
                 { void* a[] = { &part, &part_ml, &o_in, &splits }; run(f_merge, 24, 1, 128, a); }
                 gemv({ w.o, o_out }, {}, {}, o_in, 3072);
                 { void* a[] = { &x, &o_out, &w.post_norm, &h }; run(f_norm, 1, 1, 256, a); }

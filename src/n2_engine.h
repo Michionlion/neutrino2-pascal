@@ -137,6 +137,7 @@ struct Neutrino2Engine {
     CUfunction fn_gqa_splitk1 = nullptr;
     CUfunction fn_gqa_reduce = nullptr;
     CUfunction fn_gqa_reduce_h8q3 = nullptr;
+    CUfunction fn_gqa_reduce_h8q3_prompt = nullptr;
 #ifdef N2_USE_PASCAL_REDUCER256
     CUfunction fn_gqa_reduce_h8q3_256 = nullptr;
 #endif
@@ -177,14 +178,16 @@ struct Neutrino2Engine {
     CUfunction fn_attn_q_batch = nullptr, fn_attn_q_batch_wide = nullptr;
     CUfunction fn_attn_kv_batch_nf4 = nullptr;
     CUfunction fn_attn_kv_batch_nf5 = nullptr;
+    CUfunction fn_expand_kv_nf5 = nullptr, fn_attn_kv_expanded = nullptr, fn_attn_kv_expanded_wide = nullptr;
     CUfunction fn_attn_kv_batch_wide[2] = {};
     CUfunction fn_oproj_batch = nullptr, fn_oproj_batch_wide = nullptr;
     CUfunction fn_gqa_batch1 = nullptr, fn_gqa_batch1_q4 = nullptr, fn_gqa_batch1_window = nullptr;
+    CUfunction fn_gqa_verify_q8 = nullptr;
     CUfunction fn_moe_group = nullptr, fn_moe_pack = nullptr;
     CUfunction fn_moe_gu_large = nullptr, fn_moe_dn_large = nullptr;
     CUfunction fn_moe_gu_grouped = nullptr;
     CUfunction fn_moe_dn_grouped = nullptr;
-    CUfunction fn_moe_gu_pair = nullptr, fn_moe_dn_pair = nullptr;
+    CUfunction fn_moe_gu_short = nullptr, fn_moe_dn_short = nullptr;
     CUfunction fn_moe_gu_small = nullptr, fn_moe_dn_small = nullptr, fn_gqa_batch1_g8 = nullptr, fn_gqa_batch1_g4 = nullptr, fn_gqa_batch1_g2 = nullptr, fn_gqa_splitk1_tail = nullptr, fn_copy_f32 = nullptr;
     // Tokens per prefill chunk; <= 1 means token-by-token. Set it before init(), which allocates the chunk
     // buffers and shrinks the chunk if the scratch space would push MoE layers
@@ -559,6 +562,7 @@ struct Neutrino2Engine {
         fn_gqa_splitk1        = gpu.get_fn(q8_only ? "n2_gqa_splitk_q8" : "n2_gqa_splitk_stage1");
         fn_gqa_reduce         = gpu.get_fn("n2_gqa_reduce");
         fn_gqa_reduce_h8q3    = gpu.get_fn("n2_gqa_reduce_h8q3");
+        if constexpr (BLACKWELL) fn_gqa_reduce_h8q3_prompt = gpu.get_fn("n2_gqa_reduce_h8q3_prompt");
 #ifdef N2_USE_PASCAL_REDUCER256
         fn_gqa_reduce_h8q3_256 = gpu.info.cc_major == 6 && gpu.info.cc_minor == 1
             ? gpu.get_fn("n2_gqa_reduce_h8q3_256") : nullptr;
@@ -603,18 +607,24 @@ struct Neutrino2Engine {
         fn_gqa_chunk1         = gpu.get_fn("n2_gqa_chunk_stage1");
         fn_eora_b_batch       = gpu.get_fn("n2_eora_b_batch");
         fn_attn_q_batch       = gpu.get_fn("n2_attn_q_batch");
-        if constexpr (POLARIS) {
+        if constexpr (POLARIS || BLACKWELL) {
             fn_attn_q_batch_wide = gpu.get_fn("n2_attn_q_batch_wide");
             fn_attn_kv_batch_wide[0] = gpu.get_fn("n2_attn_kv_batch_nf4_wide");
-            fn_attn_kv_batch_wide[1] = gpu.get_fn("n2_attn_kv_batch_nf5_wide");
+            if constexpr (POLARIS) fn_attn_kv_batch_wide[1] = gpu.get_fn("n2_attn_kv_batch_nf5_wide");
         }
         fn_attn_kv_batch_nf4  = gpu.get_fn("n2_attn_kv_batch_nf4");
         fn_attn_kv_batch_nf5  = gpu.get_fn("n2_attn_kv_batch_nf5");
+        if constexpr (BLACKWELL) {
+            fn_expand_kv_nf5 = gpu.get_fn("n2_expand_kv_nf5");
+            fn_attn_kv_expanded = gpu.get_fn("n2_attn_kv_batch_nf5_expanded");
+            fn_attn_kv_expanded_wide = gpu.get_fn("n2_attn_kv_batch_nf5_expanded_wide");
+        }
         fn_oproj_batch        = gpu.get_fn("n2_oproj_batch");
-        if constexpr (POLARIS) fn_oproj_batch_wide = gpu.get_fn("n2_oproj_batch_wide");
+        if constexpr (POLARIS || BLACKWELL) fn_oproj_batch_wide = gpu.get_fn("n2_oproj_batch_wide");
         fn_gqa_batch1         = gpu.get_fn("n2_gqa_batch_stage1");
         fn_gqa_batch1_q4      = gpu.get_fn("n2_gqa_batch_stage1_q4");
         fn_gqa_batch1_window  = gpu.get_fn("n2_gqa_batch_stage1_window");
+        if constexpr (BLACKWELL) fn_gqa_verify_q8 = gpu.get_fn("n2_gqa_verify_q8");
         fn_moe_group          = gpu.get_fn("n2_moe_group");
         if constexpr (POLARIS) fn_moe_pack = gpu.get_fn("n2_moe_pack");
         fn_moe_gu_large       = gpu.get_fn("n2_moe_gu_large");
@@ -622,8 +632,8 @@ struct Neutrino2Engine {
         fn_moe_gu_grouped     = gpu.get_fn("n2_moe_gu_grouped");
         fn_moe_dn_grouped     = gpu.get_fn("n2_moe_dn_grouped");
         if constexpr (BLACKWELL) {
-            fn_moe_gu_pair = gpu.get_fn("n2_moe_gu_pair");
-            fn_moe_dn_pair = gpu.get_fn("n2_moe_dn_pair");
+            fn_moe_gu_short = gpu.get_fn("n2_moe_gu_short");
+            fn_moe_dn_short = gpu.get_fn("n2_moe_dn_short");
         }
         fn_moe_gu_small       = gpu.get_fn("n2_moe_gu_small");
         fn_moe_dn_small       = gpu.get_fn("n2_moe_dn_small");
@@ -1173,7 +1183,11 @@ struct Neutrino2Engine {
         int iT = (int)T;
         void* a_l[] = { &x_norm, &rw, &rb, &scores, &biased, &iT };
         if (T > SMALL_T) launch_b(8, fn_router_logits_batch, 2, (T + F16_NT - 1) / F16_NT, 1, 256, 1, 1, a_l);
-        else             launch_b(8, fn_router_logits[1], 32, (T + 3) / 4, 1, 128, 1, 1, a_l);
+        else {
+            constexpr int nt = BLACKWELL ? 1 : 4;
+            constexpr int warps = n2_launch::router_warps(nt);
+            launch_b(8, fn_router_logits[nt == 4], 128 / warps, (T + nt - 1) / nt, 1, warps * 32, 1, 1, a_l);
+        }
         void* a_s[] = { &scores, &biased, &ids, &wts };
         launch_b(8, fn_router_select, 1, T, 1, 32, 1, 1, a_s);
     }
@@ -1184,15 +1198,22 @@ struct Neutrino2Engine {
         return POLARIS && ((tokens >= 48 && tokens <= n2_launch::WideQKV) || tokens >= 96);
     }
 
+    // At 512 tokens the wide projection tiles keep the 5070 Ti busy.
+    // Shorter chunks and the first partially filled wave above 512 favor smaller tiles.
+    // K/V has fewer output rows, so it needs more tokens to fill the next wave.
+    static bool wide_blackwell(int tokens, bool kv) {
+        return BLACKWELL && (tokens == 512 || tokens >= (kv ? 896 : 576));
+    }
+
     void project_dense(bool output, int tokens, void** args) {
         const int wide_nt = output ? n2_launch::WideO : n2_launch::WideQKV;
-        const bool wide = wide_dense(tokens);
+        const bool wide = wide_dense(tokens) || wide_blackwell(tokens, false);
         const int nt = wide ? wide_nt : output ? O_NT : DENSE_NT;
-        const int tiles = wide ? 2 : n2_launch::DenseWarps * n2_launch::DenseRows;
+        const int tiles = wide ? (BLACKWELL ? 4 : 2) : n2_launch::DenseWarps * n2_launch::DenseRows;
         const auto fn = output ? (wide ? fn_oproj_batch_wide : fn_oproj_batch)
                                : (wide ? fn_attn_q_batch_wide : fn_attn_q_batch);
         launch_b(output ? 7 : 4, fn, (tokens + nt - 1) / nt, ((output ? 72 : 204) + tiles - 1) / tiles, 1,
-                 wide ? 256 : n2_launch::DenseThreads, 1, 1, args);
+                 wide && POLARIS ? 256 : n2_launch::DenseThreads, 1, 1, args);
     }
 
     // Quantize the rotated inputs of an INT8 projection in place, groups of 128 values. Nothing else reads them afterwards.
@@ -1207,11 +1228,11 @@ struct Neutrino2Engine {
                  ((output ? 72 : 204) + tiles - 1) / tiles, 1, 128, 1, 1, args);
     }
 
-    // Grouping and dispatch must agree. At two to four tokens, DP4A pairs
-    // beat the padded eight-token MMA on Blackwell. Keep MMA for prompt tails.
+    // Blackwell splits short batches into groups of up to four DP4A inputs
+    // per expert. Larger batches keep MMA even for their partial groups.
     int segment_width(int tokens) const {
         if (!small_t || tokens > SMALL_T) return MOE_NT;
-        return BLACKWELL && tokens <= 4 ? 2 : n2_launch::SmallMoE;
+        return BLACKWELL ? 4 : n2_launch::SmallMoE;
     }
 
     // No readback of the list lengths. For a full-size run, at most one tail per expert goes to list 0 or 1.
@@ -1237,9 +1258,9 @@ struct Neutrino2Engine {
                 launch_b(stage, fn_moe_pack, nsub * 9, max_segments, 1, nt * 16, 1, 1, pack);
             }
             void* args[] = { &pay, &al, &meta, &n, &info, &C.seg_entries, &input, &W.exp_lut_i8, &out };
-            // Two row tiles per block, one warp for each 576-input sub-block.
-            if (BLACKWELL && segment_width(T) == 2) {
-                launch_b(stage, down ? fn_moe_dn_pair : fn_moe_gu_pair, 36, max_segments, 1, 64 * nsub, 1, 1, args);
+            // Eight warps cover two gate/up tiles or four down tiles.
+            if (BLACKWELL && segment_width(T) == 4) {
+                launch_b(stage, down ? fn_moe_dn_short : fn_moe_gu_short, down ? 18 : 36, max_segments, 1, 256, 1, 1, args);
                 return;
             }
             // Polaris computes all sub-blocks of a row in parallel.
@@ -1290,9 +1311,9 @@ struct Neutrino2Engine {
         launch_b(2, fn_norm_eora[n_stack], 3 * streams + n2_launch::NormProjectBlocks, 1, 1, 256, 1, 1, a);
     }
 
-    void msg_gate_apply_1tok(uint32_t ng, void** args) {
+    void msg_gate_apply_rows(uint32_t ng, uint32_t tokens, void** args) {
         constexpr int threads = n2_launch::MsgApplyThreads;
-        launch_b(1, fn_msg_gate_apply[0], HIDDEN / threads, ng, 1, threads, 1, 1, args);
+        launch_b(1, fn_msg_gate_apply[0], HIDDEN / threads, ng, tokens, threads, 1, 1, args);
     }
 
     // Fused 1-token block_attn_res (x + message) + msg_gate_down + msg_gate_apply + rmsnorm_r51(_i8).
@@ -1314,7 +1335,7 @@ struct Neutrino2Engine {
         if constexpr (FUSE_PROJECTIONS) {
             int one = 1;
             void* b[] = { &d_attn_mix, &msgs, &g, &f[0], &f[1], &f[2], &w[0], &w[1], &w[2], &gated_out, &i3, &first, &one };
-            msg_gate_apply_1tok(ng, b);
+            msg_gate_apply_rows(ng, 1, b);
             if (is_i8) norm_router(L, 0, gated_out);
             else norm_eora(L, 0, gated_out, nw0, nw1, nw2, n);
             return;
@@ -1331,9 +1352,10 @@ struct Neutrino2Engine {
         float eps = 1e-6f; int iT = (int)T; const uint32_t ng = (uint32_t)n;
         void* a[] = { &x, &msgs, &d[0], &d[1], &d[2], &g, &x_per_gate, &first, &eps, &iT };     // iT: only for _batch
         if (T > SMALL_T) launch_b(1, fn_msg_gate_down_batch, 1, (T + F16_NT - 1) / F16_NT, ng, 256, 1, 1, a);
-        else             launch_b(1, fn_msg_gate_down, 4, ng, T, 256, 1, 1, a);
+        else             launch_b(1, fn_msg_gate_down, 8 / n2_launch::MsgDownRows, ng, T, 256, 1, 1, a);
         void* b[] = { &x, &msgs, &g, &f[0], &f[1], &f[2], &w[0], &w[1], &w[2], &out, &x_per_gate, &first, &iT };
-        if (T == 1)            msg_gate_apply_1tok(ng, b);
+        // The one-token kernel exposes more blocks for small batches on Blackwell.
+        if (T == 1 || (BLACKWELL && T <= SMALL_T)) msg_gate_apply_rows(ng, T, b);
         else if (T <= 4)       launch_b(1, fn_msg_gate_apply[1], 9, ng, 1, 256, 1, 1, b);
         else if (T <= SMALL_T) launch_b(1, fn_msg_gate_apply[2], 18, ng, 1, 128, 1, 1, b);
         else                   launch_b(1, fn_msg_gate_apply_batch, 18, (T + 7) / 8, ng, 128, 1, 1, b);
@@ -1914,7 +1936,23 @@ struct Neutrino2Engine {
                     if (i8) launch_b(4, fn_i8.kv_batch[L.kv_is_nf5], (uT + n2_launch::I8KVTokens - 1) / n2_launch::I8KVTokens,
                                      64 / (4 * n2_launch::I8Rows), 1, 128, 1, 1, args_kv);
                     else if (wide_dense(T)) launch_b(4, fn_attn_kv_batch_wide[L.kv_is_nf5], (uT + kv_nt - 1) / kv_nt, 32, 1, 256, 1, 1, args_kv);
+                    else if (BLACKWELL && L.kv_is_nf5 && T >= n2_launch::KV5ExpandStart &&
+                             C.k_stage + 2 * n2_launch::KV5MatrixBytes <= C.start + chunk_bytes_total) {
+                        // k_stage follows all live projection inputs and outputs. Attention
+                        // takes it back on this stream after the K/V projection finishes.
+                        void* expand[] = { &kp, &vp, &C.k_stage };
+                        launch_b(4, fn_expand_kv_nf5, n2_launch::KV5Groups, 2, 1, 256, 1, 1, expand);
+                        kp = C.k_stage;
+                        vp = kp + n2_launch::KV5MatrixBytes;
+                        const bool wide = wide_blackwell(T, true);
+                        const int nt = wide ? kv_nt : n2_launch::KV5ExpandedTokens;
+                        const int rows = wide ? 1 : n2_launch::KV5ExpandedRows;
+                        launch_b(4, wide ? fn_attn_kv_expanded_wide : fn_attn_kv_expanded, (uT + nt - 1) / nt,
+                                 64 / (n2_launch::DenseWarps * rows), 1, n2_launch::DenseThreads, 1, 1, args_kv);
+                    }
                     else if (L.kv_is_nf5) launch_b(4, fn_attn_kv_batch_nf5, (uT + KV5_NT - 1) / KV5_NT, 64 / (n2_launch::DenseWarps * n2_launch::KV5Rows), 1, n2_launch::DenseThreads, 1, 1, args_kv);
+                    else if (wide_blackwell(T, true))
+                        launch_b(4, fn_attn_kv_batch_wide[0], (uT + kv_nt - 1) / kv_nt, 64 / 4, 1, n2_launch::DenseThreads, 1, 1, args_kv);
                     else             launch_b(4, fn_attn_kv_batch_nf4, (uT + KV4_NT - 1) / KV4_NT, 64 / (n2_launch::DenseWarps * n2_launch::KV4Rows), 1, n2_launch::DenseThreads, 1, 1, args_kv);
                 }
             }
@@ -1987,6 +2025,12 @@ struct Neutrino2Engine {
                         p_first = (pos_base + o) & ~15; q_end = pos_base + o + n;
                         CUfunction fn = win ? fn_gqa_batch1_window : kv.mode == KV_Q4 ? fn_gqa_batch1_q4 : fn_gqa_batch1;
                         launch_b(6, fn, 8, 16, (uint32_t)((q_end - p_first + 15) / 16), n2_launch::GqaPromptThreads, 1, 1, ab);
+                    } else if (BLACKWELL && kv.mode == KV_Q8 && !streamed) {
+                        // One decode block per query and split. The chunk's K/V is still speculative.
+                        void* av[] = { &q, &kv.k_cache, &kv.v_cache, &kv.k_sc, &kv.v_sc,
+                                       &C.k_stage, &C.v_stage, &C.k_stage_sc, &C.v_stage_sc,
+                                       &rb, &rpr, &po, &pm, &pl, &pb, &win, &cap, &dp_arg };
+                        launch_b(6, fn_gqa_verify_q8, 8, 16, uT, 128, 1, 1, av);
                     } else {
                         pb = use_dpos ? 0 : pos_base;
                         p_first = pb; q_end = pb + T;
@@ -2011,7 +2055,10 @@ struct Neutrino2Engine {
                     launch_b(6, fn_gqa_reduce_h8q3_256, 1, un, 1, 256, 1, 1, a2);
                 } else
 #endif
-                {
+                if (BLACKWELL && un >= 32) {
+                    void* a2[] = { &C.part_out, &C.part_m, &C.part_l, &C.sink, &og, &osg, &q3, &oun, &rot };
+                    launch_b(6, fn_gqa_reduce_h8q3_prompt, 1, un, 1, 24 * 32, 1, 1, a2);
+                } else {
                     void* a2[] = { &C.part_out, &C.part_m, &C.part_l, &C.sink, &og, &osg, &q3, &C.o_mid, &oun, &rot, &d_sync_cnt };
                     launch_b(6, fn_gqa_reduce_h8q3, 24, un, 1, 128, 1, 1, a2);
                 }

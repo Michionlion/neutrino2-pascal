@@ -31,13 +31,21 @@ constexpr int GqaDirectKeys = 256;
 constexpr int GqaPromptThreads = POLARIS ? 256 : 128;
 // Eight 32-lane groups per block project 64 gate rows.
 constexpr int MSG_GATE_ROWS = POLARIS || BLACKWELL ? 1 : 2;
+// Rows per warp in the separate gate projection for short batches.
+constexpr int MsgDownRows = BLACKWELL ? 1 : 2;
 constexpr int MsgApplyThreads = POLARIS ? 128 : 256;
+// Small router projections assign one expert per warp.
+#if defined(__CUDACC__) || defined(__HIP__)
+__device__
+#endif
+constexpr int router_warps(int tokens) { return BLACKWELL && tokens == 1 ? 8 : 4; }
 // One-token norm + rotation + projection: blocks for the rotation, then blocks for the router or the EoRA rows.
 constexpr int NormProjectBlocks = 16;
 // At most eight verification tokens select eight experts each. Splitting
 // their runs into pairs on Polaris needs at most 64 segment descriptors.
 constexpr int SmallMoE = POLARIS ? 2 : 8;
-constexpr int MoETokens = POLARIS ? 16 : 32, MoEMid = POLARIS ? 8 : 20;
+constexpr int MoETokens = POLARIS ? 16 : BLACKWELL ? 40 : 32;
+constexpr int MoEMid = POLARIS ? 8 : BLACKWELL ? 16 : 20;
 // Packed sub-block rows. The nine split flags need two rows at eight tokens per row.
 constexpr int MoEFlags = 576 / 2, MoEScales = MoEFlags + 2, MoEPack = MoEScales + 1;
 // Polaris handles two 32-row tiles in parallel, Pascal in series and Blackwell one at a time.
@@ -51,10 +59,13 @@ constexpr int DenseWarps = POLARIS ? 2 : 4, DenseThreads = DenseWarps * 32;
 // complete rows. The smaller row tiles also expose more blocks on short prompts.
 constexpr int DenseMinBlocks = BLACKWELL ? 3 : 4;
 constexpr int DenseRows = BLACKWELL ? 2 : 3;
-constexpr int WideQKV = 64, WideO = POLARIS ? 64 : 32;
+constexpr int WideQKV = 64, WideO = POLARIS ? 64 : BLACKWELL ? 48 : 32;
 constexpr int QTokens = POLARIS ? 4 : BLACKWELL ? 16 : 8, OTokens = POLARIS ? 4 : 10;
 constexpr int KV4Rows = POLARIS || BLACKWELL ? 2 : 4, KV5Rows = BLACKWELL ? 1 : 2;
 constexpr int KV4Tokens = POLARIS ? 4 : BLACKWELL ? 12 : 7, KV5Tokens = POLARIS ? 4 : BLACKWELL ? 20 : 13;
+// Reuse one lossless NF5 expansion across all token tiles of a Blackwell prompt.
+constexpr int KV5ExpandedRows = 2, KV5ExpandedTokens = 12, KV5ExpandStart = 64;
+constexpr int KV5Groups = (1024 / 32) * (2304 / 64), KV5MatrixBytes = 1024 * 2304 * 2;
 // Split each QKV row across warps. Pascal assigns three 384-column
 // groups per warp at decode and one at widths 2 through 6. Wider batches
 // use four independent warps per block, including T=7 padded to eight.
@@ -77,7 +88,7 @@ __device__
 constexpr int o_warps(int tokens) { return BLACKWELL ? (tokens <= 2 ? 24 : 12) : 8; }
 constexpr int HeadTokens = POLARIS ? 4 : 8;
 constexpr int HeadTiles = POLARIS ? 4 : 8, HeadTiles8 = POLARIS ? 4 : 16;
-constexpr int DraftRows = POLARIS ? 1 : BLACKWELL ? 2 : 4, DraftWarps = POLARIS ? 8 : 4;
+constexpr int DraftRows = POLARIS ? 1 : BLACKWELL ? 2 : 4, DraftWarps = POLARIS || BLACKWELL ? 8 : 4;
 // Optional INT8 attention projections (--int8-passes), Pascal only. Q and O decode a weight once for 12 tokens, K and V for 13.
 // One token uses a warp per 384 columns. Enumerators, so that the other targets' modules stay the same.
 enum : int { I8Rows = 2, I8QRows = 3, I8Tokens = 12, I8KVTokens = 13, I8DecodeWarps = 6 };
