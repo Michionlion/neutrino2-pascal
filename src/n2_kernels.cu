@@ -1708,7 +1708,7 @@ __device__ __forceinline__ void gqa_splitk_stage1_q8(
 #endif
 
 // TAIL: positions from vram_rows on are read from the k_tail/v_tail arrays (also indexed by position).
-template <bool TAIL>
+template <bool TAIL, bool STAGE_Q8 = false>
 __device__ __forceinline__ void gqa_splitk_stage1(
     const float* __restrict__ q_ready,      // [24, 128]
     const void* __restrict__ k_cache,       // [cap, 8, 128] (fp16/int8) or [cap, 8, 64] (q4)
@@ -1761,9 +1761,7 @@ __device__ __forceinline__ void gqa_splitk_stage1(
     __shared__ int4 s_q_i8[3][8];
     __shared__ const int8_t* s_vrow[64];
     __shared__ float s_vsc[POLARIS ? 4 * 64 : 64];
-#ifdef __HIP__
     __shared__ int4 s_v8[64][8];
-#endif
     __shared__ float s_qsc[3], s_rs[3];
     __shared__ float s_p[3][64];        // scores, then probabilities
 
@@ -1867,22 +1865,26 @@ __device__ __forceinline__ void gqa_splitk_stage1(
                 }
             }
 #else
-        // For Q8, eight lanes read a key in int4s. The warp scores four keys with three shuffle steps.
+        // On Pascal each group of eight lanes stages a value as it scores its key.
+        // Clamp padding reads to the last row. Softmax and the value sum
+        // still visit only the valid keys in their original order.
         if (kv_mode == 1) {
             const int d = lane & 7;
-            for (int base = wid * 4; base < tile_n; base += 16) {
+            const int end = STAGE_Q8 ? 64 : tile_n;
+            for (int base = wid * 4; base < end; base += 16) {
                 const int i = base + (lane >> 3);
-                const int t = t0 + i;
+                const int t = t0 + (STAGE_Q8 ? min(i, tile_n - 1) : i);
                 const int slot = window > 0 ? t & (kv_cap - 1) : t;
                 const size_t row = (size_t)slot * 8 + kh;
                 const bool tl = TAIL && t >= vram_rows;
                 int4 k = make_int4(0, 0, 0, 0);
-                if (i < tile_n) k = __ldg(reinterpret_cast<const int4*>(tl ? k_tail : k_cache) + row * 8 + d);
-                const bool write = d == 0 && i < tile_n;
+                if (STAGE_Q8 || i < tile_n) k = __ldg(reinterpret_cast<const int4*>(tl ? k_tail : k_cache) + row * 8 + d);
+                if constexpr (STAGE_Q8) s_v8[i][d] = __ldg(reinterpret_cast<const int4*>(tl ? v_tail : v_cache) + row * 8 + d);
+                // Storing the padded scales and scores too saves registers on the tail path.
+                const bool write = d == 0 && ((STAGE_Q8 && TAIL) || i < tile_n);
                 const float ks = write ? __ldg((tl ? k_tail_sc : k_cache_sc) + row) * inv_sqrt_d : 0.0f;
-                // Set up the V loads once per key, while the row and the cache choice are known.
                 if (write) {
-                    s_vrow[i] = reinterpret_cast<const int8_t*>(tl ? v_tail : v_cache) + row * 128;
+                    if constexpr (!STAGE_Q8) s_vrow[i] = reinterpret_cast<const int8_t*>(tl ? v_tail : v_cache) + row * 128;
                     s_vsc[i] = __ldg((tl ? v_tail_sc : v_cache_sc) + row);
                 }
                 int dots[3];
@@ -1986,14 +1988,11 @@ __device__ __forceinline__ void gqa_splitk_stage1(
                 r_out[2] = __fmaf_rn(s_p[2][i], vv, r_out[2]);
             }
         } else if (POLARIS || kv_mode == 1) {
-            // Fetch several values ahead and accumulate in increasing key order.
+            // Accumulate the staged or cached values in increasing key order.
             #pragma unroll 8
             for (int i = 0; i < tile_n; ++i) {
-#ifdef __HIP__
-                const float vv = __fmul_rn((float)reinterpret_cast<const int8_t*>(s_v8[i])[tid], s_vsc[wid * 64 + i]);
-#else
-                const float vv = __fmul_rn((float)__ldg(s_vrow[i] + tid), s_vsc[i]);
-#endif
+                const int8_t v = POLARIS || STAGE_Q8 ? reinterpret_cast<const int8_t*>(s_v8[i])[tid] : __ldg(s_vrow[i] + tid);
+                const float vv = __fmul_rn((float)v, s_vsc[(POLARIS ? wid * 64 : 0) + i]);
                 #pragma unroll
                 for (int h = 0; h < 3; ++h) r_out[h] = native_mac(s_p[h][i], vv, r_out[h]);
             }
@@ -2042,6 +2041,26 @@ extern "C" __global__ void n2_gqa_splitk_stage1_tail(
     gqa_splitk_stage1<true>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, rel_states, rel_proj_T, part_out, part_m, part_l, d_pos_ptr, window, kv_cap, kv_mode,
                             k_tail, v_tail, k_tail_sc, v_tail_sc, vram_rows);
 }
+
+#if !defined(__HIP__) && !defined(N2_BLACKWELL)
+extern "C" __global__ void n2_gqa_splitk_q8(
+    const float* __restrict__ q_ready, const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+    const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc, const float* __restrict__ rel_states, const float* __restrict__ rel_proj_T,
+    float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l, const int* __restrict__ d_pos_ptr, int window, int kv_cap, int /*kv_mode*/
+) {
+    gqa_splitk_stage1<false, true>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, rel_states, rel_proj_T, part_out, part_m, part_l, d_pos_ptr, window, kv_cap, 1,
+                                   nullptr, nullptr, nullptr, nullptr, 0);
+}
+extern "C" __global__ void n2_gqa_splitk_q8_tail(
+    const float* __restrict__ q_ready, const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+    const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc, const float* __restrict__ rel_states, const float* __restrict__ rel_proj_T,
+    float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l, const int* __restrict__ d_pos_ptr, int window, int kv_cap, int /*kv_mode*/,
+    const void* __restrict__ k_tail, const void* __restrict__ v_tail, const float* __restrict__ k_tail_sc, const float* __restrict__ v_tail_sc, int vram_rows
+) {
+    gqa_splitk_stage1<true, true>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, rel_states, rel_proj_T, part_out, part_m, part_l, d_pos_ptr, window, kv_cap, 1,
+                                  k_tail, v_tail, k_tail_sc, v_tail_sc, vram_rows);
+}
+#endif
 
 // Attention, stage 2: softmax over the 16 splits and the sink, output gate, signs + FWHT-128. Grid: (24, T, 1), Block: (128, 1, 1).
 extern "C" __global__ void n2_gqa_reduce(
@@ -2791,7 +2810,9 @@ __device__ __forceinline__ uint32_t trellis_unpack(uint2 p) {
 }
 #endif
 // Returns the 4 weights + 128.
-__device__ __forceinline__ uint32_t trellis_decode(uint32_t h, const uint32_t* __restrict__ s_lut) {
+template <bool Cached = false>
+__device__ __forceinline__ uint32_t trellis_decode(uint32_t h, const uint32_t* __restrict__ s_lut,
+                                                    const uint32_t* __restrict__ codebook = nullptr) {
 #ifdef N2_BLACKWELL
     // Only bits 0..15 survive each multiply. A native 32-bit multiply
     // avoids narrowing the operands on SM120, even with garbage above bit 15.
@@ -2806,7 +2827,9 @@ __device__ __forceinline__ uint32_t trellis_decode(uint32_t h, const uint32_t* _
 #else
     h = mulw16<56109>(trellis_mix(h));
     const uint32_t top = (h >> 9) & 0x7Eu;      // bits 10..15, times 2
-    const uint32_t w = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(s_lut) + bfi32<2, 10>(h ^ top, 0u));
+    // Direct reads undo the permutation in stage_trellis_lut. Bit 9 of h ^ top is bit 9 of h.
+    const uint32_t w = Cached ? __ldg(codebook + ((h ^ ((h >> 9) & 127u)) & 1023u)) ^ 0x80808080u
+                              : *reinterpret_cast<const uint32_t*>(reinterpret_cast<const char*>(s_lut) + bfi32<2, 10>(h ^ top, 0u));
     return prmt32(w, 0x01010100u - w, *reinterpret_cast<const uint16_t*>(reinterpret_cast<const char*>(s_lut + 1024) + top));
 #endif
 }
@@ -2976,7 +2999,7 @@ __device__ __forceinline__ void trellis_short_pair(
 template <int RATE, int NT>
 __device__ __forceinline__ int2 trellis_subblock_dot(
     const uint8_t* __restrict__ sub_ptr, const int4* __restrict__ x_v4, const int4* __restrict__ y_v4,
-    const uint32_t* __restrict__ s_lut, int lane
+    const uint32_t* __restrict__ s_lut, const uint32_t* __restrict__ codebook, int lane
 ) {
     TrellisReader<RATE, POLARIS> reader(sub_ptr, lane);
 #ifdef N2_BLACKWELL
@@ -3041,7 +3064,7 @@ __device__ __forceinline__ int2 trellis_subblock_dot(
                 b3 = trellis_dot4(w3, yv.w, b3);
             }
 #else
-            a0 = trellis_dot4(trellis_decode(h[q * 4 + 0], s_lut), xv.x, a0);
+            a0 = trellis_dot4(trellis_decode<true>(h[q * 4], s_lut, codebook), xv.x, a0);
             a1 = trellis_dot4(trellis_decode(h[q * 4 + 1], s_lut), xv.y, a1);
             a2 = trellis_dot4(trellis_decode(h[q * 4 + 2], s_lut), xv.z, a2);
             a3 = trellis_dot4(trellis_decode(h[q * 4 + 3], s_lut), xv.w, a3);
@@ -3058,20 +3081,21 @@ __device__ __forceinline__ int2 trellis_subblock_dot(
 }
 template <int NT>
 __device__ __forceinline__ int2 trellis_short_rate(
-    int rate, const uint8_t* sp, const int4* x, const int4* y, const uint32_t* s_lut, int lane
+    int rate, const uint8_t* sp, const int4* x, const int4* y, const uint32_t* s_lut, const uint32_t* codebook, int lane
 ) {
     switch (rate) {
-        case 4:  return trellis_subblock_dot<4, NT>(sp, x, y, s_lut, lane);
-        case 5:  return trellis_subblock_dot<5, NT>(sp, x, y, s_lut, lane);
-        case 6:  return trellis_subblock_dot<6, NT>(sp, x, y, s_lut, lane);
-        case 7:  return trellis_subblock_dot<7, NT>(sp, x, y, s_lut, lane);
-        default: return trellis_subblock_dot<8, NT>(sp, x, y, s_lut, lane);
+        case 4:  return trellis_subblock_dot<4, NT>(sp, x, y, s_lut, codebook, lane);
+        case 5:  return trellis_subblock_dot<5, NT>(sp, x, y, s_lut, codebook, lane);
+        case 6:  return trellis_subblock_dot<6, NT>(sp, x, y, s_lut, codebook, lane);
+        case 7:  return trellis_subblock_dot<7, NT>(sp, x, y, s_lut, codebook, lane);
+        default: return trellis_subblock_dot<8, NT>(sp, x, y, s_lut, codebook, lane);
     }
 }
 __device__ __forceinline__ float trellis_subblock_rate1(
-    const uint8_t* __restrict__ sub_ptr, const int4* __restrict__ s_xq, int4 xe, const uint32_t* __restrict__ s_lut, int lane, int rate
+    const uint8_t* __restrict__ sub_ptr, const int4* __restrict__ s_xq, int4 xe, const uint32_t* __restrict__ s_lut,
+    const uint32_t* __restrict__ codebook, int lane, int rate
 ) {     // xe: what load_xq returned
-    const int32_t acc = trellis_short_rate<1>(rate, sub_ptr, s_xq, nullptr, s_lut, lane).x;
+    const int32_t acc = trellis_short_rate<1>(rate, sub_ptr, s_xq, nullptr, s_lut, codebook, lane).x;
     return (float)(acc - xe.y) * __int_as_float(xe.x);
 }
 
@@ -3115,7 +3139,7 @@ extern "C" __global__ void n2_moe_gu_trellis(
     for (int t = 0; t < 2; ++t) {
         int tile = tile0 + t;
         const uint8_t* sub_ptr = ebase + ((size_t)tile * 4 + sub) * sub_bytes;
-        float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, lane, rate);
+        float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, exp_lut_i8, lane, rate);
         s_red[tid] = part;
         __syncthreads();
 
@@ -3250,7 +3274,7 @@ extern "C" __global__ void n2_moe_gu_swiglu_1tok(
     for (int t = 0; t < TILES; ++t) {
         int tile = tile0 + t;
         const uint8_t* sub_ptr = ebase + ((size_t)tile * 4 + sub) * sub_bytes;
-        float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, lane, rate);
+        float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, exp_lut_i8, lane, rate);
         s_red[tid] = part;
         __syncthreads();
 
@@ -3332,7 +3356,7 @@ extern "C" __global__ void n2_moe_dn_trellis(
     int tile = tile_pair + t_in;
     const uint8_t* sub_ptr = dn_pay + (size_t)meta.w + ((size_t)tile * 2 + sub) * sub_bytes;
 
-    float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, lane, rate);
+    float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, exp_lut_i8, lane, rate);
     s_red[tid] = part;
     __syncthreads();
 
@@ -3416,7 +3440,7 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(128, 4) n2_moe_dn_reduce_1tok(
     const int tile = tile_pair + t_in;
     const uint8_t* sub_ptr = dn_pay + (size_t)meta.w + ((size_t)tile * 2 + sub) * sub_bytes;
 
-    const float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, lane, rate);
+    const float part = trellis_subblock_rate1(sub_ptr, s_xq[sub], xe, s_lut, exp_lut_i8, lane, rate);
     s_red[tid] = part;
     __syncthreads();
 
@@ -3519,9 +3543,9 @@ __device__ __forceinline__ void lmhead_t2_nf3(
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
-#ifdef __HIP__
+#ifndef N2_BLACKWELL
     // Each pair's four low bits are contiguous in u and its two high bits in hb.
-    // NF3 centroids fit in FP16 exactly, so one LDS read gives two FP32 operands.
+    // NF3 centroids fit in FP16 exactly, so one shared read gives two FP32 operands.
     __shared__ uint32_t table[64];
     if (tid < 64) {
         const int i0 = (tid & 3) | ((tid >> 2) & 4);
@@ -3536,8 +3560,15 @@ __device__ __forceinline__ void lmhead_t2_nf3(
 
     __shared__ float4 s_x[6][NT][32];
     __shared__ float s_red[NT][192];
+    // On Pascal keep the three groups in registers until the final six-way reduction.
+    constexpr bool local = !POLARIS && !BLACKWELL;
+    float totals[NT];
+    auto sum = [&](int t) -> float& {
+        if constexpr (local) return totals[t];
+        else return s_red[t][tid];
+    };
     #pragma unroll
-    for (int t = 0; t < NT; ++t) s_red[t][tid] = 0.0f;
+    for (int t = 0; t < NT; ++t) sum(t) = 0.0f;
 
     #pragma unroll 1
     for (int g = wid * 3; g < wid * 3 + 3; ++g) {
@@ -3551,16 +3582,16 @@ __device__ __forceinline__ void lmhead_t2_nf3(
 
         // 16 weights: 2 low bits each in u, the high bits in hb; c4 = column / 4
         auto dot16 = [&](uint32_t u, uint32_t hb, int c4) {
-#ifdef __HIP__
+#ifndef N2_BLACKWELL
             // Spread the four high nibbles of hb across bytes. Each byte of
             // a and b now indexes the first and second pair of a float4.
-            const uint32_t high = prmt32(hb, hb >> 4, 0x05010400u);
+            const uint32_t high = prmt32(hb, hb >> 4, POLARIS ? 0x05010400u : 0x5140u);
             const uint32_t a = (u & 0x0f0f0f0fu) | ((high << 4) & 0x30303030u);
             const uint32_t b = ((u >> 4) & 0x0f0f0f0fu) | ((high << 2) & 0x30303030u);
 #endif
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-#ifdef __HIP__
+#ifndef N2_BLACKWELL
                 const uint32_t x = table[(a >> (p << 3)) & 63];
                 const uint32_t y = table[(b >> (p << 3)) & 63];
                 const float w0 = h2f(x), w1 = h2f(x >> 16), w2 = h2f(y), w3 = h2f(y >> 16);
@@ -3582,7 +3613,7 @@ __device__ __forceinline__ void lmhead_t2_nf3(
                 }
             }
         };
-        if constexpr (NT < 8) {
+        if constexpr (NT < 8 || local) {
             const uint4 lo0 = __ldg(reinterpret_cast<const uint4*>(base) + lane);
             const uint4 lo1 = __ldg(reinterpret_cast<const uint4*>(base + 512) + lane);
             const uint4 hi  = __ldg(reinterpret_cast<const uint4*>(base + 1024) + lane);
@@ -3602,8 +3633,12 @@ __device__ __forceinline__ void lmhead_t2_nf3(
             }
         }
         #pragma unroll
-        for (int t = 0; t < NT; ++t) s_red[t][tid] = __fmaf_rn(gsum[t], scale, s_red[t][tid]);
+        for (int t = 0; t < NT; ++t) sum(t) = __fmaf_rn(gsum[t], scale, sum(t));
         __syncwarp();     // finish reading this group before head_stage_x reuses it
+    }
+    if constexpr (local) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) s_red[t][tid] = totals[t];
     }
     head_write_192<NT>(s_red, inv_perm, 32768 + (tile << 5) + lane, logits_out, vocab, softcap);
 }
@@ -3654,8 +3689,11 @@ __device__ __forceinline__ void lmhead_t3_trellis_r8(
             #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 uint32_t w[4];
+                // The eight-token projection needs the registers for its dot products.
+                constexpr bool cached = !POLARIS && !BLACKWELL && NT <= 4;
+                w[0] = trellis_decode<cached>(h[q * 4], s_lut, vocab_lut_i8);
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) w[j] = trellis_decode(h[q * 4 + j], s_lut);
+                for (int j = 1; j < 4; ++j) w[j] = trellis_decode(h[q * 4 + j], s_lut);
                 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
                     const int4 x = s_xq[sub][t][k * 4 + q];
@@ -3729,12 +3767,12 @@ __device__ __forceinline__ void lmhead_t0_ctrl(
     }
 }
 
-#define N2_LMHEAD(NT) \
-extern "C" __global__ void n2_lmhead_t1_nf4_t##NT(const uint4* pay, const uint16_t* sc, const float* x_rot, const uint32_t* inv_perm, \
+#define N2_LMHEAD(NT, ...) \
+extern "C" __global__ void __VA_ARGS__ n2_lmhead_t1_nf4_t##NT(const uint4* pay, const uint16_t* sc, const float* x_rot, const uint32_t* inv_perm, \
                                                   float* logits_out, int vocab, float softcap) { \
     lmhead_t1_nf4<NT>(pay, sc, x_rot, inv_perm, logits_out, vocab, softcap); \
 } \
-extern "C" __global__ void n2_lmhead_t2_nf3_t##NT(const uint8_t* pay, const uint16_t* sc, const float* x_rot, const uint32_t* inv_perm, \
+extern "C" __global__ void __VA_ARGS__ n2_lmhead_t2_nf3_t##NT(const uint8_t* pay, const uint16_t* sc, const float* x_rot, const uint32_t* inv_perm, \
                                                   float* logits_out, int vocab, float softcap) { \
     lmhead_t2_nf3<NT>(pay, sc, x_rot, inv_perm, logits_out, vocab, softcap); \
 } \
@@ -3749,8 +3787,10 @@ extern "C" __global__ void n2_lmhead_t0_ctrl_t##NT(const uint16_t* t0_w, const f
 N2_LMHEAD(1)
 N2_LMHEAD(2)
 N2_LMHEAD(4)
-#ifndef __HIP__
+#ifdef N2_BLACKWELL
 N2_LMHEAD(8)
+#elif !defined(__HIP__)
+N2_LMHEAD(8, N2_LAUNCH_BOUNDS(192, 4))
 #endif
 
 // Fast GPU Argmax over 200,058 logits (returns argmax_id + top1 val without copying 800 KB to CPU!)
@@ -4101,6 +4141,25 @@ __device__ __forceinline__ void prep_prompt_queries(
     rel[tid / 16][tid % 16] = rv * rf;
     __syncthreads();
 
+#if !defined(__HIP__) && !defined(N2_BLACKWELL) && __CUDA_ARCH__ == 610
+    // Evaluate all eight prompt-head factors together, then broadcast by lane.
+    // Preserve the original order and both FP32 products before rounding.
+    {
+        const int i = lane & 7;
+        const float norm = sqrtf(red[i][0] + red[i][1] + red[i][2] + red[i][3]);
+        const float f = fminf(1.0f, qk_clip / (norm + eps)) * log_scale;
+        const float am = fmaxf(fmaxf(mx[i][0], mx[i][1]), fmaxf(mx[i][2], mx[i][3])) * f;
+        const float inv = am > 1e-12f ? 127.0f / am : 0.0f;
+        float* pack = q_ready + tok * N2_Q_PACK;
+        if (tid < NH) pack[24 * 32 + h0 + i] = am > 1e-12f ? am * (1.0f / 127.0f) : 1.0f;
+        #pragma unroll
+        for (int j = 0; j < NH; ++j) {
+            const float q = qv[j] * __shfl_sync(0xffffffffu, f, j);
+            const float z = q * __shfl_sync(0xffffffffu, inv, j);
+            reinterpret_cast<int8_t*>(pack)[(h0 + j) * 128 + tid] = (int8_t)max(-127, min(127, __float2int_rn(z)));
+        }
+    }
+#else
     #pragma unroll
     for (int i = 0; i < NH; ++i) {
         const float norm = sqrtf(red[i][0] + red[i][1] + red[i][2] + red[i][3]);
@@ -4113,6 +4172,7 @@ __device__ __forceinline__ void prep_prompt_queries(
         reinterpret_cast<int8_t*>(pack)[(h0 + i) * 128 + tid] = (int8_t)max(-127, min(127, __float2int_rn(q * inv)));
         if (tid == 0) pack[24 * 32 + h0 + i] = am > 1e-12f ? am * (1.0f / 127.0f) : 1.0f;
     }
+#endif
     #pragma unroll 1
     for (int col = tid; col < 512; col += 128) {
         float2 acc[NH] = {};
@@ -4744,16 +4804,17 @@ __device__ __forceinline__ void nf4_dots(const uint4* __restrict__ pay, int tile
     // Split Blackwell projections can overlap packet loads. Leave the wide
     // prompt tiles alone and limit live packets for the larger QKV kernels.
     constexpr bool split = BLACKWELL && R == 1 && XC == 32;
+    constexpr bool head = !BLACKWELL && !POLARIS && R == 1 && XC == 32;
     constexpr int CH = OUTPUT ? (NT == 1 ? 4 : 2) :
                        split ? (NT == 4 || NT >= 7 ? 1 : 2) :
-                       ENTRIES == 256 ? 4 : POLARIS && NT <= 3 ? 2 : 1;
+                       ENTRIES == 256 || (head && NT <= 4) ? 4 : POLARIS && NT <= 3 ? 2 : 1;
     #pragma unroll CH
     for (int ch = 0; ch < 4; ++ch) {
         uint4 p[R];
         #pragma unroll
         for (int r = 0; r < R; ++r) p[r] = __ldg(pay + (((size_t)(tile0 + r) * n_groups + g) << 7) + (ch << 5) + lane);
         constexpr int UNROLL = split ? (NT == 4 && !OUTPUT ? 4 : 8) :
-                               POLARIS || R == 2 ? 8 : R == 1 ? 2 : 4;
+                               POLARIS || R == 2 || head ? 8 : R == 1 ? 2 : 4;
         #pragma unroll UNROLL
         for (int h = 0; h < 8; ++h) {
             float w[R][4];
@@ -4794,7 +4855,7 @@ __device__ __forceinline__ void nf4_group(const uint4* __restrict__ pay, const u
 
 // The same for NF5: tiles of 32 rows x 36 groups of 64 columns, 1280 bytes per group: uint4[32] with the low 4 bits of columns 0..31, uint4[32]
 // for columns 32..63, uint2[32] with bit 4 of columns 0..31 in .x and 32..63 in .y. sc[(tile * 36 + group) * 32 + lane] is the fp16 scale.
-template <int R, int NT, int XC, bool PAIRS = false>
+template <int R, int NT, int XC, bool PAIRS = false, bool SMALL_QKV = false>
 __device__ __forceinline__ void nf5_group(const uint8_t* __restrict__ pay, const uint16_t* __restrict__ sc, int tile0, int g,
                                           int lane, float lut, const float4 (*s_x)[XC], int c0, float (*part)[NT], const uint32_t* table = nullptr) {
     float gsum[R][NT];
@@ -4805,7 +4866,7 @@ __device__ __forceinline__ void nf5_group(const uint8_t* __restrict__ pay, const
         for (int t = 0; t < NT; ++t) gsum[r][t] = 0.0f;
         hi[r] = __ldg(reinterpret_cast<const uint2*>(pay + ((size_t)(tile0 + r) * 36 + g) * 1280ULL + 1024) + lane);
     }
-    constexpr int HF = PAIRS || (BLACKWELL && R == 1 && XC == 32) ? 2 : 1;
+    constexpr int HF = PAIRS || SMALL_QKV || (BLACKWELL && R == 1 && XC == 32) ? 2 : 1;
     #pragma unroll HF
     for (int hf = 0; hf < 2; ++hf) {
         uint4 p[R];
@@ -4840,12 +4901,14 @@ __device__ __forceinline__ void nf5_group(const uint8_t* __restrict__ pay, const
     }
 }
 
+template <bool VECTOR_U = false>
 __device__ __forceinline__ float eora_add(float sum, const uint16_t* __restrict__ A, int tile, int lane, const float* __restrict__ up) {
     const uint2* ap = reinterpret_cast<const uint2*>(A) + ((size_t)tile << 8) + lane;
     #pragma unroll
     for (int c = 0; c < 8; ++c) {
         const uint2 a4 = __ldg(ap + (c << 5));
-        const float4 u4 = *reinterpret_cast<const float4*>(up + 4 * c);
+        const float4* u = reinterpret_cast<const float4*>(up + 4 * c);
+        const float4 u4 = VECTOR_U ? __ldg(u) : *u;
         sum = __fmaf_rn(h2f(a4.x & 0xFFFFu), u4.x, sum);
         sum = __fmaf_rn(h2f(a4.x >> 16),     u4.y, sum);
         sum = __fmaf_rn(h2f(a4.y & 0xFFFFu), u4.z, sum);
@@ -4854,16 +4917,43 @@ __device__ __forceinline__ float eora_add(float sum, const uint16_t* __restrict_
     return sum;
 }
 
+#if !defined(__HIP__) && !defined(N2_BLACKWELL)
+// One slot per thread, row and token. Intermediate totals never leave this CTA.
+// Every thread reads only its own slots. As in dense_rows, start with the first
+// partial and round each addition in the original 384-column order.
+template <int R, int NT, int COLS>
+__device__ __forceinline__ void dense_shared_step(const float (*part)[NT], int s, int nt, int tile0,
+                                                 int tok0, float* __restrict__ out, int width) {
+    static_assert(n2_launch::DenseThreads == 128 && COLS / N2_XCH > 1);
+    __shared__ volatile float carry[NT][R][128];
+    const int tid = threadIdx.x;
+    if (s + 1 < COLS / N2_XCH) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t)
+            #pragma unroll
+            for (int r = 0; r < R; ++r)
+                carry[t][r][tid] = s == 0 ? part[r][t] : carry[t][r][tid] + part[r][t];
+    } else {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) if (t < nt) {
+            float* o = out + (size_t)(tok0 + t) * width + (tile0 << 5) + (tid & 31);
+            #pragma unroll
+            for (int r = 0; r < R; ++r) o[r << 5] = carry[t][r][tid] + part[r][t];
+        }
+    }
+}
+#endif
+
 // All rows of all tokens of one matrix: COLS / 384 staged steps, partials summed in order.
-template <int R, int NT, int COLS, bool NF5>
+template <int R, int NT, int COLS, bool NF5, bool SMALL_QKV = false>
 __device__ __forceinline__ void dense_rows(const void* __restrict__ pay, const uint16_t* __restrict__ sc, int tile0,
                                            const float* __restrict__ x, size_t stride, int tok0, int nt, bool active,
                                            float4 (*s_x)[N2_XCH / 4], float* __restrict__ out, int width) {
     const int lane = threadIdx.x & 31;
     const float lut = NF5 ? c_NF5[lane] : c_NF4[lane & 15];
-#ifdef N2_BLACKWELL
+    // The small Pascal QKV tile can keep the totals in registers across all six chunks.
+    constexpr bool keep = BLACKWELL || SMALL_QKV;
     float total[R][NT] = {};
-#endif
     #pragma unroll 1
     for (int s = 0; s < COLS / N2_XCH; ++s) {
         __syncthreads();
@@ -4877,36 +4967,40 @@ __device__ __forceinline__ void dense_rows(const void* __restrict__ pay, const u
             for (int t = 0; t < NT; ++t) part[r][t] = 0.0f;
         #pragma unroll 1
         for (int g = 0; g < (NF5 ? 6 : 3); ++g) {
-            if (NF5) nf5_group<R, NT, N2_XCH / 4>(static_cast<const uint8_t*>(pay), sc, tile0, s * 6 + g, lane, lut, s_x, g * 16, part);
+            if (NF5) nf5_group<R, NT, N2_XCH / 4, false, SMALL_QKV>(static_cast<const uint8_t*>(pay), sc, tile0, s * 6 + g, lane, lut, s_x, g * 16, part);
             else     nf4_group<R, NT, N2_XCH / 4>(static_cast<const uint4*>(pay), sc, tile0, COLS / 128, s * 3 + g, lane, lut, s_x, g * 32, part);
         }
-#ifdef N2_BLACKWELL
-        // Preserve every 384-column rounding point, including the initial signed zero.
-        #pragma unroll
-        for (int r = 0; r < R; ++r)
+        if constexpr (keep) {
+            // Preserve every 384-column rounding point, including the initial signed zero.
             #pragma unroll
-            for (int t = 0; t < NT; ++t) total[r][t] = s == 0 ? part[r][t] : total[r][t] + part[r][t];
-#else
-        // Pascal and Polaris keep more warps resident with the running totals in the output rows.
-        #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            if (t >= nt) {
-                if constexpr (POLARIS) continue;
-                else break;
+            for (int r = 0; r < R; ++r)
+                #pragma unroll
+                for (int t = 0; t < NT; ++t) total[r][t] = s == 0 ? part[r][t] : total[r][t] + part[r][t];
+#if !defined(__HIP__) && !defined(N2_BLACKWELL)
+        } else if constexpr (R == 3 && NT == 8 && COLS == 2304 && !NF5) {
+            dense_shared_step<R, NT, COLS>(part, s, nt, tile0, tok0, out, width);
+#endif
+        } else {
+            // Wider tiles keep more warps resident with the running totals in the output rows.
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (t >= nt) {
+                    if constexpr (POLARIS) continue;
+                    else break;
+                }
+                float* o = out + (size_t)(tok0 + t) * width + (tile0 << 5) + lane;
+                #pragma unroll
+                for (int r = 0; r < R; ++r) o[r << 5] = (s == 0) ? part[r][t] : o[r << 5] + part[r][t];
             }
-            float* o = out + (size_t)(tok0 + t) * width + (tile0 << 5) + lane;
-            #pragma unroll
-            for (int r = 0; r < R; ++r) o[r << 5] = (s == 0) ? part[r][t] : o[r << 5] + part[r][t];
         }
-#endif
     }
-#ifdef N2_BLACKWELL
-    if (!active) return;
-    #pragma unroll
-    for (int t = 0; t < NT; ++t) if (t < nt)
+    if constexpr (keep) {
+        if (!active) return;
         #pragma unroll
-        for (int r = 0; r < R; ++r) out[(size_t)(tok0 + t) * width + ((tile0 + r) << 5) + lane] = total[r][t];
-#endif
+        for (int t = 0; t < NT; ++t) if (t < nt)
+            #pragma unroll
+            for (int r = 0; r < R; ++r) out[(size_t)(tok0 + t) * width + ((tile0 + r) << 5) + lane] = total[r][t];
+    }
 }
 
 // Add the EoRA update to finished rows (tile0 + r) * 32 + lane of nt tokens.
@@ -4919,7 +5013,8 @@ __device__ __forceinline__ void eora_rows(float* __restrict__ out, int width, co
         #pragma unroll
         for (int r = 0; r < R; ++r) {
             float* o = out + (size_t)(tok0 + t) * width + ((tile0 + r) << 5) + lane;
-            *o = eora_add(*o, A, tile0 + r, lane, u + (size_t)(tok0 + t) * 32);
+            // Scalarizing the shared adapter input can spill the Pascal Q projection.
+            *o = eora_add<!BLACKWELL && !POLARIS>(*o, A, tile0 + r, lane, u + (size_t)(tok0 + t) * 32);
         }
 }
 
@@ -5195,7 +5290,8 @@ __device__ __forceinline__ void dense_rows_split(const void* __restrict__ pay, c
     // With one partial per warp, its own input tile is free after the
     // final __syncwarp(). Reuse it until warp 0 reads the sums.
     auto partial = [&](int r, int t, int p) -> float& {
-        if constexpr (POLARIS && NT > 1 && NP == WPR && R <= 2)
+        constexpr bool reuse = POLARIS || (!BLACKWELL && COLS == 2304 && R == 2);
+        if constexpr (reuse && NT > 1 && NP == WPR && R <= 2)
             return r ? s_x[p][t][lane].y : s_x[p][t][lane].x;
         else
             return s_red[(r * NT + t) * NP + p][lane];
@@ -5262,14 +5358,14 @@ __device__ __forceinline__ QkvTile qkv_tile(int gt, N2_QKV_PARAMS) {
 // Project NT tokens in parallel, with 32 * WPR threads per block.
 template <int NT, bool NF5>
 __device__ __forceinline__ void attn_qkv_split(N2_QKV_PARAMS) {
-    constexpr int R = n2_launch::q_rows(NT), WPR = n2_launch::QWarps;
+    constexpr int R = n2_launch::q_rows(NT), WPR = n2_launch::q_warps(NT);
     __shared__ float4 s_x[WPR][NT][32];
     __shared__ float s_red[R * NT * 6][32];
     // Start the costlier K/V tiles early so the NF4 tiles can overlap them.
-    // Polaris rotates 96 tiles. Blackwell rotates only the 64 K/V tiles.
+    // Polaris rotates 96 tiles. Both CUDA paths rotate just the 64 K/V tiles.
     const unsigned tile = blockIdx.x * R;
     const int gt = POLARIS ? (tile < 96 ? tile + 176 : tile - 96) :
-                   BLACKWELL && NF5 && NT >= 7 ? (tile < 64 ? tile + 208 : tile - 64) : tile;
+                   NF5 && (BLACKWELL ? NT >= 7 : NT > 1) ? (tile < 64 ? tile + 208 : tile - 64) : tile;
     const int lane = threadIdx.x & 31;
     if (gt >= 204 && gt < 208) return;
     const QkvTile m = qkv_tile(gt, N2_QKV_ARGS);
@@ -5289,7 +5385,7 @@ __device__ __forceinline__ void attn_qkv_split(N2_QKV_PARAMS) {
         }
 }
 
-// 2 .. 8 tokens. Grid: (272 / 4R, ceil(T / NT), 1), Block: (128, 1, 1).
+// Pascal T=7 or 8. Grid: (272 / 4R, 1, 1), block: (128, 1, 1).
 template <int R, int NT, bool NF5>
 __device__ __forceinline__ void attn_qkv_small(N2_QKV_PARAMS) {
     __shared__ float4 s_x[NT][N2_XCH / 4];
@@ -5297,20 +5393,18 @@ __device__ __forceinline__ void attn_qkv_small(N2_QKV_PARAMS) {
     const int gt = (blockIdx.x * 4 + (threadIdx.x >> 5)) * R;
     const bool active = gt < 204 || gt >= 208;
     const QkvTile m = qkv_tile(gt, N2_QKV_ARGS);
-    if (NF5 && blockIdx.x * 4 * R >= 208) dense_rows<R, NT, 2304, true>(m.pay, m.sc, m.tile, m.x, x_stride, tok0, nt, active, s_x, m.out, m.width);
-    else                                  dense_rows<R, NT, 2304, false>(m.pay, m.sc, m.tile, m.x, x_stride, tok0, nt, active, s_x, m.out, m.width);
+    if (NF5 && blockIdx.x * 4 * R >= 208) dense_rows<R, NT, 2304, true, true>(m.pay, m.sc, m.tile, m.x, x_stride, tok0, nt, active, s_x, m.out, m.width);
+    else                                  dense_rows<R, NT, 2304, false, true>(m.pay, m.sc, m.tile, m.x, x_stride, tok0, nt, active, s_x, m.out, m.width);
     if (gt < 96 && q_eora_A && q_eora_u) eora_rows<R, NT>(m.out, m.width, q_eora_A, q_eora_u, m.tile, tok0, nt);
 }
 #if defined(__HIP__) || defined(N2_BLACKWELL)
-#define N2_QKV_SMALL(NT) \
-extern "C" __global__ void n2_attn_qkv_nf4_t##NT(N2_QKV_PARAMS) { attn_qkv_split<NT, false>(N2_QKV_ARGS); } \
-extern "C" __global__ void n2_attn_qkv_nf5_t##NT(N2_QKV_PARAMS) { attn_qkv_split<NT, true>(N2_QKV_ARGS); }
-N2_QKV_SMALL(7)
+#define N2_QKV_BOUNDS
 #else
-#define N2_QKV_SMALL(NT) \
-extern "C" __global__ void N2_LAUNCH_BOUNDS(128, 4) n2_attn_qkv_nf4_t##NT(N2_QKV_PARAMS) { attn_qkv_small<2, NT, false>(N2_QKV_ARGS); } \
-extern "C" __global__ void N2_LAUNCH_BOUNDS(128, 4) n2_attn_qkv_nf5_t##NT(N2_QKV_PARAMS) { attn_qkv_small<2, NT, true>(N2_QKV_ARGS); }
+#define N2_QKV_BOUNDS N2_LAUNCH_BOUNDS(192, 4)
 #endif
+#define N2_QKV_SMALL(NT) \
+extern "C" __global__ void N2_QKV_BOUNDS n2_attn_qkv_nf4_t##NT(N2_QKV_PARAMS) { attn_qkv_split<NT, false>(N2_QKV_ARGS); } \
+extern "C" __global__ void N2_QKV_BOUNDS n2_attn_qkv_nf5_t##NT(N2_QKV_PARAMS) { attn_qkv_split<NT, true>(N2_QKV_ARGS); }
 extern "C" __global__ void n2_attn_qkv_nf4_t1(N2_QKV_PARAMS) { attn_qkv_split<1, false>(N2_QKV_ARGS); }
 extern "C" __global__ void n2_attn_qkv_nf5_t1(N2_QKV_PARAMS) { attn_qkv_split<1, true>(N2_QKV_ARGS); }
 N2_QKV_SMALL(2)
@@ -5318,7 +5412,13 @@ N2_QKV_SMALL(3)
 N2_QKV_SMALL(4)
 N2_QKV_SMALL(5)
 N2_QKV_SMALL(6)
+#if defined(__HIP__) || defined(N2_BLACKWELL)
+N2_QKV_SMALL(7)
 N2_QKV_SMALL(8)
+#else
+extern "C" __global__ void N2_LAUNCH_BOUNDS(128, 4) n2_attn_qkv_nf4_t8(N2_QKV_PARAMS) { attn_qkv_small<2, 8, false>(N2_QKV_ARGS); }
+extern "C" __global__ void N2_LAUNCH_BOUNDS(128, 4) n2_attn_qkv_nf5_t8(N2_QKV_PARAMS) { attn_qkv_small<2, 8, true>(N2_QKV_ARGS); }
+#endif
 
 #define N2_OPROJ_R n2_launch::ORows
 #ifdef N2_BLACKWELL
@@ -5408,8 +5508,8 @@ __device__ __forceinline__ void oproj_small(const uint4* __restrict__ o_pay, con
         for (int t = 0; t < NT; ++t) out[(size_t)t * 2304 + ((blockIdx.x * N2_OPROJ_R + r) << 5) + threadIdx.x] = sum[r][t];
 }
 #endif
-#define N2_OPROJ_SMALL(NT) \
-extern "C" __global__ void n2_oproj_t##NT(const uint4* o_pay, const uint16_t* o_sc, const float* o_rot, const uint16_t* o_eora_A, const float* o_eora_u, float* out) { \
+#define N2_OPROJ_SMALL(NT, ...) \
+extern "C" __global__ void __VA_ARGS__ n2_oproj_t##NT(const uint4* o_pay, const uint16_t* o_sc, const float* o_rot, const uint16_t* o_eora_A, const float* o_eora_u, float* out) { \
     oproj_small<NT>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, out); \
 }
 N2_OPROJ_SMALL(1)
@@ -5421,10 +5521,15 @@ N2_OPROJ_SMALL(4)
 N2_OPROJ_SMALL(5)
 N2_OPROJ_SMALL(6)
 N2_OPROJ_SMALL(7)
-#endif
-
 #ifdef N2_BLACKWELL
 N2_OPROJ_SMALL(8)
+#endif
+#else
+// One Pascal block reads both row tiles once for the entire verification batch.
+N2_OPROJ_SMALL(5, N2_LAUNCH_BOUNDS(256, 2))
+N2_OPROJ_SMALL(6, N2_LAUNCH_BOUNDS(256, 2))
+N2_OPROJ_SMALL(7, N2_LAUNCH_BOUNDS(256, 2))
+N2_OPROJ_SMALL(8, N2_LAUNCH_BOUNDS(256, 2))
 #endif
 
 // One token: O projection, EoRA, short conv and residual in one launch.
@@ -5544,7 +5649,7 @@ __device__ __forceinline__ void moe_restore_rows(int32_t* v, int lane) {
 template <int RATE, int NT>
 __device__ __forceinline__ void trellis_subblock_tokens(
     const uint8_t* __restrict__ sub_ptr, const int4 (*s_xq)[36], const int32_t* __restrict__ s_x128, int cnt,
-    const uint32_t* __restrict__ s_lut, int lane, int32_t* iacc
+    const uint32_t* __restrict__ s_lut, const uint32_t* __restrict__ codebook, int lane, int32_t* iacc
 ) {
     // Each of the R lane groups handles every R-th token, reusing its input for R rows. A lane still decodes just one row.
     constexpr int R = NT <= n2_launch::SmallMoE ? 1 : NT == N2_MOE_NT ? 4 : 2;
@@ -5562,8 +5667,11 @@ __device__ __forceinline__ void trellis_subblock_tokens(
         #pragma unroll
         for (int q = 0; q < 4; ++q) {
             uint32_t w[R][4];
+            // On Pascal, move one of the four random shared loads to the read-only cache for small batches.
+            constexpr bool cached = !POLARIS && !BLACKWELL && NT <= n2_launch::SmallMoE;
+            w[0][0] = trellis_decode<cached>(h[q * 4], s_lut, codebook);
             #pragma unroll
-            for (int j = 0; j < 4; ++j) w[0][j] = trellis_decode(h[q * 4 + j], s_lut);
+            for (int j = 1; j < 4; ++j) w[0][j] = trellis_decode(h[q * 4 + j], s_lut);
             #pragma unroll
             for (int r = 1; r < R; ++r) {
                 #pragma unroll
@@ -5595,14 +5703,14 @@ __device__ __forceinline__ void trellis_subblock_tokens(
 template <int NT>
 __device__ __forceinline__ void trellis_subblock_rate(
     int rate, const uint8_t* __restrict__ sp, const int4 (*s_xq)[36], const int32_t* __restrict__ s_x128, int cnt,
-    const uint32_t* __restrict__ s_lut, int lane, int32_t* iacc
+    const uint32_t* __restrict__ s_lut, const uint32_t* __restrict__ codebook, int lane, int32_t* iacc
 ) {
     switch (rate) {
-        case 4:  trellis_subblock_tokens<4, NT>(sp, s_xq, s_x128, cnt, s_lut, lane, iacc); break;
-        case 5:  trellis_subblock_tokens<5, NT>(sp, s_xq, s_x128, cnt, s_lut, lane, iacc); break;
-        case 6:  trellis_subblock_tokens<6, NT>(sp, s_xq, s_x128, cnt, s_lut, lane, iacc); break;
-        case 7:  trellis_subblock_tokens<7, NT>(sp, s_xq, s_x128, cnt, s_lut, lane, iacc); break;
-        default: trellis_subblock_tokens<8, NT>(sp, s_xq, s_x128, cnt, s_lut, lane, iacc); break;
+        case 4:  trellis_subblock_tokens<4, NT>(sp, s_xq, s_x128, cnt, s_lut, codebook, lane, iacc); break;
+        case 5:  trellis_subblock_tokens<5, NT>(sp, s_xq, s_x128, cnt, s_lut, codebook, lane, iacc); break;
+        case 6:  trellis_subblock_tokens<6, NT>(sp, s_xq, s_x128, cnt, s_lut, codebook, lane, iacc); break;
+        case 7:  trellis_subblock_tokens<7, NT>(sp, s_xq, s_x128, cnt, s_lut, codebook, lane, iacc); break;
+        default: trellis_subblock_tokens<8, NT>(sp, s_xq, s_x128, cnt, s_lut, codebook, lane, iacc); break;
     }
 }
 
@@ -5745,8 +5853,8 @@ __device__ __forceinline__ void moe_pair_sums(
 #endif
     __syncthreads();
     const uint8_t* sp = tile_ptr + sub * rate * 576;
-    const int2 dots = !BLACKWELL && cnt == 1 ? trellis_short_rate<1>(rate, sp, q[0][sub], nullptr, lut, lane)
-                                             : trellis_short_rate<2>(rate, sp, q[0][sub], q[1][sub], lut, lane);
+    const int2 dots = !BLACKWELL && cnt == 1 ? trellis_short_rate<1>(rate, sp, q[0][sub], nullptr, lut, nullptr, lane)
+                                             : trellis_short_rate<2>(rate, sp, q[0][sub], q[1][sub], lut, nullptr, lane);
     #pragma unroll
     for (int t = 0; t < 2; ++t) if (t < cnt) {
         const int2 v = info[t][sub];
@@ -5787,6 +5895,10 @@ __device__ __forceinline__ void moe_grouped(
     __shared__ int32_t s_x128[NT];
     __shared__ int s_ent[NT];
     stage_trellis_lut<NW * 32>(s_lut, exp_lut_i8);
+    // Make room for the current integer products without changing segment sizes.
+    // Each lane owns the same eight slots across the complete sub-block loop.
+    constexpr int saved = NT == N2_MOE_NT ? 8 : 0;
+    __shared__ volatile float carry[saved ? saved * NW * 32 : 1];
     // Fill unused slots from entry 0. The Pascal medium kernel processes four tokens at a time.
     const int nload = NT == N2_MOE_NT ? NT : NT == N2_MOE_MID ? (cnt + 3) & ~3 :
                       NT == 8 && cnt > 4 ? (cnt + 1) & ~1 : cnt;  // 5 and 7 use six- and eight-token dots
@@ -5855,22 +5967,29 @@ __device__ __forceinline__ void moe_grouped(
                 if (lane == 0) { s_xsc[t] = __int_as_float(e.x); s_x128[t] = e.y; }
             }
             __syncthreads();
-            if constexpr (NT > n2_launch::SmallMoE) trellis_subblock_rate<NT>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
-            else if (cnt == 1) trellis_subblock_rate<1>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
-            else if (NT == 2 || cnt == 2) trellis_subblock_rate<2>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
+            if constexpr (NT > n2_launch::SmallMoE) trellis_subblock_rate<NT>(rate, sp, s_xq, s_x128, cnt, s_lut, exp_lut_i8, lane, iacc);
+            else if (cnt == 1) trellis_subblock_rate<1>(rate, sp, s_xq, s_x128, cnt, s_lut, exp_lut_i8, lane, iacc);
+            else if (NT == 2 || cnt == 2) trellis_subblock_rate<2>(rate, sp, s_xq, s_x128, cnt, s_lut, exp_lut_i8, lane, iacc);
             else if constexpr (NT > 2) {
-                if (cnt == 3)      trellis_subblock_rate<3>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
-                else if (cnt == 4) trellis_subblock_rate<4>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
-                else if (cnt <= 6) trellis_subblock_rate<6>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
-                else               trellis_subblock_rate<8>(rate, sp, s_xq, s_x128, cnt, s_lut, lane, iacc);
+                if (cnt == 3)      trellis_subblock_rate<3>(rate, sp, s_xq, s_x128, cnt, s_lut, exp_lut_i8, lane, iacc);
+                else if (cnt == 4) trellis_subblock_rate<4>(rate, sp, s_xq, s_x128, cnt, s_lut, exp_lut_i8, lane, iacc);
+                else if (cnt <= 6) trellis_subblock_rate<6>(rate, sp, s_xq, s_x128, cnt, s_lut, exp_lut_i8, lane, iacc);
+                else               trellis_subblock_rate<8>(rate, sp, s_xq, s_x128, cnt, s_lut, exp_lut_i8, lane, iacc);
             }
         }
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const float part = __fmul_rn((float)iacc[t], s_xsc[t]);  // no FMA: the per-token kernels round it first
-            sum[t] = (sub == 0) ? part : sum[t] + part;
+            if (t >= NT - saved) {
+                const int slot = (t - (NT - saved)) * (NW * 32) + tid;
+                carry[slot] = (sub == 0) ? part : carry[slot] + part;
+            } else {
+                sum[t] = (sub == 0) ? part : sum[t] + part;
+            }
         }
     }
+    #pragma unroll
+    for (int t = 0; t < saved; ++t) sum[NT - saved + t] = carry[t * (NW * 32) + tid];
 #endif
     const int row = (tile << 5) + lane;
     const float a = h2f(__ldg(al + (size_t)eid * 2304 + row)) * (1.0f / 36.0f);
@@ -6199,11 +6318,58 @@ __device__ __forceinline__ void gqa_prompt_scores(GqaTile<H, KEYS>& tile, const 
     __syncwarp();
 }
 
+#if !defined(__HIP__) && !defined(N2_BLACKWELL) && __CUDA_ARCH__ == 610
+// Pascal sliding Q8. Each half warp scores six heads from two consecutive
+// positions. They have the same 64 keys until the window starts moving.
+// Thereafter only the oldest key changes, replaced by the next one at +64.
+// Keep the original score slots so that softmax and V retain their order.
+__device__ __forceinline__ void gqa_window_scores_61(
+        GqaTile<48, 80>& tile, const int4 q[][8], const float* qs, const float* ks, int p0) {
+    static_assert(GqaTile<48, 80>::heads_per_warp == 12);
+    const int pair = threadIdx.x >> 4, col = threadIdx.x & 15;
+    const int h0 = pair * 6;
+    const int first = col + (p0 >= 1024 ? pair * 2 : 0);
+    const int alternate = first + (p0 >= 1024 && col == 0 ? 64 : 0);
+    int dot[6][4] = {};
+    #pragma unroll 1
+    for (int r = 0; r < 8; ++r) {
+        int4 v[4], u[6];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) v[k] = tile.k[first + k * 16][r];
+        const int4 last = tile.k[alternate][r];
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) u[i] = q[h0 + i][r];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            #pragma unroll
+            for (int i = 0; i < 6; ++i) {
+                const int4 key = k == 0 && i >= 3 ? last : v[k];
+                int d = dot[i][k];
+                d = __dp4a(u[i].x, key.x, d); d = __dp4a(u[i].y, key.y, d);
+                d = __dp4a(u[i].z, key.z, d); d = __dp4a(u[i].w, key.w, d);
+                dot[i][k] = d;
+            }
+        }
+    }
+    __syncthreads();   // The K buffer is reused for scores.
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        #pragma unroll
+        for (int i = 0; i < 6; ++i) {
+            const int h = h0 + i;
+            const int j = k == 0 && i >= 3 ? alternate : first + k * 16;
+            reinterpret_cast<float*>(tile.p[h])[j] = __fmul_rn(i2f_magic(dot[i][k]), qs[h] * ks[j]);
+        }
+    }
+    __syncwarp();
+}
+#endif
+
 // W adjacent lanes per query. Do the high XOR stages locally, then the low ones with shuffles.
 // This keeps the two sums in the same order as gqa_softmax while handling several heads at once.
-template <int W, bool MASK, bool WINDOW>
-__device__ __forceinline__ float gqa_prompt_softmax(float* p, int lane, int n, float& m, float& l,
-                                                   const float* rel_bias, int head, int dist) {
+template <int W, bool MASK, bool WINDOW, bool PACKED = true>
+__device__ __forceinline__ float gqa_group_softmax(float* p, int lane, int n, float& m, float& l,
+                                                  const float* rel, int head, int dist, const float* rel_proj_T = nullptr) {
     constexpr int HALF = 32 / W;
     float v[2][HALF], mx = -1e30f;
     #pragma unroll
@@ -6212,8 +6378,11 @@ __device__ __forceinline__ float gqa_prompt_softmax(float* p, int lane, int n, f
         for (int j = 0; j < HALF; ++j) {
             const int i = h * 32 + j * W + lane;
             float x = (!MASK || i < n) ? p[i] : -1e30f;
-            if (MASK ? i < n && (uint32_t)(dist - i) < 1024 : WINDOW)
-                x += __ldg(rel_bias + head * 1024 + (dist - i));
+            if (MASK ? i < n && (uint32_t)(dist - i) < 1024 : WINDOW) {
+                if constexpr (PACKED) x += __ldg(rel + head * 1024 + (dist - i));
+                else x += rel_dot16(reinterpret_cast<const float4*>(rel) + (size_t)head * 4,
+                                    reinterpret_cast<const float4*>(rel_proj_T), dist - i);
+            }
             v[h][j] = x;
             mx = fmaxf(mx, x);
         }
@@ -6260,7 +6429,7 @@ __device__ __forceinline__ void gqa_prompt_probs(GqaTile<48, KEYS>& tile, float*
         const int h = (pos - pos_base) * 24 + blockIdx.x * 3 + qh % 3;
         float* pr = reinterpret_cast<float*>(tile.p[qh]);
         float m = KEYS == 80 ? -1e30f : sm[qh], l = KEYS == 80 ? 0.0f : sl[qh];
-        const float rescale = gqa_prompt_softmax<W, MASK, KEYS == 80>(pr + shift, lane, n, m, l, rel_bias, h, pos - t0 - shift);
+        const float rescale = gqa_group_softmax<W, MASK, KEYS == 80>(pr + shift, lane, n, m, l, rel_bias, h, pos - t0 - shift);
         #pragma unroll
         for (int j = lane; j < KEYS - 64; j += W) pr[j < shift ? j : j + 64] = 0.0f;
         if (lane == 0) { sm[qh] = m; sl[qh] = l; rs[qh] = rescale; }
@@ -6306,6 +6475,21 @@ __device__ __forceinline__ void gqa_batch_stage1(
     const int first0 = window > 0 ? max(0, p0 + 1 - window) : 0;
     const int split = window > 0 ? 64 : max(64, (p0 >> 4) + 1);
     const int beg0 = first0 + sp * split;
+#if !defined(__HIP__) && !defined(N2_BLACKWELL) && __CUDA_ARCH__ == 610
+    // A whole prompt group can miss this split. With zero denominators the
+    // reducer skips the 128 output floats per head, so only write the metadata.
+    if constexpr (N2_GQ == 16) {
+        if (!q4 && beg0 >= t_end) {
+            const int pos = p0 + tid / 3;
+            if (tid < N2_GQH && pos >= pos_base && pos < q_end) {
+                const size_t h = ((size_t)(pos - pos_base) * 24 + kh * 3 + tid % 3) * 16 + sp;
+                part_m[h] = -1e30f;
+                part_l[h] = 0.0f;
+            }
+            return;
+        }
+    }
+#endif
     // From position 1024 on, global splits grow by one at each multiple of 16. Split sp then starts sp keys later.
     const int boundary = max(1024, (p0 | 15) + 1);
     #define N2_GPOS(g) (p0 + (g))
@@ -6484,7 +6668,14 @@ __device__ __forceinline__ void gqa_batch_stage1(
         }
         if constexpr (Tile::tiled) {
             if (POLARIS && q4) gqa_prompt_scores(tile, s_q, s_qsc, s_ks, true);
-            else if (!q4) gqa_prompt_scores(tile, s_q, s_qsc, s_ks, false);
+            else if (!q4) {
+#if !defined(__HIP__) && !defined(N2_BLACKWELL) && __CUDA_ARCH__ == 610
+                if constexpr (N2_GQ == 16 && N2_GKEYS == 80)
+                    gqa_window_scores_61(tile, s_q, s_qsc, s_ks, p0);
+                else
+#endif
+                    gqa_prompt_scores(tile, s_q, s_qsc, s_ks, false);
+            }
         }
         // A warp without outputs must still help score keys in the next tile.
         if (wid * NH < (t_end - p0) * 3) {
@@ -6497,9 +6688,13 @@ __device__ __forceinline__ void gqa_batch_stage1(
                 else
                     gqa_prompt_probs<true>(tile, s_m, s_l, s_rs, rel, p0, pos_base, q_end, t0, beg0 + split);
             } else {
+                // Pascal handles two or four heads per warp without materializing the relative bias.
+                constexpr int W = POLARIS || BLACKWELL ? 32 : NH < 8 ? 16 : 8;
+                static_assert(NH % (32 / W) == 0);
+                const int qlane = lane & (W - 1);
                 #pragma unroll 1
-                for (int i = 0; i < NH; ++i) {
-                    const int qh = wid * NH + i;
+                for (int i = 0; i < NH; i += 32 / W) {
+                    const int qh = wid * NH + i + lane / W;
                     const int g = qh / 3, shift = N2_GSHIFT(g);
                     const int end = min(N2_GPOS(g) + 1 - shift, beg0 + split + N2_GEXTRA(g));
                     const int n = N2_GVALID(g) ? min(64, end - t0) : 0;
@@ -6507,9 +6702,16 @@ __device__ __forceinline__ void gqa_batch_stage1(
                     float m = s_m[qh], l = s_l[qh];
                     const int dist = N2_GPOS(g) - t0 - shift;
                     const int h = (N2_GPOS(g) - pos_base) * 24 + kh * 3 + qh % 3;
-                    const float rescale = gqa_softmax(pr + shift, lane, n, m, l, rel, rel_proj_T, h, dist);
-                    if (lane < N2_GKEYS - 64) pr[lane < shift ? lane : lane + 64] = 0.0f;
-                    if (lane == 0) {
+                    float rescale;
+                    if constexpr (W == 32) {
+                        rescale = gqa_softmax(pr + shift, lane, n, m, l, rel, rel_proj_T, h, dist);
+                        if (lane < N2_GKEYS - 64) pr[lane < shift ? lane : lane + 64] = 0.0f;
+                    } else {
+                        rescale = gqa_group_softmax<W, true, false, false>(pr + shift, qlane, n, m, l, rel, h, dist, rel_proj_T);
+                        #pragma unroll
+                        for (int j = qlane; j < N2_GKEYS - 64; j += W) pr[j < shift ? j : j + 64] = 0.0f;
+                    }
+                    if (qlane == 0) {
                         s_l[qh] = l;
                         s_m[qh] = m;
                         s_rs[qh] = rescale;
@@ -7026,6 +7228,22 @@ __device__ __forceinline__ int dense_nf4_i8(uint32_t lo) {
     return (int)((bias - (a | b)) ^ 0x80808080u);
 }
 
+// The low table stores 129 minus the magnitude. The high table stores
+// 128 plus the magnitude. For codes 0..7 PRMT returns a + 255, for codes
+// 8..15 it returns 0 + b. Subtract 128 per byte to obtain the signed codes.
+// Every corrected result is in [0,255], so no carry crosses byte boundaries.
+template <int NT>
+__device__ __forceinline__ int dense_nf4_prompt_i8(uint32_t lo) {
+    // Select by tile capacity, including a partially filled final tile.
+    if constexpr (NT > 8) {
+        const uint32_t a = prmt32(0x51433219u, 0x7C72685Du, lo);
+        const uint32_t b = prmt32(0xA4998F85u, 0xE8CFBEB0u, lo ^ 0x8888u);
+        return (int)(a + b - 0x80808080u);
+    }
+    // Short projections use the same table as one-token decode.
+    return dense_nf4_i8(lo);
+}
+
 // Four NF5 high bits select the signs. Reverse positive indices for a shared magnitude table, rounded at 36.139 units.
 __device__ __forceinline__ int dense_nf5_i8(uint32_t lo, uint32_t hi, uint32_t masks) {
     const uint32_t m = __shfl_sync(0xFFFFFFFFu, masks, hi);
@@ -7072,7 +7290,7 @@ __device__ __forceinline__ void dense_i8_group(const void* __restrict__ pay, con
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const uint32_t lo = (j >= 2 ? b : a) >> ((j & 1) * 16);
-                    w[r][j] = NF5 ? dense_nf5_i8(lo, top >> (4 * j), masks) : dense_nf4_i8(lo);
+                    w[r][j] = NF5 ? dense_nf5_i8(lo, top >> (4 * j), masks) : dense_nf4_prompt_i8<NT>(lo);
                 }
             }
             #pragma unroll
@@ -7137,13 +7355,20 @@ __device__ __forceinline__ void dense_i8_rows(const void* __restrict__ pay, cons
         #pragma unroll 1
         for (int g = 0; g < (NF5 ? 6 : 3); ++g)
             dense_i8_group<R, NT, COLS, NF5>(pay, sc, tile0, s * (NF5 ? 6 : 3) + g, s_x, sx[NF5 ? g / 2 : g], g * (NF5 ? 4 : 8), part);
-        // Running totals live in the output rows, as in the FP32 kernels.
-        #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            if (t >= nt) break;
-            float* o = out + (size_t)(tok0 + t) * width + (tile0 << 5) + lane;
+        // Each thread owns its shared totals across all NF4 prompt steps.
+        if constexpr (NT > 8 && !NF5) {
+            dense_shared_step<R, NT, COLS>(part, s, nt, tile0, tok0, out, width);
+        } else {
+            // NF5 and short projections keep totals in the live output rows.
+            // Assign the first partial directly to preserve signed zero.
+            // Each later step adds one partial in column order.
             #pragma unroll
-            for (int r = 0; r < R; ++r) o[r << 5] = (s == 0) ? part[r][t] : o[r << 5] + part[r][t];
+            for (int t = 0; t < NT; ++t) {
+                if (t >= nt) break;
+                float* o = out + (size_t)(tok0 + t) * width + (tile0 << 5) + lane;
+                #pragma unroll
+                for (int r = 0; r < R; ++r) o[r << 5] = (s == 0) ? part[r][t] : o[r << 5] + part[r][t];
+            }
         }
     }
 }
@@ -7255,15 +7480,15 @@ __device__ __forceinline__ void oproj_i8_batch(
     if (o_eora_A && o_eora_u) eora_rows<R, NT>(out, 2304, o_eora_A, o_eora_u, tile, tok0, nt);
 }
 
-// The larger tiles in Q and O fit three blocks per SM.
-extern "C" __global__ void __launch_bounds__(128, 3) n2_i8_attn_q_batch(
+// Q covers all 204 tiles with 17 blocks per token group. O uses nine blocks for 72 tiles.
+extern "C" __global__ void __launch_bounds__(128, 2) n2_i8_attn_q_batch(
     const uint4* __restrict__ q_pay, const uint16_t* __restrict__ q_sc,
     const uint4* __restrict__ og_pay, const uint16_t* __restrict__ og_sc,
     const uint4* __restrict__ rel_pay, const uint16_t* __restrict__ rel_sc,
     const float* __restrict__ x_rot, const uint16_t* __restrict__ q_eora_A, const float* __restrict__ q_eora_u,
     float* __restrict__ q_out, float* __restrict__ og_out, float* __restrict__ rel_out, int x_stride, int T
 ) {
-    attn_i8_q_batch<N2_I8_R, n2_launch::I8Tokens>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, x_rot, q_eora_A, q_eora_u,
+    attn_i8_q_batch<n2_launch::I8QRows, n2_launch::I8Tokens>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, x_rot, q_eora_A, q_eora_u,
                                                   q_out, og_out, rel_out, x_stride, T);
 }
 #define N2_I8_KV_BATCH(NAME, NF5) \
@@ -7277,7 +7502,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) NAME( \
 }
 N2_I8_KV_BATCH(n2_i8_attn_kv_batch_nf4, false)
 N2_I8_KV_BATCH(n2_i8_attn_kv_batch_nf5, true)
-extern "C" __global__ void __launch_bounds__(128, 3) n2_i8_oproj_batch(
+extern "C" __global__ void __launch_bounds__(128, 4) n2_i8_oproj_batch(
     const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
     const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
 ) {
@@ -7385,5 +7610,69 @@ extern "C" __global__ void n2_i8_oproj_sconv_resid_1tok(const uint4* o_pay, cons
                                                         const float* o_eora_u, const float* sconv_w, float* sconv_st, const float* hidden_in,
                                                         float* resid_out, float* stack_push_dst, int replace_resid) {
     oproj_i8_sconv_resid(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, sconv_w, sconv_st, hidden_in, resid_out, stack_push_dst, replace_resid);
+}
+#endif
+
+#if defined(N2_USE_PASCAL_REDUCER256) && __CUDA_ARCH__ == 610
+// SM61 Q8 prefill only. Grid (1, T, 1), block (256, 1, 1). One token per block.
+extern "C" __global__ void __launch_bounds__(256, 3) n2_gqa_reduce_h8q3_256(
+    const float4* __restrict__ part_out, const float* __restrict__ part_m, const float* __restrict__ part_l,
+    const float* __restrict__ sink_in, const float4* __restrict__ ogate_in, const float4* __restrict__ o_signs,
+    const float* __restrict__ Q3, float4* __restrict__ o_unrot_out, float* __restrict__ o_rot_out
+) {
+    const int tid = threadIdx.x, lane = tid & 31, split = lane & 15, tok = blockIdx.y;
+    __shared__ __align__(16) float mid[3072];
+    #pragma unroll 1
+    for (int head = tid >> 5; head < 24; head += 8) {
+        const int h = tok * 24 + head, idx = h * 32 + lane, col = head * 32 + lane;
+        const float4 gate = __ldg(ogate_in + idx), sign = __ldg(o_signs + col);
+        const float sink = __ldg(sink_in + h);
+        const float m = __ldg(part_m + h * 16 + split), l = __ldg(part_l + h * 16 + split);
+        const unsigned live = __ballot_sync(0xFFFFFFFFu, l > 0.0f) & 0xffffu;
+        float gmax = l > 0.0f ? fmaxf(m, sink) : sink;
+        #pragma unroll
+        for (int k = 8; k >= 1; k >>= 1) gmax = fmaxf(gmax, __shfl_xor_sync(0xFFFFFFFFu, gmax, k));
+        const float weight = l > 0.0f ? expf(m - gmax) : 0.0f;
+        float gden = expf(sink - gmax);
+        float4 acc = make_float4(0, 0, 0, 0);
+
+        // Four split vectors at a time. Empty splits do not own initialized partial rows.
+        #pragma unroll 1
+        for (int first = 0; first < 16; first += 4) {
+            float4 partial[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int sp = first + i;
+                partial[i] = live & (1u << sp) ? __ldg(part_out + (h * 16 + sp) * 32 + lane) : make_float4(0, 0, 0, 0);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int sp = first + i;
+                const bool on = live & (1u << sp);
+                const float ls = __shfl_sync(0xFFFFFFFFu, l, sp), w = __shfl_sync(0xFFFFFFFFu, weight, sp);
+                gden = on ? __fmaf_rn(ls, w, gden) : gden;
+                const bool use = on && w > 0.0f;
+                acc.x = use ? __fmaf_rn(w, partial[i].x, acc.x) : acc.x;
+                acc.y = use ? __fmaf_rn(w, partial[i].y, acc.y) : acc.y;
+                acc.z = use ? __fmaf_rn(w, partial[i].z, acc.z) : acc.z;
+                acc.w = use ? __fmaf_rn(w, partial[i].w, acc.w) : acc.w;
+            }
+        }
+
+        const float inv = 1.0f / gden;
+        const float4 y = make_float4(acc.x * inv / (1.0f + expf(-gate.x)), acc.y * inv / (1.0f + expf(-gate.y)),
+                                     acc.z * inv / (1.0f + expf(-gate.z)), acc.w * inv / (1.0f + expf(-gate.w)));
+        if (o_unrot_out) o_unrot_out[idx] = y;
+
+        // Same seven H128 stages, the first two within each float4.
+        const float x0 = y.x * sign.x, x1 = y.y * sign.y, x2 = y.z * sign.z, x3 = y.w * sign.w;
+        const float a = x0 + x1, b = x0 - x1, c = x2 + x3, d = x2 - x3;
+        constexpr float r = 0.08838834764831845f;
+        reinterpret_cast<float4*>(mid)[col] = make_float4(
+            warp_fwht32(a + c, lane) * r, warp_fwht32(b + d, lane) * r,
+            warp_fwht32(a - c, lane) * r, warp_fwht32(b - d, lane) * r);
+    }
+    __syncthreads();
+    if (tid < 128) rotate_h8q3(mid, Q3, o_rot_out + tok * 3072);
 }
 #endif

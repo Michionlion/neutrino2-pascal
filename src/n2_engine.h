@@ -85,7 +85,8 @@ struct Neutrino2Engine {
     static constexpr int DENSE_NT = n2_launch::QTokens, KV4_NT = n2_launch::KV4Tokens, KV5_NT = n2_launch::KV5Tokens, O_NT = n2_launch::OTokens;
     static constexpr int F16_NT = 4;    // the same in the message gates and the router (N2_F16_NT)
     static constexpr int SMALL_T = 8;   // chunks up to this size use the small-batch kernels
-    static constexpr int OPROJ_T = BLACKWELL ? SMALL_T : POLARIS ? 7 : 4;
+    static constexpr int OPROJ_T = POLARIS ? 7 : SMALL_T;
+    static constexpr int I8_OPROJ_T = 4;    // INT8 has its own set of small output projections
     static constexpr bool FUSE_PROJECTIONS = POLARIS || BLACKWELL;
     static constexpr bool INT8_PROJECTIONS = !POLARIS && !BLACKWELL;    // only this build has the kernels for int8_passes
     static constexpr int STACK_SLOTS = 4;   // earlier states kept for the residual mix
@@ -136,12 +137,15 @@ struct Neutrino2Engine {
     CUfunction fn_gqa_splitk1 = nullptr;
     CUfunction fn_gqa_reduce = nullptr;
     CUfunction fn_gqa_reduce_h8q3 = nullptr;
+#ifdef N2_USE_PASCAL_REDUCER256
+    CUfunction fn_gqa_reduce_h8q3_256 = nullptr;
+#endif
     CUfunction fn_o_h8q3 = nullptr;
     CUfunction fn_eora_b_rotate = nullptr;
     CUfunction fn_oproj_sconv_resid = nullptr;
     CUfunction fn_oproj[OPROJ_T + 1] = {};
     struct {                                    // the projections in INT8, bound if any pass uses them
-        CUfunction quant = nullptr, qkv[2][SMALL_T + 1] = {}, oproj[OPROJ_T + 1] = {}, oproj_resid = nullptr;
+        CUfunction quant = nullptr, qkv[2][SMALL_T + 1] = {}, oproj[I8_OPROJ_T + 1] = {}, oproj_resid = nullptr;
         CUfunction q_batch = nullptr, kv_batch[2] = {}, o_batch = nullptr;
     } fn_i8;
     CUfunction fn_router_logits[2] = {};        // 1, 4 tokens per block
@@ -543,15 +547,22 @@ struct Neutrino2Engine {
         for (int i = 0; i < 2; ++i) {
             fn_eora_b[i]        = gpu.get_fn(i ? "n2_eora_b_t4" : "n2_eora_b_t1");
             fn_router_logits[i] = gpu.get_fn(i ? "n2_router_logits_t4" : "n2_router_logits_t1");
-            for (int t = 1; t <= SMALL_T; ++t)      // no kernel of its own for 7 tokens
-                fn_qkv[i][t] = gpu.get_fn(((i ? "n2_attn_qkv_nf5_t" : "n2_attn_qkv_nf4_t") + std::to_string(!n2_launch::SplitQKV && t == 7 ? 8 : t)).c_str());
+            for (int t = 1; t <= SMALL_T; ++t)      // Pascal shares the 8-token kernel at 7
+                fn_qkv[i][t] = gpu.get_fn(((i ? "n2_attn_qkv_nf5_t" : "n2_attn_qkv_nf4_t") + std::to_string(t > n2_launch::QSplitMax ? SMALL_T : t)).c_str());
         }
         for (int t = 1; t <= OPROJ_T; ++t) fn_oproj[t] = gpu.get_fn(("n2_oproj_t" + std::to_string(t)).c_str());
         fn_kv_qkv_prep_1tok   = gpu.get_fn("n2_kv_qkv_prep_1tok");
         if constexpr (POLARIS) fn_gqa_direct = gpu.get_fn("n2_gqa_q8_direct");
-        fn_gqa_splitk1        = gpu.get_fn("n2_gqa_splitk_stage1");
+        // The single-token specialization requires Q8 for every pass.
+        // Mixed sessions also launch Q4, so keep both generic entry points.
+        const bool q8_only = !POLARIS && !BLACKWELL && kv_mode == KV_Q8;
+        fn_gqa_splitk1        = gpu.get_fn(q8_only ? "n2_gqa_splitk_q8" : "n2_gqa_splitk_stage1");
         fn_gqa_reduce         = gpu.get_fn("n2_gqa_reduce");
         fn_gqa_reduce_h8q3    = gpu.get_fn("n2_gqa_reduce_h8q3");
+#ifdef N2_USE_PASCAL_REDUCER256
+        fn_gqa_reduce_h8q3_256 = gpu.info.cc_major == 6 && gpu.info.cc_minor == 1
+            ? gpu.get_fn("n2_gqa_reduce_h8q3_256") : nullptr;
+#endif
         fn_o_h8q3             = gpu.get_fn("n2_o_h8q3");
         if constexpr (FUSE_PROJECTIONS) fn_eora_b_rotate = gpu.get_fn("n2_eora_b_rotate");
         fn_oproj_sconv_resid  = gpu.get_fn("n2_oproj_sconv_resid_1tok");
@@ -619,7 +630,7 @@ struct Neutrino2Engine {
         fn_gqa_batch1_g8      = gpu.get_fn("n2_gqa_batch_stage1_g8");
         fn_gqa_batch1_g4      = gpu.get_fn("n2_gqa_batch_stage1_g4");
         fn_gqa_batch1_g2      = gpu.get_fn("n2_gqa_batch_stage1_g2");
-        fn_gqa_splitk1_tail   = gpu.get_fn("n2_gqa_splitk_stage1_tail");
+        fn_gqa_splitk1_tail   = gpu.get_fn(q8_only ? "n2_gqa_splitk_q8_tail" : "n2_gqa_splitk_stage1_tail");
         fn_copy_f32           = gpu.get_fn("n2_copy_f32");
     }
 
@@ -636,7 +647,7 @@ struct Neutrino2Engine {
                     fn_i8.qkv[nf5][t] = gpu.get_fn(("n2_i8_attn_qkv_" + nf + "_t" + std::to_string(t == 7 ? 8 : t)).c_str());
                 fn_i8.kv_batch[nf5] = gpu.get_fn(("n2_i8_attn_kv_batch_" + nf).c_str());
             }
-            for (int t = 1; t <= OPROJ_T; ++t) fn_i8.oproj[t] = gpu.get_fn(("n2_i8_oproj_t" + std::to_string(t)).c_str());
+            for (int t = 1; t <= I8_OPROJ_T; ++t) fn_i8.oproj[t] = gpu.get_fn(("n2_i8_oproj_t" + std::to_string(t)).c_str());
             fn_i8.oproj_resid = gpu.get_fn("n2_i8_oproj_sconv_resid_1tok");
             fn_i8.q_batch     = gpu.get_fn("n2_i8_attn_q_batch");
             fn_i8.o_batch     = gpu.get_fn("n2_i8_oproj_batch");
@@ -1190,7 +1201,8 @@ struct Neutrino2Engine {
         launch_b(bucket, fn_i8.quant, (uint32_t)(groups + 3) / 4, 1, 1, 128, 1, 1, args);
     }
     void project_dense_i8(bool output, int tokens, void** args) {
-        constexpr int nt = n2_launch::I8Tokens, tiles = 4 * n2_launch::I8Rows;
+        constexpr int nt = n2_launch::I8Tokens;
+        const int tiles = 4 * (output ? n2_launch::I8Rows : n2_launch::I8QRows);
         launch_b(output ? 7 : 4, output ? fn_i8.o_batch : fn_i8.q_batch, (uint32_t)(tokens + nt - 1) / nt,
                  ((output ? 72 : 204) + tiles - 1) / tiles, 1, 128, 1, 1, args);
     }
@@ -1467,7 +1479,7 @@ struct Neutrino2Engine {
                 if (int8_pass(p)) {
                     quantize(d_x_rot, n_attn_streams * (HIDDEN / 128), 4);
                     launch_b(4, fn_i8.qkv[L.kv_is_nf5][1], 272 / n2_launch::I8Rows, 1, 1, 32 * n2_launch::I8DecodeWarps, 1, 1, args);
-                } else launch_b(4, fn_qkv[L.kv_is_nf5][1], 272 / n2_launch::q_rows(1), 1, 1, 32 * n2_launch::QWarps, 1, 1, args);
+                } else launch_b(4, fn_qkv[L.kv_is_nf5][1], 272 / n2_launch::q_rows(1), 1, 1, 32 * n2_launch::q_warps(1), 1, 1, args);
             }
 
             // ---- Q/REL/SINK Prep + K/V Short-Conv + KV Cache Store (reads device d_pos!) ----
@@ -1722,6 +1734,16 @@ struct Neutrino2Engine {
         const int first_out = rows ? 0 : std::min(first_tap, compute_head ? T - 1 : T);
         const int first_state = snapshot.rows ? std::min(snapshot.rows, first_out) : first_out;
         const int last_e = small ? 0 : std::max(0, first_state - 3), last_q = std::max(0, last_e - 3);    // the last pass' first token in the experts, and in the attention
+#ifdef N2_USE_PASCAL_REDUCER256
+        // A text request may have an idle encoder and an empty HTTP album. In the
+        // normal draft layout the four tap buffers precede shared scratch, which
+        // the drafter borrows only after target attention has finished. Require
+        // a bounded prefill, excluding direct warm-up and borrowed chunks.
+        const bool reducer_text = draft_on
+            ? until >= pos_base + T && chunk_cap == 1024 && T <= chunk_cap &&
+              draft.batch == chunk_cap && draft.fused == C.shared && (!album || album->pictures.empty())
+            : !vision && !album;
+#endif
         const auto C0 = C;
         struct RestoreC { decltype(C)& c; const decltype(C)& saved; ~RestoreC() { c = saved; } } restore_c{ C, C0 };    // spec_ptrs() redirects some of C
         if (T > chunk_cap) { tail.lend(); C = wide; }
@@ -1875,11 +1897,11 @@ struct Neutrino2Engine {
                 if (small) {
                     void* a_s[] = { &qp, &qs, &ogp, &ogs, &rp, &rs, &kp, &ks, &vp, &vs, &C.x_rot, &ea, &eu,
                                     &C.q_raw, &C.og_raw, &C.rel_raw, &C.k_raw, &C.v_raw, &shared_qkv, &xs, &iT };
-                    const bool split = n2_launch::SplitQKV || T == 1;
+                    const bool split = i8 ? T == 1 : T <= n2_launch::QSplitMax;
                     if (i8) launch_b(4, fn_i8.qkv[L.kv_is_nf5][T], split ? 272 / n2_launch::I8Rows : 34, 1, 1,
                                      split ? 32 * n2_launch::I8DecodeWarps : 128, 1, 1, a_s);
                     else launch_b(4, fn_qkv[L.kv_is_nf5][T], split ? 272 / n2_launch::q_rows(T) : 34, 1, 1,
-                                  split ? 32 * n2_launch::QWarps : 128, 1, 1, a_s);
+                                  split ? 32 * n2_launch::q_warps(T) : 128, 1, 1, a_s);
                 } else {
                     CUdeviceptr x = at(C.x_rot, q0, xs), q = at(C.q_raw, q0, 3072), og = at(C.og_raw, q0, 3072), rel = at(C.rel_raw, q0, 384);
                     if (eu) eu = at(eu, q0, 32);
@@ -1979,8 +2001,20 @@ struct Neutrino2Engine {
                 }
                 CUdeviceptr osg = L.sg_o_in, q3 = L.Q_o_in, og = at(C.og_raw, o, 3072), rot = at(C.o_rot, o, 3072);
                 CUdeviceptr oun = L.has_eora ? C.o_unrot : 0;
-                void* a2[] = { &C.part_out, &C.part_m, &C.part_l, &C.sink, &og, &osg, &q3, &C.o_mid, &oun, &rot, &d_sync_cnt };
-                launch_b(6, fn_gqa_reduce_h8q3, 24, un, 1, 128, 1, 1, a2);
+                // One block per token needs enough rows in this attention batch, including at the end of a chunk.
+#ifdef N2_USE_PASCAL_REDUCER256
+                if (fn_gqa_reduce_h8q3_256 && packed && un == 128 && attn_batch == 128 && !last_pass &&
+                    kv_mode == KV_Q8 && kv.mode == KV_Q8 && !tail.on() && !W.offloaded_moe_layers &&
+                    !spec && !snapshot.rows && !rows && reducer_text && (!draft_on || (pos_base + o) % 16 == 0)) {
+                    // Partials, sink and optional adapter rows are local to this batch. og and rot already include o.
+                    void* a2[] = { &C.part_out, &C.part_m, &C.part_l, &C.sink, &og, &osg, &q3, &oun, &rot };
+                    launch_b(6, fn_gqa_reduce_h8q3_256, 1, un, 1, 256, 1, 1, a2);
+                } else
+#endif
+                {
+                    void* a2[] = { &C.part_out, &C.part_m, &C.part_l, &C.sink, &og, &osg, &q3, &C.o_mid, &oun, &rot, &d_sync_cnt };
+                    launch_b(6, fn_gqa_reduce_h8q3, 24, un, 1, 128, 1, 1, a2);
+                }
                 if (L.has_eora) eora_b(L.o_eora_B, C.o_unrot, at(C.eora_u, o, 32), 3072, 3072, un);
             }
             if (streamed) tail.after_attention(p / 6, pos_base);
@@ -2006,12 +2040,13 @@ struct Neutrino2Engine {
                 void* args[] = { &op, &os, &rot, &ea, &eu, &out, &nq };
                 if (i8) quantize(rot, nq * (3072 / 128), 7);
                 const CUfunction* project = i8 ? fn_i8.oproj : fn_oproj;
+                const int max_tokens = i8 ? I8_OPROJ_T : OPROJ_T;
                 const int blocks = 72 / (i8 ? n2_launch::I8Rows : n2_launch::ORows);
                 if (nq > small_t) {
                     if (i8) project_dense_i8(true, nq, args);
                     else project_dense(true, nq, args);
                 } else for (int t = 0, n; t < nq; t += n) {       // split at most once when the batch exceeds the largest kernel
-                    n = t ? nq - t : nq > OPROJ_T ? (nq + 1) / 2 : nq;
+                    n = t ? nq - t : nq > max_tokens ? (nq + 1) / 2 : nq;
                     launch_b(7, project[n], blocks, 1, 1, i8 ? 256 : 32 * n2_launch::o_warps(n), 1, 1, args);
                     rot += (uint64_t)n * 3072 * sizeof(float); out += (uint64_t)n * HB; if (eu) eu += (uint64_t)n * 32 * sizeof(float);
                 }
