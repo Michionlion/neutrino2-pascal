@@ -1560,7 +1560,7 @@ __device__ __forceinline__ float rel_dot16(const float4* __restrict__ rs_h, cons
 
 // A warp handles one head. Sum each half of the 64-key tile separately, just as in decode.
 __device__ __forceinline__ float gqa_softmax(float* p, int lane, int n, float& m, float& l,
-                                             const float* rel_states, const float* rel_proj_T, int head, int dist) {
+                                             const float* rel_states, const float* rel_proj_T, int head, int dist, bool chunk = false) {
     float a = lane < n ? p[lane] : -1e30f;
     float b = lane + 32 < n ? p[lane + 32] : -1e30f;
     // Bias covers only the nearest 1024 keys. Compute on the fly from 16-dim rel_states and L2-resident 64 KB rel_proj_T.
@@ -1570,9 +1570,16 @@ __device__ __forceinline__ float gqa_softmax(float* p, int lane, int n, float& m
         if (lane < n && (uint32_t)(dist - lane) < 1024) a += rel_dot16(rs_h, rp_T, dist - lane);
         if (lane + 32 < n && (uint32_t)(dist - lane - 32) < 1024) b += rel_dot16(rs_h, rp_T, dist - lane - 32);
     }
-    float wm = fmaxf(a, b);
-    #pragma unroll
-    for (int k = 16; k >= 1; k >>= 1) wm = fmaxf(wm, __shfl_xor_sync(0xFFFFFFFFu, wm, k));
+    auto maximum = [](float v) {
+        #pragma unroll
+        for (int k = 16; k >= 1; k >>= 1) v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, k));
+        return v;
+    };
+    // Match the FP16 chunk kernel's signed zero when a key has no bias,
+    // and combine the two half maxima in the same order.
+    if (chunk && dist - lane >= 1024) a += 0.0f;
+    if (chunk && dist - lane - 32 >= 1024) b += 0.0f;
+    const float wm = chunk ? fmaxf(maximum(a), maximum(b)) : maximum(fmaxf(a, b));
     const float tile_max = fmaxf(m, wm);
     const float rescale = l > 0.0f ? expf(m - tile_max) : 0.0f;
     const float e0 = lane < n ? expf(a - tile_max) : 0.0f;
@@ -1819,7 +1826,8 @@ extern "C" __global__ void __launch_bounds__(128) n2_gqa_verify_q8(
 #endif
 
 // TAIL: positions from vram_rows on are read from the k_tail/v_tail arrays (also indexed by position).
-template <bool TAIL, bool STAGE_Q8 = false>
+// STAGED: FP16 chunks keep their newest rows at t - vram_rows.
+template <bool TAIL, bool STAGE_Q8 = false, bool STAGED = false>
 __device__ __forceinline__ void gqa_splitk_stage1(
     const float* __restrict__ q_ready,      // [24, 128]
     const void* __restrict__ k_cache,       // [cap, 8, 128] (fp16/int8) or [cap, 8, 64] (q4)
@@ -1952,8 +1960,9 @@ __device__ __forceinline__ void gqa_splitk_stage1(
             const int d = lane & 7;
             for (int i = tid >> 3; i < tile_n; i += 16) {
                 const int t = t0 + i;
-                const int slot = window > 0 ? t & (kv_cap - 1) : t;
-                const void* kc = TAIL && t >= vram_rows ? k_tail : k_cache;
+                const bool staged = STAGED && t >= vram_rows;
+                const int slot = staged ? t - vram_rows : window > 0 ? t & (kv_cap - 1) : t;
+                const void* kc = (TAIL || STAGED) && t >= vram_rows ? k_tail : k_cache;
                 const uint2* kp = reinterpret_cast<const uint2*>(kc) + ((size_t)slot * 8 + kh) * 32;
                 float partial[4][3];
                 #pragma unroll
@@ -2076,7 +2085,7 @@ __device__ __forceinline__ void gqa_splitk_stage1(
         __syncthreads();
 
         if (wid < 3) {
-            const float rescale = gqa_softmax(s_p[wid], lane, tile_n, r_max, r_den, rel_states, rel_proj_T, kh * 3 + wid, pos - t0);
+            const float rescale = gqa_softmax(s_p[wid], lane, tile_n, r_max, r_den, rel_states, rel_proj_T, kh * 3 + wid, pos - t0, STAGED);
             if (lane == 0) s_rs[wid] = rescale;
         }
         __syncthreads();
@@ -2091,9 +2100,11 @@ __device__ __forceinline__ void gqa_splitk_stage1(
 #endif
             for (int i = 0; i < tile_n; ++i) {
                 int t = t0 + i;
-                int slot = (window > 0) ? (t & (kv_cap - 1)) : t;
-                size_t row = (size_t)slot * 8 + kh;
-                float vv = h2f(__ldg(vbase + row * 128 + tid));
+                const bool staged = STAGED && t >= vram_rows;
+                const int slot = staged ? t - vram_rows : (window > 0) ? (t & (kv_cap - 1)) : t;
+                const size_t row = (size_t)slot * 8 + kh;
+                const uint16_t* v = staged ? reinterpret_cast<const uint16_t*>(v_tail) : vbase;
+                float vv = h2f(__ldg(v + row * 128 + tid));
                 r_out[0] = __fmaf_rn(s_p[0][i], vv, r_out[0]);
                 r_out[1] = __fmaf_rn(s_p[1][i], vv, r_out[1]);
                 r_out[2] = __fmaf_rn(s_p[2][i], vv, r_out[2]);
@@ -4869,6 +4880,118 @@ __device__ __forceinline__ float kv_load_v(const void* __restrict__ vc, const fl
     return (float)(q - 8) * sc8_load(vsc, row, tid >> 5);
 }
 
+#ifdef __HIP__
+// Two adjacent FP16 queries share a strip of keys and values. A moving
+// window shifts the second query by one row. Use the single-query kernel
+// for partial splits, the start of a wrap or a cache/staging boundary.
+__device__ __forceinline__ bool gqa_fp16_pair(
+    const float* q, const void* kc, const void* vc, const void* ks, const void* vs,
+    const float* rel, const float* proj, float* out, float* mx, float* den,
+    int base, int window, int cap
+) {
+    const int tok = blockIdx.z & ~1, kh = blockIdx.x, sp = blockIdx.y;
+    const int pos = base + tok;
+    const bool shift = window && pos + 1 >= window;
+    const int len = window ? 64 : max(64, pos / 16 + 1);
+    const int first = (shift ? pos + 1 - window : 0) + sp * len;
+    const int end = first + len + shift;
+    const bool staged = first >= base;
+    const int slot = staged ? first - base : window ? first & (cap - 1) : first;
+    if (tok + 1 >= gridDim.z || (!window && (pos + 1) / 16 >= len) || first + len > pos + 1 ||
+        (!staged && (end > base || slot + len + shift > cap))) return false;
+    if (blockIdx.z != tok) return true;  // the even block owns both outputs
+
+    const int tid = threadIdx.x, wid = tid / 32, lane = tid % 32;
+    auto head = [&](int h) { return (tok + h / 3) * 24 + kh * 3 + h % 3; };
+    auto strip = [&](const void* p) {
+        const auto* row = static_cast<const uint16_t*>(p) + (slot * 8 + kh) * 128;
+        return __builtin_amdgcn_make_buffer_rsrc((void*)row, 0, (len + shift - 1) * 2048 + 256, 0x00027000);
+    };
+    const auto k = strip(staged ? ks : kc), v = strip(staged ? vs : vc);
+    __shared__ float4 sq[6][32];
+    __shared__ float p[6][65], m[6], l[6], scale[6];
+    if (tid < 6) { m[tid] = -1e30f; l[tid] = 0.0f; }
+    for (int h = wid; h < 6; h += 4)
+        sq[h][lane] = __ldg(reinterpret_cast<const float4*>(q) + head(h) * 32 + lane);
+    __syncthreads();
+
+    float acc[6] = {};
+    for (int off = 0; off < len; off += 64) {
+        const int n = min(64, len - off), rows = n + shift;
+        // A group of 16 lanes folds the first warp reduction locally.
+        // Issue four rows of keys before consuming the first one.
+        const int d = tid % 16;
+        #pragma unroll 1
+        for (int batch = 0; batch < rows; batch += 32) {
+            const int first_row = batch + tid / 16;
+            uint2 keys[4][2];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int row = min(first_row + i * 8, rows - 1);
+                #pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    keys[i][j] = __builtin_bit_cast(uint2, __builtin_amdgcn_raw_buffer_load_b64(
+                        k, row * 2048 + (d + 16 * j) * 8, off * 2048, 0));
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (first_row + i * 8 >= rows) break;
+                float s[2][6];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint2 w = keys[i][j];
+                    const float x = h2f(w.x & 0xffffu), y = h2f(w.x >> 16);
+                    const float z = h2f(w.y & 0xffffu), a = h2f(w.y >> 16);
+                    #pragma unroll
+                    for (int h = 0; h < 6; ++h) {
+                        const float4 u = sq[h][d + 16 * j];
+                        s[j][h] = __fmaf_rn(x, u.x, __fmaf_rn(y, u.y, __fmaf_rn(z, u.z, a * u.w)));
+                    }
+                }
+                #pragma unroll
+                for (int h = 0; h < 6; ++h) {
+                    const float a = gqa_add_down<8>(s[0][h] + s[1][h]);
+                    const float dot = gqa_add_down<1>(gqa_add_down<2>(gqa_add_down<4>(a)));
+                    if (d == 0) p[h][first_row + i * 8] = dot * 0.08838834764831845f;
+                }
+            }
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (int h = wid; h < 6; h += 4) {
+            const int j = shift && h >= 3;
+            float hi = m[h], sum = l[h];
+            const float r = gqa_softmax(p[h] + j, lane, n, hi, sum, rel, proj, head(h),
+                                        pos + h / 3 - first - off - j, true);
+            if (!lane) { m[h] = hi; l[h] = sum; scale[h] = r; }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < 6; ++h) acc[h] *= scale[h];
+        auto value = [&](int i) { return h2f(__builtin_amdgcn_raw_buffer_load_b16(v, tid * 2, (off + i) * 2048, 0)); };
+        float prev = shift ? value(0) : 0.0f;
+        #pragma unroll 8
+        for (int i = 0; i < n; ++i) {
+            const float next = value(i + shift);
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                acc[h] = __fmaf_rn(p[h][i], shift ? prev : next, acc[h]);
+                acc[h + 3] = __fmaf_rn(p[h + 3][i + shift], next, acc[h + 3]);
+            }
+            prev = next;
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int h = 0; h < 6; ++h) {
+        const int r = head(h) * 16 + sp;
+        if (!tid) { mx[r] = m[h]; den[r] = l[h]; }
+        out[r * 128 + tid] = acc[h];
+    }
+    return true;
+}
+#endif
+
 // Chunk attention, stage 1: same math as n2_gqa_splitk_stage1 for each query token of the chunk.
 // Keys at t >= pos_base come from the chunk staging buffer, earlier ones from the cache.
 // Grid: (8 KV heads, 16 splits, T), Block: (128, 1, 1).
@@ -4888,6 +5011,19 @@ extern "C" __global__ void n2_gqa_chunk_stage1(
     int kv_cap,
     int kv_mode
 ) {
+#ifdef __HIP__
+    if (!kv_mode) {
+        if ((!window || window == 1024) &&
+            gqa_fp16_pair(q_ready, k_cache, v_cache, k_stage, v_stage, rel_states, rel_proj_T,
+                          part_out, part_m, part_l, pos_base, window, kv_cap)) return;
+        const int tok = blockIdx.z, pos = pos_base + tok;
+        gqa_splitk_stage1<false, false, true>(
+            q_ready + tok * 3072, k_cache, v_cache, nullptr, nullptr, rel_states + tok * 384,
+            rel_proj_T, part_out + tok * (384 * 128), part_m + tok * 384, part_l + tok * 384,
+            &pos, window, kv_cap, 0, k_stage, v_stage, nullptr, nullptr, pos_base);
+        return;
+    }
+#endif
     const int kh = blockIdx.x;
     const int sp = blockIdx.y;
     const int tok = blockIdx.z;

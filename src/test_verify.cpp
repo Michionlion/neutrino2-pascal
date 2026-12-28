@@ -56,6 +56,151 @@ static void check_short_decode(Neutrino2Engine& e, bool strict) {
     printf("PASS decode from position zero and around position %d\n", edge);
 }
 
+// Scores are constant or separated by 1024, so each probability is exactly zero or one.
+// Negative keys with zero queries exercise signed zero beyond the bias
+// range. The other queries distinguish heads and the dot reduction order.
+static void check_attention_splits(Neutrino2Engine& e) {
+    constexpr int T = 67, rows = 1152, scores = T * 24 * 16;
+    auto& c = e.C;
+    auto& cu = e.gpu.cu;
+    auto stream = e.gpu.stream;
+    CUdeviceptr k = c.start, v = k + rows * 2048, proj = v + rows * 2048, none = 0;
+    if (e.attn_tokens(c.cap) < T || proj + 1024 * 16 * 4 > c.shared) throw std::runtime_error("attention scratch");
+    auto fill = [&](CUdeviceptr p, int b, size_t n) { cu.check(cu.cuMemsetD8Async(p, b, n, stream), "attention fill"); };
+    fill(k, 0xbc, rows * 2048);
+    // Distinguish staged keys even in a moving window. For base 991 the
+    // final split of token 65 starts at staged row 2. Everything before
+    // it has the cached key in dimension 33, even across the boundary.
+    std::vector<uint16_t> keys(T * 1024, 0xbcbc);
+    for (int r = 0; r < T; ++r) for (int h = 0; h < 8; ++h) {
+        const int i = r * 1024 + h * 128;
+        keys[i + 34] = 0xbc00 + h * 128;
+        if (r >= 2) keys[i + 33] = keys[i + 34];
+    }
+    cu.check(cu.cuMemcpyHtoDAsync_v2(c.k_stage, keys.data(), T * 2048, stream), "staged keys");
+    std::vector<float> q(T * 3072), rel(T * 384), rp(1024 * 16);
+    for (int h = 0; h < T * 24; ++h) {
+        if (h % 48 == 0) continue;
+        // The small tag on lane 8 survives only if lanes 0 and 16 cancel first.
+        q[h * 128] = 1.f;
+        q[h * 128 + 64] = -1.f;
+    }
+    // In a full window split s sees distances 64*(15-s) through 64*(16-s)-1.
+    for (int dist = 0; dist < 1024; ++dist) {
+        rp[16 * dist] = float(1 + dist / 64);
+        rp[16 * dist + 1] = 1.f;
+    }
+    auto set = [&](CUdeviceptr dst, const std::vector<float>& src, bool active) {
+        if (active) cu.check(cu.cuMemcpyHtoDAsync_v2(dst, src.data(), src.size() * 4, stream), "attention inputs");
+        else fill(dst, 0, src.size() * 4);
+    };
+    set(proj, rp, true);
+    // Avoid a 1024-row period that would hide a missing ring wrap.
+    std::vector<uint16_t> values((rows + T) * 1024);
+    for (int r = 0; r < rows + T; ++r) for (int j = 0; j < 1024; ++j)
+        values[r * 1024 + j] = 0x3c00 + ((r * 73 + j + (r >> 10)) & 1023);  // half(1 + fraction/1024)
+    // The three nonzero staged values sum to 2^-14 in order, zero in reverse.
+    for (int r = 0; r < T; ++r) for (int h = 0; h < 8; ++h)
+        values[(rows + r) * 1024 + h * 128] = r == 2 ? 0x7bff : r == 3 ? 0xfbff : r == 4 ? 0x0400 : 0;
+    cu.check(cu.cuMemcpyHtoDAsync_v2(v, values.data(), rows * 2048, stream), "cached values");
+    cu.check(cu.cuMemcpyHtoDAsync_v2(c.v_stage, values.data() + rows * 1024, T * 2048, stream), "staged values");
+    std::vector<float> m(scores), l(scores), out(scores * 128);
+    for (int win : {0, 1024}) for (int base : {0, 991, 1087}) {
+        int cap = win ? win : rows, mode = KV_FP16;
+        const bool bias = win && base >= win;
+        const bool shifted = win && base == 991;
+        // Poison the unused rows beyond the ring. Even zero queries must not read them.
+        if (win) fill(k + win * 2048, 0xff, (rows - win) * 2048);
+        // Head 1 crosses distance 1024 inside split 0. Its larger second-tile
+        // maximum must discard the entire first tile and retain the dot.
+        auto edge = [&](int h) { return !win && base == 1087 && h % 24 == 1; };
+        for (int h = 0; h < T * 24; ++h) {
+            const int d = !base ? 34 : shifted && h / 24 == 65 ? 33 : 32;
+            std::fill_n(q.data() + h * 128 + 32, 3, 0.f);
+            if (h % 48) q[h * 128 + d] = edge(h) ? 8.f : h * 0x1p-36f;
+            rel[h * 16] = bias ? float(h + 1) : 0.f;
+            rel[h * 16 + 1] = edge(h) ? 1024.f : 0.f;
+        }
+        set(c.q_ready, q, !bias);
+        set(c.rel_bias, rel, true);
+        void* args[] = { &c.q_ready, &k, &v, &none, &none, &c.k_stage, &c.v_stage, &none, &none,
+                         &c.rel_bias, &proj, &c.part_out, &c.part_m, &c.part_l, &base, &win, &cap, &mode };
+        auto transfer = [&](CUdeviceptr p, std::vector<float>& data) {
+            cu.check(cu.cuMemcpyDtoHAsync_v2(data.data(), p, data.size() * 4, stream), "attention result");
+        };
+        fill(c.part_m, 0xff, m.size() * 4);
+        fill(c.part_l, 0xff, l.size() * 4);
+        fill(c.part_out, 0xff, out.size() * 4);
+        e.launch_b(6, e.fn_gqa_chunk1, 8, 16, T, 128, 1, 1, args);
+        transfer(c.part_m, m);
+        transfer(c.part_l, l);
+        transfer(c.part_out, out);
+        e.gpu.wait(stream, "FP16 splits");
+        for (int i = 0; i < scores; ++i) {
+            const int end = base + i / 384 + 1, n = win ? std::min(end, win) : end;
+            const int width = std::max(64, (n + 15) / 16), lo = end - n + i % 16 * width;
+            const int hi = std::min(end, lo + width);
+            // The half key 0xbcbc is exactly -1.18359375.
+            const int h = i / 16;
+            const bool staged = !base || (shifted && h / 24 == 65 && i % 16 == 15);
+            const float key = staged ? -1.f - (h / 3 % 8) * 0.125f : -1.18359375f;
+            const float dot = key * (edge(h) ? 8.f : h % 48 ? h * 0x1p-36f : 0.f) * 0.08838834764831845f;
+            const bool nearer = edge(h) && hi > end - 1024;
+            const int start = nearer ? std::max(lo, end - 1024) : lo;
+            const float score = bias ? float(h + 1) * (16 - i % 16) : dot + (nearer ? 1024.f : 0.f);
+            const float expected = lo < hi ? score : -1e30f;
+            if (m[i] != expected || (expected == 0.f && std::signbit(m[i])) || l[i] != std::max(0, hi - start))
+                throw std::runtime_error("wrong FP16 split maximum or length");
+            for (int d : {0, 31, 32, 64, 127}) {
+                float sum = 0;
+                for (int t = start; t < hi; ++t) {
+                    const int r = t >= base ? rows + t - base : t % cap;
+                    if (!d && t >= base)
+                        sum += t == base + 2 ? 65504.f : t == base + 3 ? -65504.f : t == base + 4 ? 0x1p-14f : 0.f;
+                    else sum += (values[r * 1024 + (h / 3 % 8) * 128 + d] - 0x3800) / 1024.f;
+                }
+                if (lo < hi && out[i * 128 + d] != sum) throw std::runtime_error("wrong FP16 split rows");
+            }
+        }
+    }
+    printf("PASS FP16 split maxima, counts and values across staging and wrap boundaries\n");
+    // The engine normally dispatches packed attention elsewhere. Direct
+    // launches must still read Q8 and Q4 bytes even on a pairable split.
+    fill(c.rel_bias, 0, 2 * 384 * 4);
+    std::fill(q.begin(), q.end(), 0.f);
+    for (int h = 0; h < 48; ++h) q[h * 128] = 127.f;
+    set(c.q_ready, q, true);
+    for (int mode : {KV_Q8, KV_Q4}) {
+        int base = 64, win = 0, cap = rows;
+        const bool q8 = mode == KV_Q8;
+        // Unit keys and values. Q4 code 160 represents a unit scale.
+        fill(k, q8 ? 1 : 0x99, base * 2048);
+        fill(v, q8 ? 1 : 0x99, base * 2048);
+        auto sc = c.k_stage_sc;
+        cu.check(cu.cuMemsetD32Async(sc, q8 ? 0x3f800000u : 0xa0a0a0a0u, base * 8, stream), "unit scales");
+        // Two staged rows use a scale of two (Q4 code 176), keys of four and values of six.
+        fill(c.k_stage, q8 ? 2 : 0xaa, 2 * 1024);
+        fill(c.v_stage, q8 ? 3 : 0xbb, 2 * 1024);
+        auto ss = c.v_stage_sc;
+        cu.check(cu.cuMemsetD32Async(ss, q8 ? 0x40000000u : 0xb0b0b0b0u, 16, stream), "staged scales");
+        void* args[] = { &c.q_ready, &k, &v, &sc, &sc, &c.k_stage, &c.v_stage, &ss, &ss,
+                         &c.rel_bias, &proj, &c.part_out, &c.part_m, &c.part_l, &base, &win, &cap, &mode };
+        fill(c.part_m, 0xff, 2 * 384 * 4);
+        fill(c.part_out, 0xff, 2 * 384 * 128 * 4);
+        e.launch_b(6, e.fn_gqa_chunk1, 8, 16, 2, 128, 1, 1, args);
+        cu.check(cu.cuMemcpyDtoHAsync_v2(out.data(), c.part_out, 2 * 384 * 128 * 4, stream), "direct split");
+        cu.check(cu.cuMemcpyDtoHAsync_v2(m.data(), c.part_m, 2 * 384 * 4, stream), "direct maximum");
+        e.gpu.wait(stream, "packed splits");
+        for (int i = 0; i < 48; ++i) {
+            const int r = i * 16;
+            if (out[r * 128] != 64.f || m[r] != 127.f * 0.08838834764831845f ||
+                out[(r + 1) * 128] != 6.f * (1 + i / 24) || m[r + 1] != 508.f * 0.08838834764831845f)
+                throw std::runtime_error("wrong packed split values");
+        }
+    }
+    puts("PASS direct Q8 and Q4 chunk launches");
+}
+
 // The final four activations of the last token must split the entire chunk,
 // even when its other waves have no outliers. Use the loaded expert codebook.
 static void check_moe_split(Neutrino2Engine& e) {
@@ -437,6 +582,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error("requested K/V spill boundary unavailable");
         if (e.int8_count()) printf("[int8] attention projections in the last %d of %d passes\n", e.int8_count(), e.NUM_PASSES);
         if constexpr (POLARIS) check_moe_split(e);
+        if constexpr (POLARIS) check_attention_splits(e);
         if constexpr (POLARIS) for (int t : {PAIRED_TOKENS, 65, 31}) check_grouped_experts(e, t);
         if constexpr (BLACKWELL) check_grouped_experts(e, 8);
         e.load_drafter(args.drafter);
