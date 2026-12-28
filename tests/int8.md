@@ -23,7 +23,7 @@ An earlier standalone implementation scored 649, 659 and 657 correct answers out
 
 ## Without a GPU
 
-`src/test_int8.cpp` runs the engine on a stand-in for the driver. It checks the accepted values, the launches of every chunk width, drafted batch and graph at 0, 1, 2, 24, 47 and 48 passes, and which saved states each setting loads. `python3 -m unittest tests.test_chunk_rows tests.test_quality` covers `test_quality --chunk` with INT8 passes.
+`src/test_int8.cpp` runs the engine on a stand-in for the driver. It checks the accepted values, launches for representative chunk widths, all draft batch widths and graph replay at 0, 1, 2, 24, 47 and 48 passes, and which saved states each setting loads. `python3 -m unittest tests.test_chunk_rows tests.test_quality` covers `test_quality --chunk` with INT8 passes.
 
 ```sh
 python3 tools/build.py --target pascal --src src/test_int8.cpp --out build/test_int8 && build/test_int8

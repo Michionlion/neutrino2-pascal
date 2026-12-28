@@ -233,6 +233,31 @@ __device__ __forceinline__ void f16_mul(const uint4* p, const float4 (*s_x)[64],
     }
 }
 
+#ifdef __HIP__
+// Fold the output index into the lane in the same 16,8,4,2,1 order
+// as warp_sum. Each of the 32 lanes ends with one row of one token.
+template<int R, int NT>
+__device__ __forceinline__ float f16_reduce(float (&acc)[R][NT], int lane) {
+    static_assert(R * NT == 32);
+    float v[32];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t)
+        #pragma unroll
+        for (int r = 0; r < R; ++r) v[t * R + r] = acc[r][t];
+    #pragma unroll
+    for (int bit = 16; bit; bit >>= 1) {
+        const bool high = (lane & bit) != 0;
+        #pragma unroll
+        for (int i = 0; i < bit; ++i) {
+            const float a = v[i], b = v[i + bit];
+            const float other = __shfl_xor_sync(0xffffffffu, high ? a : b, bit);
+            v[i] = (high ? other : a) + (high ? b : other);
+        }
+    }
+    return v[0];
+}
+#endif
+
 __device__ __forceinline__ uint32_t fshl32(uint32_t hi, uint32_t lo, int shift) {
     return (hi << shift) | (lo >> (32 - shift));
 }
@@ -732,6 +757,11 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(256, 2) n2_msg_gate_down_batch(
         f16_load(w + 2304 + c, 4608, lane, p);
         f16_mul(p, s_x[1], lane, acc);
     }
+#ifdef __HIP__
+    const int r = lane % R, t = lane / R;
+    const float sum = f16_reduce(acc, lane);
+    if (t < nt) g_out[((size_t)(tok0 + t) * gridDim.z + g) * 64 + wid * R + r] = sum;
+#else
     #pragma unroll
     for (int r = 0; r < R; ++r)
         #pragma unroll
@@ -739,6 +769,7 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(256, 2) n2_msg_gate_down_batch(
             const float sum = warp_sum(acc[r][t]);
             if (lane == 0 && t < nt) g_out[((size_t)(tok0 + t) * gridDim.z + g) * 64 + wid * R + r] = sum;
         }
+#endif
 }
 
 // Stage B, same arithmetic as msg_gate_apply, 8 tokens per block. Grid: (18, ceil(n_tok / 8), n_gates), Block: (128, 1, 1)
@@ -2509,6 +2540,15 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(256, 2) n2_router_logits_batch(
         __syncthreads();
         f16_mul(p, s_x, lane, acc);
     }
+#ifdef __HIP__
+    const int r = lane % R, t = lane / R;
+    const float logit = f16_reduce(acc, lane);
+    if (t < nt) {
+        const float sc = 1.0f / (1.0f + expf(-logit));
+        scores_out[(size_t)(tok0 + t) * 128 + e0 + r] = sc;
+        biased_out[(size_t)(tok0 + t) * 128 + e0 + r] = sc + router_bias[e0 + r];
+    }
+#else
     #pragma unroll
     for (int r = 0; r < R; ++r)
         #pragma unroll
@@ -2520,6 +2560,7 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(256, 2) n2_router_logits_batch(
                 biased_out[(size_t)(tok0 + t) * 128 + e0 + r] = sc + router_bias[e0 + r];
             }
         }
+#endif
 }
 
 // Each lane owns four experts. Pick by biased score, break ties by lower
@@ -2801,6 +2842,7 @@ extern "C" __global__ void n2_router_select_top8(
 #ifdef __HIP__
 // Polaris V_PERM uses one byte per selector and reads bytes 0..3 from its second source.
 constexpr int TRELLIS_SEL_BITS = 8;
+constexpr unsigned TRELLIS_NORM_UNIT = 512;
 template <int P, int N> __device__ __forceinline__ uint32_t bfe32(uint32_t x) {
     return (x >> P) & ((1u << N) - 1);
 }
@@ -2858,13 +2900,26 @@ __device__ __forceinline__ uint32_t trellis_selector(int i) {       // i = 4 sig
     return s;
 }
 // Call from N threads. Pascal folds one bit of the final XOR into the order of the codebook.
+#ifdef __HIP__
+template <int N, bool NORMS = false>
+#else
 template <int N>
+#endif
 __device__ __forceinline__ void stage_trellis_lut(uint32_t* s_lut, const uint32_t* __restrict__ codebook) {
     const int tid = threadIdx.x;
 #ifdef __HIP__
     static_assert(1024 % N == 0 && N >= 64);
     #pragma unroll
-    for (int i = 0; i < 1024; i += N) s_lut[tid + i] = __ldg(codebook + (tid + i)) ^ 0x80808080u;
+    for (int i = 0; i < 1024; i += N) {
+        const uint32_t w = __ldg(codebook + (tid + i));
+        s_lut[tid + i] = w ^ 0x80808080u;
+        // Rotation and sign changes preserve this squared norm. Round up
+        // so the sum of two entries bounds the total in the packer's units.
+        if constexpr (NORMS) {
+            const unsigned norm = __dp4a(w, w, 0);
+            s_lut[N2_TRELLIS_LUT + tid + i] = (norm + TRELLIS_NORM_UNIT - 1) / TRELLIS_NORM_UNIT;
+        }
+    }
     // Duplicate each selector so one byte offset supplies both the final XOR and the selector load.
     #pragma unroll
     for (int i = tid; i < 128; i += N) s_lut[1024 + i] = trellis_selector(i >> 1);
@@ -2933,6 +2988,22 @@ __device__ __forceinline__ uint32_t trellis_decode(uint32_t h, const uint32_t* _
 #endif
 }
 
+#ifdef __HIP__
+// A wave reads two sub-blocks. They are consecutive for streamed decode,
+// and NSUB sub-blocks apart in grouped projections.
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t trellis_buffer(
+    const uint8_t* p, unsigned bytes, unsigned& origin
+) {
+    const uint64_t ptr = (uint64_t)p;
+    const uint32_t lo = __builtin_amdgcn_readfirstlane((uint32_t)ptr);
+    const uint32_t hi = __builtin_amdgcn_readfirstlane((uint32_t)(ptr >> 32));
+    const uint64_t base = ((uint64_t)hi << 32) | lo;
+    const auto buffer = __builtin_amdgcn_make_buffer_rsrc((void*)base, 0, bytes, 0x00027000);
+    origin = (uint32_t)ptr - lo;
+    return buffer;
+}
+#endif
+
 // Reads the states of one lane's sub-block of 576 weights: 9 chunks of 16 states. A state is 16 bits of a bit stream (first bit = highest
 // bit of the first word) and ends RATE bits after the one before; the first ones begin in the last word of the sub-block. A chunk has
 // RATE * 16 bits per lane: 32-bit words, then 16 bits if RATE is odd, each word stored for all 32 lanes (the first 2 or 4 as a vector).
@@ -2980,12 +3051,7 @@ struct TrellisReader {
         : ch(chunk), lane(lane_) {
 #ifdef __HIP__
         if constexpr (STREAM) {
-            const uint64_t ptr = (uint64_t)chunk;
-            const uint32_t lo = __builtin_amdgcn_readfirstlane((uint32_t)ptr);
-            const uint32_t hi = __builtin_amdgcn_readfirstlane((uint32_t)(ptr >> 32));
-            const uint64_t base = ((uint64_t)hi << 32) | lo;
-            data = __builtin_amdgcn_make_buffer_rsrc((void*)base, 0, 2 * 576 * RATE, 0x00027000);  // gfx803 raw buffer
-            origin = (uint32_t)ptr - lo;
+            data = trellis_buffer(chunk, 2 * 576 * RATE, origin);
             step = 8 * 64 * RATE;
         }
 #endif
@@ -3003,6 +3069,14 @@ struct TrellisReader {
         load(ahead, false);
     }
 #ifdef __HIP__
+    // Grouped projections keep the buffer descriptor outside the rate
+    // switch. Only the current chunk's vector width depends on RATE.
+    __device__ __forceinline__ TrellisReader(__amdgpu_buffer_rsrc_t buffer, unsigned off, unsigned kbytes,
+                                              int lane_, uint32_t carry)
+        : ch(nullptr), lane(lane_), w0(carry), x0(carry ^ (carry >> 8)), p0(carry >> 8),
+          data(buffer), origin(off), step(kbytes) {
+        load(ahead, false);
+    }
     // For fused decode, keep a compact window until each pair of LDS reads.
     __device__ __forceinline__ static uint2 indices(const uint32_t* h, int j) {
         if constexpr (!FUSED) return trellis_indices(h[j]);
@@ -3039,8 +3113,10 @@ struct TrellisReader {
 #ifdef __HIP__
         if constexpr (STREAM) {
             // Keep a uniform loop, reusing the last valid address on the final iteration.
-            step = min(k + 1, 8) * 64 * RATE;
-            load(ahead, false);
+            if (prefetch) {
+                step = min(k + 1, 8) * 64 * RATE;
+                load(ahead, false);
+            }
         } else
 #endif
         if (prefetch && k < 8) { ch += 64 * RATE; load(ahead, false); }
@@ -4282,12 +4358,12 @@ __device__ __forceinline__ float sconv_hist(const float* __restrict__ x, size_t 
 }
 
 // The batch kernel would quantize each query in all 16 splits. Pack it here once: q_ready gets [24, 128] bytes and
-// [24] float scales per token. Eight heads share each rel_proj_T load.
+// [24] float scales per token. Each projection load feeds a group of heads.
 #define N2_Q_PACK (24 * 32 + 24)       // words per token (engine: Q_PACK)
 __device__ __forceinline__ void prep_prompt_queries(
     const float* q_raw, const float* rel_raw, const float* xn, const float* q_scale, const float* rel_scale,
     const float* rel_proj_T, const float* sink_w, float* q_ready, float* rel_bias_out, float* sink_out,
-    float qk_clip, float rel_clip, float log_scale, float eps, int tok, int block
+    float qk_clip, float rel_clip, float log_scale, float eps, int tok, int block, int pos
 ) {
     constexpr int NH = 8;
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
@@ -4314,7 +4390,7 @@ __device__ __forceinline__ void prep_prompt_queries(
     rel[tid / 16][tid % 16] = rv * rf;
     __syncthreads();
 
-#if !defined(__HIP__) && !defined(N2_BLACKWELL) && __CUDA_ARCH__ == 610
+#if defined(__HIP__) || (!defined(N2_BLACKWELL) && __CUDA_ARCH__ == 610)
     // Evaluate all eight prompt-head factors together, then broadcast by lane.
     // Preserve the original order and both FP32 products before rounding.
     {
@@ -4346,32 +4422,39 @@ __device__ __forceinline__ void prep_prompt_queries(
         if (tid == 0) pack[24 * 32 + h0 + i] = am > 1e-12f ? am * (1.0f / 127.0f) : 1.0f;
     }
 #endif
+    // On Polaris a query can only use distances 0..pos. Round up to a wave of
+    // adjacent pairs and keep just two heads live to limit register pressure.
+    constexpr int heads = POLARIS ? 2 : NH;
+    const int pairs = POLARIS ? min(512, (pos / 128 + 1) * 64) : 512;
     #pragma unroll 1
-    for (int col = tid; col < 512; col += 128) {
+    for (int col = tid; col < pairs; col += 128) {
         // On Blackwell, consecutive lanes read consecutive rows in each half of the table.
         const int ca = BLACKWELL ? col : 2 * col;
         const int cb = BLACKWELL ? col + 512 : 2 * col + 1;
-        float2 acc[NH] = {};
-        #pragma unroll
-        for (int k = 0; k < 16; k += 4) {       // rel_proj_T: [1024, 16]
-            const float4 a = __ldg(reinterpret_cast<const float4*>(rel_proj_T) + ca * 4 + k / 4);
-            const float4 b = __ldg(reinterpret_cast<const float4*>(rel_proj_T) + cb * 4 + k / 4);
-            const float x[4] = { a.x, a.y, a.z, a.w }, y[4] = { b.x, b.y, b.z, b.w };
+        #pragma unroll 1
+        for (int first = 0; first < NH; first += heads) {
+            float2 acc[heads] = {};
             #pragma unroll
-            for (int j = 0; j < 4; ++j)
+            for (int k = 0; k < 16; k += 4) {       // rel_proj_T: [1024, 16]
+                const float4 a = __ldg(reinterpret_cast<const float4*>(rel_proj_T) + ca * 4 + k / 4);
+                const float4 b = __ldg(reinterpret_cast<const float4*>(rel_proj_T) + cb * 4 + k / 4);
+                const float x[4] = { a.x, a.y, a.z, a.w }, y[4] = { b.x, b.y, b.z, b.w };
                 #pragma unroll
-                for (int i = 0; i < NH; ++i) {
-                    acc[i].x = __fmaf_rn(rel[i][k + j], x[j], acc[i].x);
-                    acc[i].y = __fmaf_rn(rel[i][k + j], y[j], acc[i].y);
+                for (int j = 0; j < 4; ++j)
+                    #pragma unroll
+                    for (int i = 0; i < heads; ++i) {
+                        acc[i].x = __fmaf_rn(rel[first + i][k + j], x[j], acc[i].x);
+                        acc[i].y = __fmaf_rn(rel[first + i][k + j], y[j], acc[i].y);
+                    }
+            }
+            #pragma unroll
+            for (int i = 0; i < heads; ++i) {
+                if constexpr (BLACKWELL) {
+                    rel_bias_out[(row0 + first + i) * 1024 + ca] = acc[i].x;
+                    rel_bias_out[(row0 + first + i) * 1024 + cb] = acc[i].y;
+                } else {
+                    reinterpret_cast<float2*>(rel_bias_out)[(row0 + first + i) * 512 + col] = acc[i];
                 }
-        }
-        #pragma unroll
-        for (int i = 0; i < NH; ++i) {
-            if constexpr (BLACKWELL) {
-                rel_bias_out[(row0 + i) * 1024 + ca] = acc[i].x;
-                rel_bias_out[(row0 + i) * 1024 + cb] = acc[i].y;
-            } else {
-                reinterpret_cast<float2*>(rel_bias_out)[(row0 + i) * 512 + col] = acc[i];
             }
         }
     }
@@ -4457,7 +4540,7 @@ __device__ __forceinline__ void kv_qkv_prep_chunk(
     if (bid < 24) {
         if constexpr (PACKED) {
             prep_prompt_queries(q_raw, rel_raw, xn, q_scale, rel_scale, rel_proj_T, sink_w, q_ready, rel_bias_out, sink_out,
-                                qk_clip, rel_clip, log_scale, eps, tok, block);
+                                qk_clip, rel_clip, log_scale, eps, tok, block, pos);
             return;
         }
         int h = bid;
@@ -5272,54 +5355,64 @@ __device__ __forceinline__ void eora_rows(float* __restrict__ out, int width, co
 // On gfx803, source the broadcast weights directly from LDS. Recheck DPP
 // wait states with a new compiler or if a VALU instruction produces them.
 template <int R>
-__device__ __forceinline__ float quad_dot4(float a, const float* w, float4 x) {
+__device__ __forceinline__ float quad_dot4(float a, float4 w, float4 x) {
     auto mac = [&](float weight, float input) {
         asm("v_mac_f32_dpp %0, %1, %2 quad_perm:[%3,%3,%3,%3]"
             : "+v"(a) : "v"(weight), "v"(input), "n"(R));
     };
-    mac(w[0], x.x); mac(w[1], x.y); mac(w[2], x.z); mac(w[3], x.w);
+    mac(w.x, x.x); mac(w.y, x.y); mac(w.z, x.z); mac(w.w, x.w);
     return a;
 }
 
-// In a long prompt, amortize each NF4/NF5 decode across 32 or 64 tokens.
-// Each of 256 threads stages eight weights and updates four rows of 2 or 4 tokens.
-// Keep the same group order and 384-column partials as dense_rows_split.
-template <int K, int NT, bool NF5 = false>
+// Decode each NF4/NF5 group once per 32 or 64 tokens. Wide Q and O
+// share those inputs across three 32-row tiles. Preserve the scale
+// groups and 384-column partials of dense_rows_split.
+template <int K, int NT, bool NF5, int R>
 __device__ __forceinline__ void dense_tiled(
     const void* __restrict__ pay, const uint16_t* __restrict__ sc,
     const float* __restrict__ x, int stride, int tile, int T,
     float* __restrict__ out, int width, const uint16_t* __restrict__ A, const float* __restrict__ u) {
-    constexpr int N = NT / 16;
     static_assert(NT == 32 || NT == 64);
-    // A quad updates four consecutive rows, with different tokens in each lane.
-    const int tid = threadIdx.x, lane = tid % 64;
-    const int row = lane & ~3, tok = tid / 64 * 4 + lane % 4;
-    const int t0 = blockIdx.x * NT;
-    const int rx = tid / 4;
-    constexpr int group = NF5 ? 64 : 128, groups = 384 / group;
+    static_assert(R == 2 || (R == 3 && NT == 64 && !NF5));
+    constexpr bool wide = R == 3;              // Wide Q/O
+    constexpr bool kv = R == 2 && NT == 64;   // Wide K/V
+    constexpr int Rows = wide ? 12 : 4, Lanes = wide ? 32 : 64;
+    constexpr int Step = wide ? 32 : 16, N = NT / Step;
+    // Quads share weights. Wide Q/O computes 12 rows on two tokens per
+    // lane, while K/V and smaller Q/O compute four rows on N tokens.
+    const int tid = threadIdx.x, lane = tid % Lanes;
+    int row = lane & ~3, tok = tid / Lanes * 4 + lane % 4;
+    const int t0 = (blockIdx.x + (wide ? 2 * blockIdx.z : 0)) * NT;
+    const int rx = tid / 4, wc = (tid % 4) * 2;
+    auto index = [&](int r) { return 32 * (r / 4) + row + r % 4; };
+    constexpr int group = NF5 ? 64 : 128, groups = 384 / group, per_tile = K / group;
     const float lut = NF5 ? c_NF5[tid & 31] : c_NF4[tid & 15];
     // Keep uniform group and column offsets in scalar registers on gfx803.
     constexpr int bytes = NF5 ? 1280 : 2048;  // one group of 32 rows
     auto buffer = [](const void* base, unsigned size) {
         return __builtin_amdgcn_make_buffer_rsrc((void*)base, 0, size, 0x00027000);
     };
-    auto codes = buffer(pay, width * (K / group) * (bytes / 32));
+    auto codes = buffer(pay, width * per_tile * (bytes / 32));
     auto inputs = buffer(x, T * stride * 4u);
-    auto scales = buffer(sc, width * (K / group) * 2);
+    auto scales = buffer(sc, width * per_tile * 2);
 
     // Four consecutive columns per LDS read, in fma_rows_tokens order.
-    __shared__ __align__(16) float w[8][65][4];
-    __shared__ float4 in[NT][9];
-
-    // Issue the next 32 columns of loads while the current ones are in LDS.
-    struct Stage { uint32_t bits, hi; float4 v[NT / 32]; } next;
+    // K/V reads four groups of tokens per lane. Keep adjacent tokens
+    // together and pad each column to avoid shared-memory bank conflicts.
+    __shared__ float4 w[8][32 * R + 1], in[kv ? 8 : NT][kv ? NT + 1 : 9];
+    struct Stage { uint32_t bits, extra; float4 v[NT / 32]; } next;
     auto fetch = [&](int col) {
         const unsigned g = col / group, ch = col % group / 32;
-        const unsigned offset = (tid & 127) * 4 + (rx / 32) * (K / group) * bytes;
-        const unsigned step = (tile * (K / group) + g) * bytes;
+        const unsigned offset = (tid & 127) * 4 + (rx / 32) * per_tile * bytes;
+        const unsigned step = (tile * per_tile + g) * bytes;
         next.bits = __builtin_amdgcn_raw_buffer_load_b32(codes, offset, step + ch * 512, 0);
-        const unsigned hioff = (rx & 31) * 8 + (tid & 3) + (rx / 32) * (K / group) * bytes;
-        next.hi = NF5 ? __builtin_amdgcn_raw_buffer_load_b8(codes, hioff, step + 1024 + ch * 4, 0) : 0;
+        if constexpr (wide) {
+            // Another four NF4 codes per lane cover the third 32-row tile.
+            next.extra = __builtin_amdgcn_raw_buffer_load_b16(codes, tid * 2, step + 2 * per_tile * bytes + ch * 512, 0);
+        } else if constexpr (NF5) {
+            const unsigned hioff = (rx & 31) * 8 + (tid & 3) + (rx / 32) * per_tile * bytes;
+            next.extra = __builtin_amdgcn_raw_buffer_load_b8(codes, hioff, step + 1024 + ch * 4, 0);
+        }
         #pragma unroll
         for (int i = 0; i < NT / 32; ++i) {
             const int t = min(t0 + tid / 8 + 32 * i, T - 1);
@@ -5327,71 +5420,203 @@ __device__ __forceinline__ void dense_tiled(
             next.v[i] = __builtin_bit_cast(float4, __builtin_amdgcn_raw_buffer_load_b128(inputs, pos, col * 4, 0));
         }
     };
+    auto stage_input = [&]() {
+        #pragma unroll
+        for (int i = 0; i < NT / 32; ++i) {
+            if constexpr (kv) in[tid & 7][tid / 8 + i * 32] = next.v[i];
+            else in[tid / 8 + i * 32][tid & 7] = next.v[i];
+        }
+    };
+    auto decode = [&](uint32_t bits, int first) {
+        float v[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = first + j;
+            const uint32_t lo = bits >> (4 * i);
+            const uint32_t idx = NF5 ? bfi32<4, 1>(next.extra >> i, lo) : lo;
+            // ds_bpermute ignores the two low address bits.
+            const uint32_t addr = (wide || kv) && !NF5 && i ? bits >> (4 * i - 2) : idx << 2;
+            v[j] = __int_as_float(__builtin_amdgcn_ds_bpermute(addr, __float_as_int(lut)));
+        }
+        return make_float4(v[0], v[1], v[2], v[3]);
+    };
+    auto stage = [&]() {
+        stage_input();
+        w[wc][rx] = decode(next.bits, 0);
+        w[wc + 1][rx] = decode(next.bits, 4);
+        if constexpr (wide) w[tid & 7][64 + tid / 8] = decode(next.extra, 0);
+    };
     fetch(0);
+    if constexpr (wide || kv) stage();
 
-    float sum[4][N] = {};
+    float sum[Rows][N] = {};
     #pragma unroll 1
     for (int s = 0; s < K / 384; ++s) {
-        float part[4][N] = {};
+        float part[Rows][N] = {};
         #pragma unroll 1
         for (int g = groups * s; g < groups * s + groups; ++g) {
-            float a[4][N] = {};
+            float a[Rows][N] = {};
             #pragma unroll 1
             for (int ch = 0; ch < group / 32; ++ch) {
-                const uint32_t bits = next.bits, hi = next.hi;
-                const auto& v = next.v;
-                __syncthreads();
-                #pragma unroll
-                for (int i = 0; i < NT / 32; ++i) in[tid / 8 + i * 32][tid & 7] = v[i];
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const uint32_t lo = bits >> (4 * i);
-                    const uint32_t idx = NF5 ? bfi32<4, 1>(hi >> i, lo) : lo;
-                    w[(tid & 3) * 2 + i / 4][rx][i % 4] = __int_as_float(__builtin_amdgcn_ds_bpermute(idx << 2, __float_as_int(lut)));
-                }
-                __syncthreads();
+                auto dot = [&](int b, int n, float4 v, float4 x4) {
+                    if constexpr (wide || kv) __builtin_amdgcn_sched_barrier(0);
+                    a[4 * b + 0][n] = quad_dot4<0>(a[4 * b + 0][n], v, x4);
+                    a[4 * b + 1][n] = quad_dot4<1>(a[4 * b + 1][n], v, x4);
+                    a[4 * b + 2][n] = quad_dot4<2>(a[4 * b + 2][n], v, x4);
+                    a[4 * b + 3][n] = quad_dot4<3>(a[4 * b + 3][n], v, x4);
+                    if constexpr (wide || kv) __builtin_amdgcn_sched_barrier(0);
+                };
                 const unsigned col = g * group + ch * 32;
-                if (col + 32 < K) fetch(col + 32);
-
-                #pragma unroll
-                for (int c = 0; c < 8; ++c) {
-                    // Issue the LDS reads before consuming the tile.
-                    float weights[4];
+                if constexpr (wide) {
+                    __syncthreads();
+                    // Repeat the final in-bounds load to keep prefetch unconditional.
+                    fetch(min(col + 32, K - 32u));
+                    float4 w0 = w[0][lane], w1 = w[0][lane + 32], x0 = in[tok][0];
                     #pragma unroll
-                    for (int k = 0; k < 4; ++k) weights[k] = w[c][lane][k];
-                    float4 input[N];
+                    for (int c = 0; c < 8; ++c) {
+                        const float4 x1 = in[tok + Step][c], w2 = w[c][lane + 64];
+                        // Refill each vector after its last use. Once all LDS reads
+                        // are complete, overlap the next tile's decode and stores
+                        // with the final MACs. The empty asm keeps the shifts
+                        // next to their uses, limiting live vector registers.
+                        const bool last = c == 7;
+                        float4 lo, hi, extra;
+                        if (last) {
+                            __syncthreads();
+                            stage_input();
+                        }
+                        dot(0, 0, w0, x0);
+                        if (last) {
+                            asm("" : "+v"(next.bits));
+                            lo = decode(next.bits, 0);
+                        }
+                        dot(1, 0, w1, x0);
+                        if (last) hi = decode(next.bits, 4);
+                        dot(0, 1, w0, x1);
+                        if (last) {
+                            asm("" : "+v"(next.extra));
+                            extra = decode(next.extra, 0);
+                            w[wc][rx] = lo;
+                        } else w0 = w[c + 1][lane];
+                        dot(2, 0, w2, x0);
+                        if (last) {
+                            w[wc + 1][rx] = hi;
+                            w[tid & 7][64 + tid / 8] = extra;
+                        } else x0 = in[tok][c + 1];
+                        dot(1, 1, w1, x1);
+                        if (!last) w1 = w[c + 1][lane + 32];
+                        dot(2, 1, w2, x1);
+                    }
+                } else if constexpr (kv) {
+                    // Keep two of the four token vectors live. Once every
+                    // lane has read the last column, stage the next tile
+                    // while finishing the remaining two dot products.
+                    __syncthreads();
+                    fetch(min(col + 32, K - 32u));
+                    float4 x0 = in[0][tok], x1 = in[0][tok + Step];
                     #pragma unroll
-                    for (int n = 0; n < N; ++n) input[n] = in[tok + 16 * n][c];
+                    for (int c = 0; c < 8; ++c) {
+                        const bool last = c == 7;
+                        const float4 weights = w[c][lane];
+                        dot(0, 0, weights, x0);
+                        x0 = in[c][tok + Step * 2];
+                        dot(0, 1, weights, x1);
+                        x1 = in[c][tok + Step * 3];
+                        if (last) { __syncthreads(); stage_input(); }
+                        dot(0, 2, weights, x0);
+                        if (last) {
+                            asm("" : "+v"(next.bits));
+                            if constexpr (NF5) asm("" : "+v"(next.extra));
+                            w[wc][rx] = decode(next.bits, 0);
+                        } else x0 = in[c + 1][tok];
+                        dot(0, 3, weights, x1);
+                        if (last) w[wc + 1][rx] = decode(next.bits, 4);
+                        else x1 = in[c + 1][tok + Step];
+                    }
+                } else {
+                    __syncthreads();
+                    stage();
+                    __syncthreads();
+                    if (col + 32 < K) fetch(col + 32);
                     #pragma unroll
-                    for (int n = 0; n < N; ++n) {
-                        a[0][n] = quad_dot4<0>(a[0][n], weights, input[n]);
-                        a[1][n] = quad_dot4<1>(a[1][n], weights, input[n]);
-                        a[2][n] = quad_dot4<2>(a[2][n], weights, input[n]);
-                        a[3][n] = quad_dot4<3>(a[3][n], weights, input[n]);
+                    for (int c = 0; c < 8; ++c) {
+                        const float4 weights = w[c][lane];
+                        float4 input[N];
+                        #pragma unroll
+                        for (int n = 0; n < N; ++n) input[n] = in[tok + Step * n][c];
+                        #pragma unroll
+                        for (int n = 0; n < N; ++n) dot(0, n, weights, input[n]);
                     }
                 }
             }
             #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const unsigned step = (tile * (K / group) + g) * 64 + r * 2;
-                const float scale = h2f(__builtin_amdgcn_raw_buffer_load_b16(scales, (row / 32) * (K / group) * 64 + (row % 32) * 2, step, 0));
+            for (int r = 0; r < Rows; ++r) {
+                const unsigned step = ((tile + r / 4) * per_tile + g) * 64;
+                float scale;
+                if constexpr (wide || kv) {
+                    const unsigned pos = (row / 32) * per_tile * 64 + (row % 32) * 2;
+                    const auto packed = __builtin_amdgcn_raw_buffer_load_b64(scales, pos, step, 0);
+                    scale = h2f(packed[r / 2 % 2] >> (16 * (r % 2)));
+                } else {
+                    const unsigned pos = (row / 32) * per_tile * 64 + (row % 32) * 2;
+                    scale = h2f(__builtin_amdgcn_raw_buffer_load_b16(scales, pos, step + r * 2, 0));
+                }
                 #pragma unroll
                 for (int n = 0; n < N; ++n) part[r][n] = __fmaf_rn(a[r][n], scale, part[r][n]);
             }
         }
         #pragma unroll
-        for (int r = 0; r < 4; ++r)
+        for (int r = 0; r < Rows; ++r)
             #pragma unroll
             for (int n = 0; n < N; ++n) sum[r][n] = s == 0 ? part[r][n] : sum[r][n] + part[r][n];
     }
+    // Apply the same 32 FMAs as eora_add before writing the wide tile.
+    // Reuse both LDS buffers for the adapter factors.
+    if (wide && A && u) {
+        __syncthreads();
+        #pragma unroll
+        for (int n = 0; n < N; ++n) {
+            const int t = min(t0 + tid / 8 + 32 * n, T - 1);
+            in[tid / 8 + 32 * n][tid % 8] = __ldg(reinterpret_cast<const float4*>(u) + t * 8 + tid % 8);
+        }
+        #pragma unroll
+        for (int b = 0; b < R; ++b) {
+            const uint2 v = __ldg(reinterpret_cast<const uint2*>(A) + (tile + b) * 256 + tid);
+            w[tid / 32][b * 32 + lane] = make_float4(h2f(v.x), h2f(v.x >> 16), h2f(v.y), h2f(v.y >> 16));
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (int c = 0; c < 8; ++c) {
+            const float4 input[2] = {in[tok][c], in[tok + Step][c]};
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const float4 v = w[c][index(r)];
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    float& z = sum[r][n];
+                    z = __fmaf_rn(v.x, input[n].x, z);
+                    z = __fmaf_rn(v.y, input[n].y, z);
+                    z = __fmaf_rn(v.z, input[n].z, z);
+                    z = __fmaf_rn(v.w, input[n].w, z);
+                }
+            }
+        }
+    }
+    if constexpr (kv) {
+        // Recompute store indices to shorten their register lifetimes.
+        int dst = tid;
+        asm volatile("" : "+v"(dst));
+        row = dst % Lanes & ~3;
+        tok = dst / Lanes * 4 + dst % 4;
+    }
     #pragma unroll
     for (int n = 0; n < N; ++n) {
-        const int t = t0 + tok + 16 * n;
+        const int t = t0 + tok + Step * n;
         if (t < T)
             #pragma unroll
-            for (int r = 0; r < 4; ++r) out[t * width + tile * 32 + row + r] = sum[r][n];
+            for (int r = 0; r < Rows; ++r) out[t * width + tile * 32 + index(r)] = sum[r][n];
     }
-    if (A && u) {
+    if (!wide && A && u) {
         __syncthreads();
         // Each pair of logical warps adds the update to one quarter of the tokens.
         const int first = t0 + (tid / 64) * (NT / 4);
@@ -5414,7 +5639,7 @@ __device__ __forceinline__ void attn_q_batch(
 #ifdef __HIP__
     const int tile = blockIdx.y * R;
     const bool rel = tile >= 192, gate = tile >= 96;
-    dense_tiled<2304, NT>(rel ? rel_pay : gate ? og_pay : q_pay, rel ? rel_sc : gate ? og_sc : q_sc,
+    dense_tiled<2304, NT, false, R>(rel ? rel_pay : gate ? og_pay : q_pay, rel ? rel_sc : gate ? og_sc : q_sc,
         x_rot, x_stride, tile - (rel ? 192 : gate ? 96 : 0), T, rel ? rel_out : gate ? og_out : q_out, rel ? 384 : 3072,
         gate ? nullptr : q_eora_A, gate ? nullptr : q_eora_u);
 #else
@@ -5454,7 +5679,7 @@ __device__ __forceinline__ void attn_kv_batch(
     auto sc = is_v ? v_sc : k_sc;
     auto out = is_v ? v_out : k_out;
 #ifdef __HIP__
-    dense_tiled<2304, NT, NF5>(pay, sc, x, x_stride, gt & 31, T, out, 1024, nullptr, nullptr);
+    dense_tiled<2304, NT, NF5, R>(pay, sc, x, x_stride, gt & 31, T, out, 1024, nullptr, nullptr);
 #else
     __shared__ float4 s_x[NT][N2_XCH / 4];
     dense_rows<R, NT, 2304, NF5, EXPANDED ? DensePath::ExpandedNF5 : DensePath::Standard>(
@@ -5469,7 +5694,7 @@ __device__ __forceinline__ void oproj_batch(
     const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
 ) {
 #ifdef __HIP__
-    dense_tiled<3072, NT>(o_pay, o_sc, o_rot, 3072, blockIdx.y * R, T, out, 2304, o_eora_A, o_eora_u);
+    dense_tiled<3072, NT, false, R>(o_pay, o_sc, o_rot, 3072, blockIdx.y * R, T, out, 2304, o_eora_A, o_eora_u);
 #else
     __shared__ float4 s_x[NT][N2_XCH / 4];
     const int tok0 = blockIdx.x * NT;
@@ -5492,7 +5717,7 @@ extern "C" __global__ void __launch_bounds__(256) n2_attn_q_batch_wide(
     const float* __restrict__ x_rot, const uint16_t* __restrict__ q_eora_A, const float* __restrict__ q_eora_u,
     float* __restrict__ q_out, float* __restrict__ og_out, float* __restrict__ rel_out, int x_stride, int T
 ) {
-    attn_q_batch<N2_DENSE_ROWS, n2_launch::WideQKV>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, x_rot, q_eora_A, q_eora_u,
+    attn_q_batch<n2_launch::WideRows, n2_launch::WideQKV>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, x_rot, q_eora_A, q_eora_u,
                                                        q_out, og_out, rel_out, x_stride, T);
 }
 #endif
@@ -5528,7 +5753,7 @@ extern "C" __global__ void __launch_bounds__(256) n2_oproj_batch_wide(
     const uint4* __restrict__ o_pay, const uint16_t* __restrict__ o_sc, const float* __restrict__ o_rot,
     const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
 ) {
-    oproj_batch<N2_DENSE_ROWS, n2_launch::WideO>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, out, T);
+    oproj_batch<n2_launch::WideRows, n2_launch::WideO>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, out, T);
 }
 #endif
 extern "C" __global__ void N2_LAUNCH_BOUNDS(n2_launch::DenseThreads, n2_launch::DenseMinBlocks) n2_oproj_batch(
@@ -5858,7 +6083,8 @@ extern "C" __global__ void n2_oproj_sconv_resid_1tok(
 constexpr int N2_MOE_NT = n2_launch::MoETokens, N2_MOE_MID = n2_launch::MoEMid;
 
 // Group the T * 8 assignments by expert and split long runs into segments. Keep the short tails in separate lists
-// so they can use the same kernels as decode. seg_info[128 * list + i] = { expert, count, entry offset, 0 }.
+// so they can use the same kernels as decode. seg_info[128 * list + i] = { expert, count, entry offset, tag }.
+// On Polaris tag 1 owns two complete segments and tag 2 marks its partner. All other tags are zero.
 // For T > 8 the first two lists hold at most one segment per expert. For T <= 8
 // even one segment per assignment fits in the first list (8 * 8 <= 128).
 extern "C" __global__ void n2_moe_group(
@@ -5890,7 +6116,20 @@ extern "C" __global__ void n2_moe_group(
         const int c0 = c_end - c;
         s_off[tid] = c0;
         const int tail_max = T <= 8 ? 8 : n2_launch::SmallMoE;
+#ifdef __HIP__
+        // Reserve adjacent descriptors for pairs of complete segments.
+        // Each retains the original entry count and a separate packed row.
+        const int pairs = nt_max == N2_MOE_NT && T > 8 ? c / (2 * N2_MOE_NT) : 0;
+        if (pairs) {
+            const int start = atomicAdd(&s_n[2], 2 * pairs);
+            for (int j = 0; j < 2 * pairs; ++j) {
+                seg_info[256 + start + j] = make_int4(tid, N2_MOE_NT, c0 + j * N2_MOE_NT, 1 + (j & 1));
+            }
+        }
+        for (int j = 2 * pairs * N2_MOE_NT; j < c; j += nt_max) {
+#else
         for (int j = 0; j < c; j += nt_max) {
+#endif
             const int cnt = min(nt_max, c - j);
             const int list = cnt <= tail_max ? 0 : cnt <= N2_MOE_MID ? 1 : 2;
             const int i = atomicAdd(&s_n[list], 1);
@@ -6020,26 +6259,114 @@ extern "C" __global__ void __launch_bounds__(256) n2_moe_pack(
     const int v = words[t][q];
     int* rows = reinterpret_cast<int*>(dst);
     const int2 p = trellis_x_pairs(v);
-    rows[((k * 16 + q) * 2 + 0) * nt + t] = p.x;
+    const int norm = __dp4a(v, v, 0);
+    int even = p.x;
+    if (nt == N2_MOE_NT) {
+        // Adjacent groups of 16 lanes hold successive codewords. Find the
+        // largest squared norm of these eight inputs across all tokens.
+        const int other = __shfl_xor_sync(0xffffffffu, norm, 16);
+        // Reserve zero for a pair that needs two-product extraction.
+        // Every real sum of eight squares is smaller than the budget.
+        constexpr int budget = 32767u * 32767u / TRELLIS_NORM_UNIT;
+        int total = max(norm, other) > max_x_norm2 ? budget + 1 : norm + other;
+        #pragma unroll
+        for (int m = 1; m <= 8; m *= 2) total = max(total, __shfl_xor_sync(0xffffffffu, total, m));
+        // Signed 24-bit MADs ignore the top byte. Use it for the largest
+        // safe sum of two rounded weight norms. Keep the sign bit clear.
+        const int limit = min(127u, budget / (unsigned)max(1, total));
+        even = (even & 0x00ffffff) | (limit << 24);
+    }
+    rows[((k * 16 + q) * 2 + 0) * nt + t] = even;
     rows[((k * 16 + q) * 2 + 1) * nt + t] = p.y;
     // Cauchy-Schwarz bounds the signed dot for every codebook entry and sign/rotation.
     // A single outlier sends the whole 64-value chunk through the split path.
-    const int split = __syncthreads_or(__dp4a(v, v, 0) > max_x_norm2);
+    const int split = __syncthreads_or(norm > max_x_norm2);
     if (threadIdx.x == 0) rows[n2_launch::MoEFlags * nt + k] = split;
 }
 
-// The common case sums four products before extracting the high half. Keep the fallback compact.
+struct TrellisCodeword {
+    uint2 raw;  // Biased weights and the sign/rotation selector.
+    int norm;
+};
+
+__device__ __forceinline__ TrellisCodeword trellis_read_with_norm(uint32_t h, const uint32_t* lut, bool hi = false) {
+    const uint2 p = trellis_indices(h, hi);
+    return {trellis_read(p, lut), (int)lut[N2_TRELLIS_LUT + p.x]};
+}
+
+// Flush a partial dot before the next packed multiply. A split chunk
+// needs one extraction per two terms, otherwise the norm test decides
+// between one extraction per four terms and one per eight.
+__device__ __forceinline__ void trellis_flush(int* out, int* part) {
+    #pragma unroll
+    for (int t = 0; t < N2_MOE_NT; ++t) {
+        out[t] = trellis_add_high(part[t], out[t]);
+        part[t] = 32768;
+    }
+}
+
+// For 13 to 16 tokens, try one signed extraction per eight products.
 template <int NT, int ACTIVE, bool SPLIT>
 __device__ __forceinline__ void trellis_chunk_dot(
     const uint32_t* h, const uint32_t* lut, const int* rows, int* dots
 ) {
-    constexpr int UNROLL = SPLIT ? 1 : ACTIVE < NT ? 4 : 16;
+    if constexpr (NT == N2_MOE_NT && ACTIVE == NT && !SPLIT) {
+        using Row = int __attribute__((ext_vector_type(NT)));
+        const Row* src = reinterpret_cast<const Row*>(rows);
+        Row next_x = src[0];
+        TrellisCodeword next_a = trellis_read_with_norm(h[0], lut);
+        #pragma unroll
+        for (int q = 0; q < 16; q += 2) {
+            const TrellisCodeword a = next_a;
+            const TrellisCodeword b = trellis_read_with_norm(h[q + 1], lut);
+            const Row x = next_x, y = src[2 * q + 1];
+            const Row u = src[2 * q + 2];
+            const uint2 wa = trellis_w_pairs(trellis_unpack(a.raw));
+            int part[NT];
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const int p = trellis_mad24(wa.x, x[t], 32768);
+                part[t] = trellis_mad24(wa.y, y[t], p);
+            }
+            __builtin_amdgcn_sched_barrier(0);  // Limit the number of live scalar rows.
+            const Row v = src[2 * q + 3];
+            // On every lane, Cauchy-Schwarz must bound the eight-product
+            // dot by 32767. The same bound holds for the sum of the four
+            // low products, which use subsets of both vectors. Otherwise
+            // extract the first four now and seed the next four separately.
+            const int limit = x[0] >> 24;
+            if (__builtin_expect(__ballot(a.norm + b.norm > limit) != 0, 0)) trellis_flush(dots, part);
+            // Start the next scalar and LDS reads before the second dot.
+            if (q < 14) {
+                next_x = src[2 * q + 4];
+                next_a = trellis_read_with_norm(h[q + 2], lut);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            const uint2 wb = trellis_w_pairs(trellis_unpack(b.raw));
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const int p = trellis_mad24(wb.x, u[t], part[t]);
+                const int ab = trellis_mad24(wb.y, v[t], p);
+                dots[t] = trellis_add_high(ab, dots[t]);
+            }
+        }
+        return;
+    }
+    // Fully unroll ordinary medium chunks. The scheduler barrier lets the
+    // next pair of LUT reads overlap the current dot without synchronizing lanes.
+    constexpr bool medium = NT == N2_MOE_MID;
+    constexpr int UNROLL = medium ? (SPLIT ? 2 : 16) : (SPLIT ? 1 : 2);
     #pragma unroll UNROLL
     for (int q = 0; q < 16; ++q) {
-        const uint2 w = trellis_w_pairs(trellis_decode(h[q], lut));
+        uint2 words, w;
+        if constexpr (medium) {
+            words = trellis_read(trellis_indices<true>(h[q]), lut);
+            __builtin_amdgcn_sched_barrier(0);
+        } else w = trellis_w_pairs(trellis_decode(h[q], lut));
         using Row = int __attribute__((ext_vector_type(ACTIVE)));
         const int* v = rows + q * 2 * NT;
         const Row even = *reinterpret_cast<const Row*>(v), odd = *reinterpret_cast<const Row*>(v + NT);
+        if constexpr (medium) w = trellis_w_pairs(trellis_unpack(words));
         #pragma unroll
         for (int t = 0; t < ACTIVE; ++t) {
             const int a = trellis_mad24(w.x, even[t], 32768);
@@ -6054,46 +6381,165 @@ __device__ __forceinline__ void trellis_chunk_dot(
     }
 }
 
-// Skip padding tokens by rounding the count up to an even width, from 4 in mid segments and 10 in large ones.
-template <int NT, int ACTIVE = NT == N2_MOE_MID ? 4 : N2_MOE_MID + 2>
-__device__ __forceinline__ void trellis_chunk_even(
+// Specialize ordinary medium dots for each width from 3 to 8. With
+// small-batch kernels disabled, counts 1 and 2 use the padded width 3.
+// Larger groups keep widths 10, 12 and the guarded 16-token dot.
+template <int NT, int ACTIVE = NT == N2_MOE_MID ? 3 : N2_MOE_MID + 2>
+__device__ __forceinline__ void trellis_chunk_width(
     int cnt, const uint32_t* h, const uint32_t* lut, const int* rows, int* dots
 ) {
-    if constexpr (ACTIVE < NT) if (cnt > ACTIVE) return trellis_chunk_even<NT, ACTIVE + 2>(cnt, h, lut, rows, dots);
+    constexpr int next = NT == N2_MOE_MID ? ACTIVE + 1 : (ACTIVE == 12 ? NT : ACTIVE + 2);
+    if constexpr (ACTIVE < NT) if (cnt > ACTIVE) return trellis_chunk_width<NT, next>(cnt, h, lut, rows, dots);
     trellis_chunk_dot<NT, ACTIVE, false>(h, lut, rows, dots);
 }
 
 // Only the bitstream read depends on rate. Share the unrolled dot loop across all rates.
 template <int RATE>
-__device__ __forceinline__ void trellis_chunk(const uint8_t* p, int lane, int k, uint32_t& carry, uint32_t* h) {
-    TrellisReader<RATE> r(p, lane, k == 0, carry);
+__device__ __forceinline__ void trellis_chunk(
+    __amdgpu_buffer_rsrc_t buffer, unsigned off, int step, int lane, int k, uint32_t& carry, uint32_t* h
+) {
+    TrellisReader<RATE, true> r(buffer, off, step, lane, carry);
     r.next(k, h, false);   // the next chunk uses a fresh reader
     carry = r.w0;
 }
 
-template <int NT>
+// Read and decode each weight once for two full segments. Keep the
+// per-segment norm tests independent. An outlier splits only its
+// own pair of codewords, leaving the other segment unaffected.
+template <int NSUB>
+__device__ __forceinline__ void trellis_chunk_dual(
+    const uint32_t* h, const uint32_t* lut, const int* data, int* dots
+) {
+    constexpr int NT = N2_MOE_NT, stride = NSUB * NT * n2_launch::MoEPack;
+    using Row = int __attribute__((ext_vector_type(NT)));
+    // Store two states per register. The hash uses the low 16 bits of
+    // its first product, so each half can be read directly.
+    uint32_t packed[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) packed[i] = prmt32(h[2 * i], h[2 * i + 1], 0x05040100u);
+    const Row* src = reinterpret_cast<const Row*>(data);
+    Row next_x = src[0];
+    TrellisCodeword next_a = trellis_read_with_norm(packed[0], lut);
+    #pragma unroll
+    for (int q = 0; q < 16; q += 2) {
+        const TrellisCodeword a = next_a;
+        const TrellisCodeword b = trellis_read_with_norm(packed[q / 2], lut, true);
+        const uint2 wa = trellis_w_pairs(trellis_unpack(a.raw));
+        const uint2 wb = trellis_w_pairs(trellis_unpack(b.raw));
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const Row* cur = src + j * (stride / NT) + 2 * q;
+            int* out = dots + NT * j;
+            // Keep at most three scalar rows live. Schedule a row of
+            // independent MADs after each load to hide scalar latency.
+            const Row x = next_x, y = cur[1], u = cur[2];
+            const int bound = x[0] >> 24;
+            int part[NT];
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) part[t] = trellis_mad24(wa.x, x[t], 32768);
+            if (__builtin_expect(!bound, 0)) trellis_flush(out, part);
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) part[t] = trellis_mad24(wa.y, y[t], part[t]);
+            __builtin_amdgcn_sched_barrier(0);
+            const Row v = cur[3];
+            // Same bound as the 16-token path, independently for each segment.
+            if (__builtin_expect(__ballot(a.norm + b.norm > bound) != 0, 0)) trellis_flush(out, part);
+            if (!j) next_x = src[stride / NT + 2 * q];
+            else if (q < 14) {
+                next_x = src[2 * q + 4];
+                next_a = trellis_read_with_norm(packed[q / 2 + 1], lut);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) part[t] = trellis_mad24(wb.x, u[t], part[t]);
+            if (__builtin_expect(!bound, 0)) trellis_flush(out, part);
+            __builtin_amdgcn_sched_barrier(0);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const int ab = trellis_mad24(wb.y, v[t], part[t]);
+                out[t] = trellis_add_high(ab, out[t]);
+            }
+            __builtin_amdgcn_sched_barrier(0);
+        }
+    }
+}
+
+template <int NT, int NSUB, bool DUAL = false>
 __device__ __forceinline__ void trellis_subblock_packed(
     int rate, int cnt, const uint8_t* __restrict__ sp, const float* __restrict__ x,
     const uint32_t* __restrict__ lut, int lane, int* dots
 ) {
     const int* rows = reinterpret_cast<const int*>(x);
-    uint32_t carry = 0;
+    unsigned off;
+    const auto buffer = trellis_buffer(sp, (NSUB + 1) * 576 * rate, off);
+    // The last word's low 16 bits contain all the wraparound bits.
+    // The last stripe has lane strides 8, 2, 4, 2, 16 for rates 4..8.
+    const int stride = 2 * (rate & -rate);
+    const int tail = rate * 576 - (31 - lane) * stride - (rate & 1 ? 2 : 4);
+    uint32_t carry = __builtin_amdgcn_raw_buffer_load_b16(buffer, off + tail, 0, 0);
     #pragma unroll 1
     for (int k = 0; k < 9; ++k) {
         uint32_t h[16];
-        const uint8_t* p = sp + k * rate * 64;
+        const int step = k * rate * 64;
         switch (rate) {
-            case 4:  trellis_chunk<4>(p, lane, k, carry, h); break;
-            case 5:  trellis_chunk<5>(p, lane, k, carry, h); break;
-            case 6:  trellis_chunk<6>(p, lane, k, carry, h); break;
-            case 7:  trellis_chunk<7>(p, lane, k, carry, h); break;
-            default: trellis_chunk<8>(p, lane, k, carry, h); break;
+            case 4:  trellis_chunk<4>(buffer, off, step, lane, k, carry, h); break;
+            case 5:  trellis_chunk<5>(buffer, off, step, lane, k, carry, h); break;
+            case 6:  trellis_chunk<6>(buffer, off, step, lane, k, carry, h); break;
+            case 7:  trellis_chunk<7>(buffer, off, step, lane, k, carry, h); break;
+            default: trellis_chunk<8>(buffer, off, step, lane, k, carry, h); break;
         }
         const unsigned split = rows[n2_launch::MoEFlags * NT + k];
         const int* const data = rows + k * 16 * 2 * NT;
-        if (__builtin_expect(!split, 1)) trellis_chunk_even<NT>(cnt, h, lut, data, dots);
+        if constexpr (DUAL) {
+            trellis_chunk_dual<NSUB>(h, lut, data, dots);
+        } else if (__builtin_expect(!split, 1)) trellis_chunk_width<NT>(cnt, h, lut, data, dots);
         else if (NT == N2_MOE_MID && cnt <= 4) trellis_chunk_dot<NT, 4, true>(h, lut, data, dots);
         else trellis_chunk_dot<NT, NT, true>(h, lut, data, dots);
+    }
+}
+
+// Add each sub-block in decode order. The first partial stays in a register.
+template <int NSUB>
+__device__ __forceinline__ void trellis_sum(float& sum, const uint32_t* scratch, int tid, int t) {
+    constexpr int threads = 256, rows = threads / NSUB;
+    const uint32_t* p = scratch + t * (threads - rows) + tid;
+    sum += __uint_as_float(p[0]);
+    if constexpr (NSUB == 4) sum = sum + __uint_as_float(p[rows]) + __uint_as_float(p[2 * rows]);
+}
+
+// Reuse the partial buffer for one segment at a time. All threads reach
+// both barriers before the first wave or two scatter a segment's results.
+template <int NSUB>
+__device__ __forceinline__ void trellis_finish_dual(
+    const int* __restrict__ iacc, const float* __restrict__ data, const int* __restrict__ entries,
+    const uint16_t* __restrict__ al, uint32_t* __restrict__ scratch, float* __restrict__ out
+) {
+    constexpr int NT = N2_MOE_NT, threads = 256, rows = threads / NSUB;
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x * rows + tid;
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        float sum[NT];
+        const float* sc = data + j * (NSUB * NT * n2_launch::MoEPack) + n2_launch::MoEScales * NT;
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) sum[t] = __fmul_rn((float)iacc[j * NT + t], sc[t]);
+        __syncthreads();
+        if (tid >= rows) {
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) scratch[t * (threads - rows) + tid - rows] = __float_as_uint(sum[t]);
+        }
+        __syncthreads();
+        if (tid < rows) {
+            const float a = h2f(__ldg(al + row)) * (1.0f / 36.0f);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (!(t & 7)) __builtin_amdgcn_sched_barrier(0);
+                trellis_sum<NSUB>(sum[t], scratch, tid, t);
+                out[(size_t)entries[j * NT + t] * 2304 + row] = sum[t] * a;
+            }
+        }
     }
 }
 
@@ -6165,6 +6611,9 @@ __device__ __forceinline__ void moe_grouped(
 #ifdef __HIP__
     constexpr int tiles = NW / NSUB;
     constexpr bool pairs = NT == n2_launch::SmallMoE;
+    if constexpr (NT == N2_MOE_NT) {
+        if (si.w == 2) return;  // The preceding block row handles this segment.
+    }
     const int tile = blockIdx.x * tiles + (pairs ? wid / NSUB : wid % tiles);
     const int* s_ent = seg_entries + si.z;
 #else
@@ -6201,8 +6650,10 @@ __device__ __forceinline__ void moe_grouped(
     constexpr int threads = NW * 32, rows = threads / NSUB;
     static_assert(rows % 64 == 0);
     constexpr int partials = NT * (threads - rows);
-    __shared__ uint32_t scratch[partials > N2_TRELLIS_LUT ? partials : N2_TRELLIS_LUT];
-    stage_trellis_lut<threads>(scratch, exp_lut_i8);
+    constexpr bool guarded = NT == N2_MOE_NT;
+    constexpr int space = N2_TRELLIS_LUT + (guarded ? 1024 : 0);
+    __shared__ uint32_t scratch[partials > space ? partials : space];
+    stage_trellis_lut<threads, guarded>(scratch, exp_lut_i8);
     if constexpr (pairs) {
         moe_pair_sums<NW, NSUB, X_BY_ENTRY>(tile_ptr, rate, x, s_ent, cnt, scratch, sum);
         if (wid % NSUB) return;
@@ -6211,8 +6662,17 @@ __device__ __forceinline__ void moe_grouped(
         const uint8_t* sp = tile_ptr + sub * sub_bytes;
         const float* data = reinterpret_cast<const float*>(x) + (blockIdx.y * NSUB + sub) * NT * n2_launch::MoEPack;
         __syncthreads();
+        if constexpr (NT == N2_MOE_NT) {
+            if (si.w == 1) {
+                static_assert(threads == 256);
+                int32_t pair[2 * NT] = {};
+                trellis_subblock_packed<NT, NSUB, true>(rate, cnt, sp, data, scratch, lane, pair);
+                trellis_finish_dual<NSUB>(pair, data, s_ent, al + eid * 2304, scratch, out);
+                return;
+            }
+        }
         int32_t iacc[NT] = {};
-        trellis_subblock_packed<NT>(rate, cnt, sp, data, scratch, lane, iacc);
+        trellis_subblock_packed<NT, NSUB>(rate, cnt, sp, data, scratch, lane, iacc);
         #pragma unroll
         for (int t = 0; t < NT; ++t)
             sum[t] = __fmul_rn((float)iacc[t], data[n2_launch::MoEScales * NT + t]);
@@ -6227,11 +6687,8 @@ __device__ __forceinline__ void moe_grouped(
         __syncthreads();
         if (tid >= rows) return;
         #pragma unroll
-        for (int t = 0; t < NT; ++t) if (t < cnt) {
-            const uint32_t* p = scratch + t * (threads - rows) + tid;
-            sum[t] += __uint_as_float(p[0]);
-            if constexpr (NSUB == 4) sum[t] = sum[t] + __uint_as_float(p[rows]) + __uint_as_float(p[2 * rows]);
-        }
+        for (int t = 0; t < NT; ++t) if (t < cnt)
+            trellis_sum<NSUB>(sum[t], scratch, tid, t);
     }
 #else
     #pragma unroll 1
@@ -6524,8 +6981,14 @@ __device__ __forceinline__ void moe_grouped(
 }
 #endif
 
+#ifdef __HIP__
+// Keep three waves per SIMD even with two segments' accumulators live.
+#define N2_MOE_OCCUPANCY(NT) __attribute__((amdgpu_waves_per_eu((NT) == N2_MOE_NT ? 3 : 1)))
+#else
+#define N2_MOE_OCCUPANCY(NT)
+#endif
 #define N2_MOE_GROUPED(NAME, NT, NW, NSUB, X_BY_ENTRY) \
-extern "C" __global__ void N2_LAUNCH_BOUNDS(NW * 32) NAME( \
+extern "C" __global__ void N2_MOE_OCCUPANCY(NT) N2_LAUNCH_BOUNDS(NW * 32) NAME( \
     const uint8_t* __restrict__ pay, const uint16_t* __restrict__ al, const uint4* __restrict__ moe_meta, \
     const int* __restrict__ n_segs, const int4* __restrict__ seg_info, const int* __restrict__ seg_entries, \
     const int4* __restrict__ x, const uint32_t* __restrict__ exp_lut_i8, float* __restrict__ out \
@@ -6542,6 +7005,7 @@ N2_MOE_GROUPED(n2_moe_gu_grouped, N2_MOE_MID, 8, 4, false)
 N2_MOE_GROUPED(n2_moe_dn_grouped, N2_MOE_MID, 8, 2, true)
 N2_MOE_GROUPED(n2_moe_gu_small, n2_launch::SmallMoE, 8, 4, false)
 N2_MOE_GROUPED(n2_moe_dn_small, n2_launch::SmallMoE, 8, 2, true)
+#undef N2_MOE_OCCUPANCY
 
 // ============================================================================
 // Batched chunk attention, stage 1 (Q8 / Q4 KV): up to 16 consecutive positions x 3 query heads per block
@@ -6566,19 +7030,26 @@ __device__ __forceinline__ int32_t q4_to_i8x4(uint32_t p) {
 // Short batches on Pascal keep scoring one key per thread.
 template <int H, int KEYS>
 union GqaTile {
-    float4 p[H][KEYS / 4 + (KEYS == 64 ? 2 : 0)];
+    // A Polaris wave handles four consecutive queries. Their 64-key windows
+    // fit in 17 aligned groups of four, even as the oldest key advances.
+    enum : int { wave_window = POLARIS && H == 48 && KEYS == 80, score_keys = wave_window ? 68 : KEYS };
+    float4 p[H][score_keys / 4 + (KEYS == 64 ? 2 : 0)];
     static constexpr bool tiled = POLARIS || H == 48;
     static constexpr int heads_per_warp = H == 48 ? H / (n2_launch::GqaPromptThreads / 32) : H / 3;
     int4 k[tiled ? KEYS : 1][9];
 };
 
-// Each group of 32 lanes scores its own heads. A lane handles half of them across four
-// keys for a global prompt tile or five keys when a window or split boundary may shift.
+// Each group of 32 lanes scores its own heads. For a Polaris prompt window,
+// 16 adjacent lanes share the same 64 keys across all three heads of one query.
 template <int H, int KEYS>
-__device__ __forceinline__ void gqa_prompt_scores(GqaTile<H, KEYS>& tile, const int4 q[][8], const float* qs, const float* ks, bool q4) {
-    constexpr int NK = KEYS / 16;
+__device__ __forceinline__ void gqa_prompt_scores(GqaTile<H, KEYS>& tile, const int4 q[][8], const float* qs, const float* ks, bool q4, int p0) {
+    constexpr bool window = GqaTile<H, KEYS>::wave_window;
+    constexpr int NK = window ? 4 : KEYS / 16;
     constexpr int NQ = GqaTile<H, KEYS>::heads_per_warp / 2;
-    const int h0 = (threadIdx.x >> 5) * (2 * NQ) + ((threadIdx.x & 31) >> 4), k0 = threadIdx.x & 15;
+    static_assert(!window || NQ == 3);
+    const int group = threadIdx.x >> 4;
+    const int h0 = window ? group * 3 : (threadIdx.x >> 5) * (2 * NQ) + (group & 1);
+    const int k0 = (threadIdx.x & 15) + (window && p0 >= 1024 ? group : 0);
 #ifdef __HIP__
     float dot[NQ][NK] = {}, partial[NQ][NK][2] = {};
 #else
@@ -6590,7 +7061,7 @@ __device__ __forceinline__ void gqa_prompt_scores(GqaTile<H, KEYS>& tile, const 
         #pragma unroll
         for (int k = 0; k < NK; ++k) v[k] = tile.k[k0 + k * 16][r];
         #pragma unroll
-        for (int i = 0; i < NQ; ++i) u[i] = q[h0 + i * 2][r];
+        for (int i = 0; i < NQ; ++i) u[i] = q[h0 + i * (window ? 1 : 2)][r];
 #ifdef __HIP__
         gqa_dot16(u, v, dot);
         if (q4 && (r & 1)) {
@@ -6625,11 +7096,13 @@ __device__ __forceinline__ void gqa_prompt_scores(GqaTile<H, KEYS>& tile, const 
     for (int k = 0; k < NK; ++k) {
         #pragma unroll
         for (int i = 0; i < NQ; ++i) {
-            const int h = h0 + i * 2, j = k0 + k * 16;
+            const int h = h0 + i * (window ? 1 : 2), j = k0 + k * 16;
 #ifdef __HIP__
             const float x = q4 ? partial[i][k][0] + partial[i][k][1] : dot[i][k];
             const float scale = q4 ? 0.08838834764831845f : ks[j];
-            reinterpret_cast<float*>(tile.p[h])[j] = __fmul_rn(x, qs[h] * scale);
+            // Store each wave's rows relative to its first aligned group of four keys.
+            const int wave_first = window && p0 >= 1024 ? group & ~3 : 0;
+            reinterpret_cast<float*>(tile.p[h])[j - wave_first] = __fmul_rn(x, qs[h] * scale);
 #else
             reinterpret_cast<float*>(tile.p[h])[j] = __fmul_rn(i2f_magic(dot[i][k]), qs[h] * ks[j]);
 #endif
@@ -6740,7 +7213,8 @@ __device__ __forceinline__ float gqa_group_softmax(float* p, int lane, int n, fl
             const int i = h * 32 + j * W + lane;
             float x = (!MASK || i < n) ? p[i] : -1e30f;
             if (MASK ? i < n && (uint32_t)(dist - i) < 1024 : WINDOW) {
-                if constexpr (PACKED) x += __ldg(rel + head * 1024 + (dist - i));
+                if constexpr (POLARIS && PACKED && WINDOW && !MASK) x += rel[h * HALF + j];
+                else if constexpr (PACKED) x += __ldg(rel + head * 1024 + (dist - i));
                 else x += rel_dot16(reinterpret_cast<const float4*>(rel) + (size_t)head * 4,
                                     reinterpret_cast<const float4*>(rel_proj_T), dist - i);
             }
@@ -6782,24 +7256,122 @@ __device__ __forceinline__ void gqa_prompt_probs(GqaTile<48, KEYS>& tile, float*
     constexpr int W = POLARIS ? 16 : 8;    // three softmax rounds per group of 32 lanes
     constexpr int NH = GqaTile<48, KEYS>::heads_per_warp;
     const int lane = threadIdx.x & (W - 1), wid = threadIdx.x >> 5;
+    constexpr bool window = GqaTile<48, KEYS>::wave_window;
+#ifdef __HIP__
+    constexpr int steps = window && !MASK ? 3 : 1;
+    #pragma unroll steps
+#else
     #pragma unroll 1
+#endif
     for (int i = 0; i < NH; i += 32 / W) {
-        const int qh = wid * NH + i + (threadIdx.x & 31) / W;
-        const int pos = p0 + qh / 3, shift = KEYS == 80 && p0 >= 1024 ? qh / 3 : 0;
+        const int qh = window ? (threadIdx.x / 16) * 3 + i / 2 : wid * NH + i + (threadIdx.x & 31) / W;
+        const int g = qh / 3;
+        const int pos = p0 + g, shift = KEYS == 80 && p0 >= 1024 ? g : 0;
         const int n = pos >= pos_base && pos < q_end ? min(64, min(pos + 1 - shift, split_end) - t0) : 0;
         const int h = (pos - pos_base) * 24 + blockIdx.x * 3 + qh % 3;
         float* pr = reinterpret_cast<float*>(tile.p[qh]);
         float m = KEYS == 80 ? -1e30f : sm[qh], l = KEYS == 80 ? 0.0f : sl[qh];
-        const float rescale = gqa_group_softmax<W, MASK, KEYS == 80>(pr + shift, lane, n, m, l, rel_bias, h, pos - t0 - shift);
+        const int offset = POLARIS ? shift & 3 : shift;
+        const float rescale = gqa_group_softmax<W, MASK, KEYS == 80>(pr + offset, lane, n, m, l,
+            (window && !MASK) ? rel_bias + 4 * (i / 2) : rel_bias, h, pos - t0 - shift);
         #pragma unroll
-        for (int j = lane; j < KEYS - 64; j += W) pr[j < shift ? j : j + 64] = 0.0f;
+        for (int j = lane; j < GqaTile<48, KEYS>::score_keys - 64; j += W) pr[j < offset ? j : j + 64] = 0.0f;
         if (lane == 0) { sm[qh] = m; sl[qh] = l; rs[qh] = rescale; }
     }
 }
 
+#ifdef __HIP__
+// A 16-lane row scores 16 keys across twelve heads. The low eight
+// heads repeat twice per row, the remaining four once per quad. All
+// 128 signed byte products sum exactly in FP32. Two conversions and
+// one ordinary MAC separate x's write from its first DPP read.
+template <int Z>
+__device__ __forceinline__ void gqa_score12(float (&d)[12], int k, int a, int b) {
+    float x, y, w;
+    asm(
+        "v_cvt_f32_i32_sdwa %12, sext(%15) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_%18\n\t"
+        "v_cvt_f32_i32_sdwa %13, sext(%16) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_%18\n\t"
+        "v_cvt_f32_i32_sdwa %14, sext(%17) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_%18\n\t"
+        "v_mac_f32 %0, %12, %14\n\t"
+        "v_mac_f32_dpp %1, %12, %14 row_ror:1\n\t"
+        "v_mac_f32_dpp %2, %12, %14 row_ror:2\n\t"
+        "v_mac_f32_dpp %3, %12, %14 row_ror:3\n\t"
+        "v_mac_f32_dpp %4, %12, %14 row_ror:4\n\t"
+        "v_mac_f32_dpp %5, %12, %14 row_ror:5\n\t"
+        "v_mac_f32_dpp %6, %12, %14 row_ror:6\n\t"
+        "v_mac_f32_dpp %7, %12, %14 row_ror:7\n\t"
+        "v_mac_f32_dpp %8, %13, %14 quad_perm:[0,0,0,0]\n\t"
+        "v_mac_f32_dpp %9, %13, %14 quad_perm:[1,1,1,1]\n\t"
+        "v_mac_f32_dpp %10, %13, %14 quad_perm:[2,2,2,2]\n\t"
+        "v_mac_f32_dpp %11, %13, %14 quad_perm:[3,3,3,3]\n\t"
+        : "+v"(d[0]), "+v"(d[1]), "+v"(d[2]), "+v"(d[3]),
+          "+v"(d[4]), "+v"(d[5]), "+v"(d[6]), "+v"(d[7]),
+          "+v"(d[8]), "+v"(d[9]), "+v"(d[10]), "+v"(d[11]),
+          "=&v"(x), "=&v"(y), "=&v"(w)
+        : "v"(a), "v"(b), "v"(k), "n"(Z));
+}
+
+template <int H, int KEYS>
+__device__ __forceinline__ void gqa_quad_scores(GqaTile<H, KEYS>& tile, const int4 q[][9], const float* qs, const float* ks) {
+    const int lane = threadIdx.x & 63, h0 = threadIdx.x / 64 * 12;
+    using Words = int __attribute__((ext_vector_type(4)));
+    float sums[12] = {};
+    #pragma unroll 1
+    for (int r = 0; r < 8; ++r) {
+        const Words v = __builtin_bit_cast(Words, tile.k[lane][r]);
+        const Words a = __builtin_bit_cast(Words, q[h0 + (lane & 7)][r]);
+        const Words b = __builtin_bit_cast(Words, q[h0 + 8 + (lane & 3)][r]);
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int w = v[m], qa = a[m], qb = b[m];
+            gqa_score12<0>(sums, w, qa, qb);
+            gqa_score12<1>(sums, w, qa, qb);
+            gqa_score12<2>(sums, w, qa, qb);
+            gqa_score12<3>(sums, w, qa, qb);
+        }
+    }
+    __syncthreads();     // every wave has consumed K, so scores may overwrite it
+    // Form rotated LDS indices here to keep both blocks resident on gfx803.
+    int base = h0, col = lane;
+    asm volatile("" : "+v"(base), "+v"(col));
+    #pragma unroll
+    for (int i = 0; i < 12; ++i) {
+        const int h = base + (i < 8 ? (col - i) & 7 : i);
+        reinterpret_cast<float*>(tile.p[h])[lane] = __fmul_rn(sums[i], qs[h] * ks[lane]);
+    }
+    __syncwarp();
+}
+
+// A four-lane team shares the V vectors for four consecutive keys. Group
+// four multiplies so each DPP source has at least two intervening VALUs
+// before the first broadcast, even when the compiler schedules them back to back.
+__device__ __forceinline__ float4 gqa_value4(int word, float sc) {
+    float4 v;
+    asm("v_mul_f32 %0, %4, %8\n\t"
+        "v_mul_f32 %1, %5, %8\n\t"
+        "v_mul_f32 %2, %6, %8\n\t"
+        "v_mul_f32 %3, %7, %8"
+        : "=&v"(v.x), "=&v"(v.y), "=&v"(v.z), "=&v"(v.w)
+        : "v"(i8_byte_to_f32(word, 0)), "v"(i8_byte_to_f32(word, 1)),
+          "v"(i8_byte_to_f32(word, 2)), "v"(i8_byte_to_f32(word, 3)), "v"(sc));
+    return v;
+}
+
+// Same FP32 multiply and add as native_mac. Each accumulator visits keys 0..3 in order.
+template <int J>
+__device__ __forceinline__ void gqa_mac4(float4& a, float4 v, float p) {
+    asm("v_mac_f32_dpp %0, %4, %8 quad_perm:[%9,%9,%9,%9]\n\t"
+        "v_mac_f32_dpp %1, %5, %8 quad_perm:[%9,%9,%9,%9]\n\t"
+        "v_mac_f32_dpp %2, %6, %8 quad_perm:[%9,%9,%9,%9]\n\t"
+        "v_mac_f32_dpp %3, %7, %8 quad_perm:[%9,%9,%9,%9]"
+        : "+&v"(a.x), "+&v"(a.y), "+&v"(a.z), "+&v"(a.w)
+        : "v"(v.x), "v"(v.y), "v"(v.z), "v"(v.w), "v"(p), "n"(J));
+}
+#endif
+
 // N2_GQ: positions per group. The launch covers positions max(pos_base, p_first) .. q_end - 1, group z starting at p_first + z * N2_GQ.
 // Prompt groups start on a multiple of 16. Small batches start at pos_base and may straddle the next multiple.
-template <int N2_GQ, int N2_GKEYS>
+template <int N2_GQ, int N2_GKEYS, bool quad>
 __device__ __forceinline__ void gqa_batch_stage1(
     const float* __restrict__ q_ready,      // packed queries for prompt groups, otherwise [T, 24, 128]
     const void* __restrict__ k_cache, const void* __restrict__ v_cache,
@@ -6839,9 +7411,8 @@ __device__ __forceinline__ void gqa_batch_stage1(
 #if defined(__HIP__) || defined(N2_BLACKWELL) || __CUDA_ARCH__ == 610
     // A whole prompt group can miss this split. With zero denominators the
     // reducer skips the 128 output floats per head, so only write the metadata.
-    // On Polaris this check slows the shared Q4/Q8 kernel on full windows.
-    if constexpr (N2_GQ == 16 && (!POLARIS || N2_GKEYS == 64)) {
-        if (!q4 && beg0 >= t_end) {
+    if constexpr (N2_GQ == 16) {
+        if ((!q4 || Tile::wave_window) && beg0 >= t_end) {
             const int pos = p0 + tid / 3;
             if (tid < N2_GQH && pos >= pos_base && pos < q_end) {
                 const size_t h = ((size_t)(pos - pos_base) * 24 + kh * 3 + tid % 3) * 16 + sp;
@@ -6859,7 +7430,8 @@ __device__ __forceinline__ void gqa_batch_stage1(
     #define N2_GSHIFT(g) (window > 0 ? max(0, N2_GPOS(g) + 1 - window) - first0 : (N2_GEXTRA(g) ? sp : 0))
     #define N2_GVALID(g) (N2_GPOS(g) >= pos_base && N2_GPOS(g) < q_end)
 
-    __shared__ int4 s_q[N2_GQH][8];
+    // Pad Q for the eight different row addresses in a Polaris DPP rotation.
+    __shared__ int4 s_q[N2_GQH][quad ? 9 : 8];
     __shared__ float s_qsc[N2_GQH];
     __shared__ Tile tile;
     auto& s_p = tile.p;
@@ -6868,8 +7440,8 @@ __device__ __forceinline__ void gqa_batch_stage1(
     __shared__ float s_vsc[4][N2_GKEYS];
     __shared__ const uint8_t* s_vrow[N2_GKEYS];
 
-    // In global attention, read V once and share Q4 unpacking across the eight groups of 32 lanes.
-    constexpr bool share_v = POLARIS && N2_GQ == 16 && N2_GKEYS == 64;
+    // Read V once and share Q4 unpacking across the eight groups of 32 lanes.
+    constexpr bool share_v = POLARIS && N2_GQ == 16;
     struct alignas(16) Values { int32_t word[4]; };
     __shared__ Values s_v[share_v ? N2_GKEYS / 4 : 1][32];
 
@@ -6883,7 +7455,7 @@ __device__ __forceinline__ void gqa_batch_stage1(
         }
         if (tid < N2_GQH) {
             s_qsc[tid] = N2_GVALID(tid / 3) ? __ldg(pack + (tid / 3) * N2_Q_PACK + 24 * 32 + kh * 3 + tid % 3) : 0.0f;
-            s_m[tid] = -1e30f; s_l[tid] = 0.0f;
+            if constexpr (!Tile::wave_window) { s_m[tid] = -1e30f; s_l[tid] = 0.0f; }
         }
     } else {
         #pragma unroll 1
@@ -6898,16 +7470,67 @@ __device__ __forceinline__ void gqa_batch_stage1(
             }
         }
     }
-    // Each warp accumulates NH consecutive query heads, four dimensions per lane.
+    // Each lane keeps NH groups of four output channels. Polaris prompt
+    // groups assign two groups per head, all other paths one.
     float4 acc[NH];
     #pragma unroll
     for (int i = 0; i < NH; ++i) acc[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    __syncthreads();
+    // Windows publish Q together with K before scoring.
+    if constexpr (!Tile::wave_window) __syncthreads();
 
     // The last query has the latest start and the longest split, which can need one more tile.
     const int last = t_end - 1 - p0;
     const int longest = split + N2_GEXTRA(last);
     const int t_stop = min(t_end, beg0 + longest);
+    // Share each V vector across all twelve heads in a Polaris wave.
+    static_assert(!quad || (POLARIS && NH == 6 && N2_GKEYS == 64));
+    const int vh = tid / 64 * 12 + (tid & 3) * 3;
+#ifdef __HIP__
+    // Fetch the next tile while the current one is scored. Eight lanes
+    // cover one 128-byte row, interleaving four rows for packed LDS writes.
+    struct Next { int4 k, v; float ks, vs; } next[2];
+    const int col = tid / 4 & 7, row0 = (tid / 32) * 4 + (tid & 3);
+    auto fetch = [&](int first) __attribute__((always_inline)) {
+        // Most global tiles lie entirely in the resident cache.
+        if (min(t_stop, min(pos_base, vram_rows)) - first >= 64) {
+            // A descriptor starts at head kh. End it after that same head
+            // of the last row, including when row 63 ends the allocation.
+            constexpr int heads = 63 * 8 + 1;
+            const size_t row = (size_t)first * 8 + kh;
+            auto data = [&](const void* p) {
+                return __builtin_amdgcn_make_buffer_rsrc((void*)((const int4*)p + row * 8), 0, heads * 128, 0x00027000);
+            };
+            auto scales = [&](const float* p) {
+                return __builtin_amdgcn_make_buffer_rsrc((void*)(p + row), 0, heads * 4, 0x00027000);
+            };
+            const unsigned off = row0 * 1024 + col * 16;
+            #pragma unroll
+            for (int z = 0; z < 2; ++z) {
+                next[z].k = __builtin_bit_cast(int4, __builtin_amdgcn_raw_buffer_load_b128(data(k_cache), off, z * 32768, 0));
+                next[z].v = __builtin_bit_cast(int4, __builtin_amdgcn_raw_buffer_load_b128(data(v_cache), off, z * 32768, 0));
+                next[z].ks = __int_as_float(__builtin_amdgcn_raw_buffer_load_b32(scales(k_cache_sc), row0 * 32, z * 1024, 0));
+                next[z].vs = __int_as_float(__builtin_amdgcn_raw_buffer_load_b32(scales(v_cache_sc), row0 * 32, z * 1024, 0));
+            }
+            return;
+        }
+        #pragma unroll
+        for (int z = 0; z < 2; ++z) {
+            const int t = first + row0 + z * 32;
+            next[z] = {};     // pad short tiles before the last group of four MACs
+            if (t >= t_stop) continue;
+            const bool stage = t >= pos_base, tail = t >= vram_rows;
+            const size_t row = (size_t)(stage ? t - pos_base : t) * 8 + kh;
+            const void* kc = stage ? k_stage : tail ? k_tail : k_cache;
+            const void* vc = stage ? v_stage : tail ? v_tail : v_cache;
+            next[z].k = __ldg(reinterpret_cast<const int4*>(kc) + row * 8 + col);
+            next[z].v = __ldg(reinterpret_cast<const int4*>(vc) + row * 8 + col);
+            next[z].ks = __ldg((stage ? k_stage_sc : tail ? k_tail_sc : k_cache_sc) + row);
+            next[z].vs = __ldg((stage ? v_stage_sc : tail ? v_tail_sc : v_cache_sc) + row);
+        }
+    };
+    if constexpr (quad) fetch(beg0);
+#endif
+
     #pragma unroll 1
     for (int t0 = beg0; t0 < t_stop; t0 += 64) {
         const int n_keys = min(t_end - t0, N2_GSHIFT(last) + min(64, beg0 + longest - t0));
@@ -6915,6 +7538,18 @@ __device__ __forceinline__ void gqa_batch_stage1(
         // Only the first thread for a key saves its V address and scales.
         const bool paired = !POLARIS && N2_GKEYS == 64 && q4;
         const int key = paired ? tid & 63 : tid;
+#ifdef __HIP__
+        if constexpr (quad) {
+            #pragma unroll
+            for (int z = 0; z < 2; ++z) {
+                const int r = row0 + z * 32;
+                const Next& a = next[z];
+                tile.k[r][col] = a.k;
+                s_v[r / 4][col * 4 + (r & 3)] = {{a.v.x, a.v.y, a.v.z, a.v.w}};
+                if (!col) { s_ks[r] = __fmul_rn(a.ks, inv_sqrt_d); s_vsc[0][r] = a.vs; }
+            }
+        } else
+#endif
         if (key < n_keys) {
             const int t = t0 + key;
             const bool stg = t >= pos_base;
@@ -7017,7 +7652,7 @@ __device__ __forceinline__ void gqa_batch_stage1(
             }
         };
         // The barrier in gqa_prompt_scores makes V visible to the whole block.
-        if constexpr (share_v) {
+        if constexpr (share_v && !quad) {
             #pragma unroll
             for (int i = wid; i < N2_GKEYS / 4; i += n2_launch::GqaPromptThreads / 32) {
                 if (i * 4 >= n_keys) continue;
@@ -7028,29 +7663,52 @@ __device__ __forceinline__ void gqa_batch_stage1(
                 s_v[k4][lane] = v;
             }
         }
+        // Each 16-lane group owns one query, three heads and four keys per lane.
+        // Issue the bias loads before scoring. The moving window keeps the same
+        // distance for all sixteen queries, while the initial prefix grows by one.
+        const bool full_window = (p0 >= 1024 || p0 - beg0 >= 63) && p0 >= pos_base && t_end == p0 + N2_GQ;
+        float bias[12];
+        if (Tile::wave_window && full_window) {
+            const int g = tid / 16;
+            const int row = (p0 + g - pos_base) * 24 + kh * 3;
+            const int dist = p0 - beg0 + (p0 < 1024 ? g : 0) - tid % 16;
+            #pragma unroll
+            for (int i = 0; i < 12; ++i) {
+                const int col = dist - (i % 4) * 16;
+                bias[i] = __ldg(rel + (row + i / 4) * 1024 + col);
+            }
+        }
         if constexpr (Tile::tiled) {
 #ifdef N2_BLACKWELL
             if (!q4) gqa_prompt_scores_q8(tile, s_q, s_qsc, s_ks);
 #else
-            if (POLARIS && q4) gqa_prompt_scores(tile, s_q, s_qsc, s_ks, true);
+#ifdef __HIP__
+            if constexpr (quad) {
+                if (t0 + 64 < t_stop) fetch(t0 + 64);
+                gqa_quad_scores(tile, s_q, s_qsc, s_ks);
+            } else
+#endif
+            if (POLARIS && q4) gqa_prompt_scores(tile, s_q, s_qsc, s_ks, true, p0);
             else if (!q4) {
 #if !defined(__HIP__) && !defined(N2_BLACKWELL) && __CUDA_ARCH__ == 610
                 if constexpr (N2_GQ == 16 && N2_GKEYS == 80)
                     gqa_window_scores_61(tile, s_q, s_qsc, s_ks, p0);
                 else
 #endif
-                    gqa_prompt_scores(tile, s_q, s_qsc, s_ks, false);
+                    gqa_prompt_scores(tile, s_q, s_qsc, s_ks, false, p0);
             }
 #endif
         }
         // A warp without outputs must still help score keys in the next tile.
-        if (wid * NH < (t_end - p0) * 3) {
+        // Keep the entire wave active when the last one to three query positions
+        // need quad broadcasts. The masked softmax zeros every unused head.
+        if ((share_v ? (wid & ~1) : wid) * NH < (t_end - p0) * 3) {
             // 2. Each warp computes softmax for its own accumulators, so a warp barrier suffices here.
             if constexpr (N2_GQ == 16) {
                 // A full window always uses bias. Distant global tiles never do.
                 const bool full = N2_GKEYS == 80 ? p0 >= 1024 : n_keys == 64 && p0 - t0 >= 1024 + 63;
-                if (full && p0 >= pos_base && t_end == p0 + N2_GQ)
-                    gqa_prompt_probs<false>(tile, s_m, s_l, s_rs, rel, p0, pos_base, q_end, t0, beg0 + split);
+                if (Tile::wave_window ? full_window : (full && p0 >= pos_base && t_end == p0 + N2_GQ))
+                    gqa_prompt_probs<false>(tile, s_m, s_l, s_rs, Tile::wave_window ? bias : rel, p0, pos_base, q_end, t0, beg0 + split);
                 else
                     gqa_prompt_probs<true>(tile, s_m, s_l, s_rs, rel, p0, pos_base, q_end, t0, beg0 + split);
             } else {
@@ -7088,25 +7746,50 @@ __device__ __forceinline__ void gqa_batch_stage1(
             // 3. Use shared V or fetch four values ahead, keeping the original key order.
             #pragma unroll
             for (int i = 0; i < NH; ++i) {
-                const float rs = N2_GQ == 16 && N2_GKEYS == 80 ? 1.0f : s_rs[wid * NH + i];
+                const float rs = N2_GQ == 16 && N2_GKEYS == 80 ? 1.0f : s_rs[share_v ? vh + i / 2 : wid * NH + i];
                 if (N2_GQ == 16 || rs != 1.0f) { acc[i].x *= rs; acc[i].y *= rs; acc[i].z *= rs; acc[i].w *= rs; }
             }
+            // Keep V in absolute key order and start at this wave's first score group.
+            const int first4 = Tile::wave_window && p0 >= 1024 ? tid / 64 : 0;
+            const int end = Tile::wave_window ? min(n_keys, 4 * first4 + Tile::score_keys) : n_keys;
             int32_t words[4];
             if (!share_v) load_values(0, words);
             #pragma unroll 1
-            for (int k4 = 0; k4 * 4 < n_keys; ++k4) {
+            for (int k4 = first4; k4 * 4 < end; ++k4) {
+#ifdef __HIP__
+                if constexpr (share_v) {
+                    // Each lane supplies eight channels for one of four keys.
+                    // The MACs broadcast those channels in the original key order.
+                    const int d4 = (tid & 63) / 4, j = tid & 3, v = (d4 / 4) * 4 + j;
+                    const float sc0 = s_vsc[q4 ? d4 / 8 : 0][4 * k4 + j];
+                    const float sc1 = s_vsc[q4 ? d4 / 8 + 2 : 0][4 * k4 + j];
+                    const float4 v0 = gqa_value4(quad ? s_v[k4][v].word[d4 & 3] : s_v[k4][d4].word[j], sc0);
+                    const float4 v1 = gqa_value4(quad ? s_v[k4][v + 16].word[d4 & 3] : s_v[k4][d4 + 16].word[j], sc1);
+                    #pragma unroll
+                    for (int i = 0; i < 3; ++i) {
+                        const float4 p = s_p[vh + i][k4 - first4];
+                        float4& a = acc[2 * i];
+                        float4& b = acc[2 * i + 1];
+                        gqa_mac4<0>(a, v0, p.x); gqa_mac4<0>(b, v1, p.x);
+                        gqa_mac4<1>(a, v0, p.y); gqa_mac4<1>(b, v1, p.y);
+                        gqa_mac4<2>(a, v0, p.z); gqa_mac4<2>(b, v1, p.z);
+                        gqa_mac4<3>(a, v0, p.w); gqa_mac4<3>(b, v1, p.w);
+                    }
+                    continue;
+                }
+#endif
                 float vv[4][4];
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int32_t word = share_v ? s_v[k4][lane].word[j] : words[j];
+                    const int32_t word = words[j];
                     const float sc = s_vsc[q4 ? lane >> 3 : 0][k4 * 4 + j];
                     #pragma unroll
                     for (int d = 0; d < 4; ++d) vv[j][d] = __fmul_rn(i8_byte_to_f32(word, d), sc);
                 }
-                if (!share_v && (k4 + 1) * 4 < n_keys) load_values((k4 + 1) * 4, words);
+                if ((k4 + 1) * 4 < end) load_values((k4 + 1) * 4, words);
                 #pragma unroll
                 for (int i = 0; i < NH; ++i) {
-                    const float4 p = s_p[wid * NH + i][k4];
+                    const float4 p = s_p[wid * NH + i][k4 - first4];
                     float4 a = acc[i];
                     a.x = native_mac(p.w, vv[3][0], native_mac(p.z, vv[2][0], native_mac(p.y, vv[1][0], native_mac(p.x, vv[0][0], a.x))));
                     a.y = native_mac(p.w, vv[3][1], native_mac(p.z, vv[2][1], native_mac(p.y, vv[1][1], native_mac(p.x, vv[0][1], a.y))));
@@ -7122,11 +7805,12 @@ __device__ __forceinline__ void gqa_batch_stage1(
 
     #pragma unroll
     for (int i = 0; i < NH; ++i) {
-        const int qh = wid * NH + i, g = qh / 3;
+        const int qh = share_v ? vh + i / 2 : wid * NH + i, g = qh / 3;
+        const int d4 = share_v ? (tid & 63) / 4 + (i & 1) * 16 : lane;
         if (N2_GVALID(g)) {
             const size_t h = ((size_t)(N2_GPOS(g) - pos_base) * 24 + kh * 3 + qh % 3) * 16 + sp;
-            reinterpret_cast<float4*>(part_out + h * 128)[lane] = acc[i];
-            if (lane == 0) { part_m[h] = s_m[qh]; part_l[h] = s_l[qh]; }
+            reinterpret_cast<float4*>(part_out + h * 128)[d4] = acc[i];
+            if (d4 == 0) { part_m[h] = s_m[qh]; part_l[h] = s_l[qh]; }
         }
     }
 }
@@ -7141,7 +7825,8 @@ extern "C" __global__ void N2_LAUNCH_BOUNDS(__VA_ARGS__) NAME( \
     const float* __restrict__ k_tail_sc, const float* __restrict__ v_tail_sc, int vram_rows, \
     const int* __restrict__ d_pos_ptr \
 ) { \
-    gqa_batch_stage1<GQ, KEYS>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, k_stage, v_stage, k_stage_sc, v_stage_sc, \
+    gqa_batch_stage1<GQ, KEYS, POLARIS && (KEYS == 64) && !(Q4)>( \
+                              q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, k_stage, v_stage, k_stage_sc, v_stage_sc, \
                               rel, rel_proj_T, part_out, part_m, part_l, pos_base, window, kv_cap, Q4, p_first, q_end, \
                               k_tail, v_tail, k_tail_sc, v_tail_sc, vram_rows, d_pos_ptr); \
 }

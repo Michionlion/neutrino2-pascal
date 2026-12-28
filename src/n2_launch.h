@@ -57,13 +57,15 @@ constexpr int GateUpBlocks = 72 / GateUpTiles;
 // Interleave expert slots after each run of adjacent gate-up blocks.
 constexpr int GateUpRun = POLARIS ? 4 : GateUpBlocks;
 static_assert(GateUpBlocks % GateUpRun == 0);
-// Polaris shares one 64-row group across the block. CUDA handles one group per warp.
+// Polaris shares one group across a block. CUDA uses one per warp on the narrow path.
 constexpr int DenseWarps = POLARIS ? 8 : 4, DenseThreads = DenseWarps * 32;
 enum : int { DenseGroups = POLARIS ? 1 : DenseWarps };
 // SM120 trades a fourth resident block for enough registers to accumulate
 // complete rows. The smaller row tiles also expose more blocks on short prompts.
 constexpr int DenseMinBlocks = BLACKWELL ? 3 : 4;
 constexpr int DenseRows = POLARIS || BLACKWELL ? 2 : 3;
+// Number of 32-row tiles per block in the wide Q and O projections.
+enum : int { WideRows = POLARIS ? 3 : 4 };
 // The 32-token tile keeps more blocks resident for short prompts. Longer prompts reuse weights across 64 tokens.
 constexpr int WideQKV = 64, WideO = POLARIS ? 64 : BLACKWELL ? 48 : 32;
 enum : int { WideStart = WideQKV + WideQKV / 2 + 1 };

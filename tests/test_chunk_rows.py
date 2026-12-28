@@ -1,4 +1,4 @@
-"""Build src/test_chunk_rows.cpp for both CUDA targets with empty kernels and run it. Needs no GPU, weights or CUDA."""
+"""Build src/test_chunk_rows.cpp for each target with empty kernels and run it. Needs no GPU, weights or SDK."""
 
 import os
 from pathlib import Path
@@ -31,6 +31,9 @@ class ChunkRowsTest(unittest.TestCase):
 
     def test_blackwell(self):
         self.run_target("Blackwell", "-DN2_BLACKWELL=1")
+
+    def test_polaris(self):
+        self.run_target("Polaris", "-DN2_TEST_POLARIS=1")
 
 
 if __name__ == "__main__":

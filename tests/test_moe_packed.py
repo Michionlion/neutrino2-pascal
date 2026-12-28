@@ -1,4 +1,4 @@
-"""CPU checks of the packed Polaris expert kernels for single-token decode and groups of 3 to 16.
+"""CPU checks of the packed Polaris expert kernels for single-token decode and groups of 3 to 16 and 32.
 
 Compiles the kernel source with the host C++ compiler. Fibers stand in for the 256 threads of a block, and inline gfx803
 instructions become their integer definitions. An independent decoder supplies the expected bits of each row.
@@ -73,6 +73,7 @@ uint32_t __builtin_amdgcn_perm(uint32_t s0, uint32_t s1, uint32_t sel) {
     }
     return r;
 }
+// Discard the metadata byte before sign-extending the two MAD operands.
 int64_t i24(uint32_t v) { return int32_t(v << 8) >> 8; }
 int mad_i24(uint32_t a, uint32_t b, uint32_t c) { return int(uint32_t(i24(a) * i24(b)) + c); }
 
@@ -80,14 +81,29 @@ int fault;
 struct { int x, y; } threadIdx, blockIdx, blockDim;
 constexpr int MAX = 256;
 ucontext_t scheduler, fiber[MAX];
-bool done[MAX];
+bool done[MAX], waiting[MAX];
 void (*body)();
 void enter() { body(); done[threadIdx.x] = true; }
-void __syncthreads() { swapcontext(&fiber[threadIdx.x], &scheduler); }
+void wave_sync() { swapcontext(&fiber[threadIdx.x], &scheduler); }
+void __syncthreads() { waiting[threadIdx.x] = true; wave_sync(); }
+// A wave can finish its ballots while a neighboring wave skips them on split chunks.
+int accepted, rejected;
+uint64_t __ballot(int v) {
+    static uint64_t votes[MAX / 64];
+    const int lane = threadIdx.x & 63;
+    uint64_t& mask = votes[threadIdx.x / 64];
+    const uint64_t bit = uint64_t(1) << lane;
+    if (v) mask |= bit; else mask &= ~bit;
+    wave_sync();
+    const uint64_t r = mask;
+    wave_sync();
+    if (!lane) ++(r ? rejected : accepted);
+    return r;
+}
 template <class T> T broadcast(T value, int source) {
     static T data[MAX];
-    data[threadIdx.x] = value; __syncthreads();
-    T r = data[source]; __syncthreads();
+    data[threadIdx.x] = value; wave_sync();
+    T r = data[source]; wave_sync();
     return r;
 }
 // A wave has one scalar buffer descriptor shared by two logical warps.
@@ -105,25 +121,32 @@ int __syncthreads_or(int v) {
     any = 0; __syncthreads();
     return r;
 }
-// Every live fiber runs up to its next barrier before any passes it. Odd phases run backwards to expose missing barriers.
-void block(int threads, int x, void (*f)()) {
+// Let one 64-lane wave reach the next block barrier before the others.
+// A ballot, shuffle or readfirstlane synchronizes only its own wave.
+void block(int threads, int x, void (*f)(), int y = 1) {
     static std::vector<char> stacks(MAX * 65536);
-    body = f; blockDim.x = threads; blockIdx = {x, 1};
+    body = f; blockDim.x = threads; blockIdx = {x, y};
     for (int t = 0; t < threads; ++t) {
-        done[t] = false;
+        done[t] = waiting[t] = false;
         getcontext(&fiber[t]);
         fiber[t].uc_stack.ss_sp = &stacks[t * 65536]; fiber[t].uc_stack.ss_size = 65536; fiber[t].uc_link = &scheduler;
         makecontext(&fiber[t], enter, 0);
     }
     for (int phase = 0, live = threads; live; ++phase) {
-        live = 0;
-        for (int i = 0; i < threads; ++i) {
-            const int t = phase & 1 ? threads - 1 - i : i;
-            if (done[t]) continue;
-            threadIdx.x = t;
-            swapcontext(&scheduler, &fiber[t]);
-            live += !done[t];
+        for (int wave = 0; wave < threads; wave += 64) {
+            for (bool active = true; active;) {
+                active = false;
+                for (int i = wave; i < wave + 64; ++i) {
+                    const int t = phase & 1 ? threads - 1 - i : i;
+                    if (done[t] || waiting[t]) continue;
+                    threadIdx.x = t;
+                    swapcontext(&scheduler, &fiber[t]);
+                    live -= done[t];
+                    active |= !done[t] && !waiting[t];
+                }
+            }
         }
+        std::fill_n(waiting, threads, false);
     }
 }
 template <int NW, int NSUB, bool X> void moe_pair_sums(const uint8_t*, int, const int4*, const int*, int, const uint32_t*, float*) { std::abort(); }
@@ -158,8 +181,8 @@ void decode(const uint8_t* p, int rate, int lane, int8_t* out) {
 
 constexpr int H = 2304, EID = 5, LIMIT = 39399, OFFSET = 4096;
 std::mt19937 rng(20261226);
-int nsub, segments[1] = {2}, order_matters, splits, plain;
-int4 info[2];
+int nsub, segments[1] = {3}, order_matters, splits, plain;
+int4 info[3];
 std::vector<int> entries;
 std::vector<int4> x;
 std::vector<float> packed, out;
@@ -167,23 +190,36 @@ std::vector<uint8_t> pay;
 std::vector<uint16_t> al;
 uint4 meta[128];
 
-template <int NT, int NSUB> void run(int cnt, int rate, int mode, const std::vector<int8_t>& w) {
+template <int NT, int NSUB> void run(int cnt, int rate, int mode, const std::vector<int8_t>& w, bool owner = false) {
     nsub = NSUB;
-    // Segment 1 of 2, a shuffled choice of tokens and slots, and a list offset. Segment 0 is never launched.
-    info[1] = {EID, cnt, 3, 0};
-    std::vector<int> tokens(24);
-    for (int i = 0; i < 24; ++i) tokens[i] = i;
+    // Segment zero is never launched. A 32-token run uses two neighboring
+    // segments with 16 independent packed inputs apiece. Only the first
+    // one owns output rows. Shuffle the token and slot for each entry.
+    info[1] = {EID, cnt == 32 ? 16 : cnt, 3, cnt == 32 ? 1 : 0};
+    info[2] = {EID, 16, 19, 2};
+    std::vector<int> tokens(40);
+    for (int i = 0; i < 40; ++i) tokens[i] = i;
     std::shuffle(tokens.begin(), tokens.end(), rng);
     entries.assign(3 + cnt, 0);
     for (int t = 0; t < cnt; ++t) entries[3 + t] = tokens[t] * 8 + rng() % 8;
-    x.assign(24 * 8 * NSUB * N2_XQ, {});
+    x.assign(40 * 8 * NSUB * N2_XQ, {});
     std::normal_distribution<float> normal(0, 41);
-    float scale[16][4];
+    float scale[32][4];
     for (int t = 0; t < cnt; ++t) for (int s = 0; s < NSUB; ++s) {
         int4* src = &x[((NSUB == 4 ? entries[3 + t] >> 3 : entries[3 + t]) * NSUB + s) * N2_XQ];
         int8_t* v = reinterpret_cast<int8_t*>(src);
         const int8_t* u = &w[((t * 37 % 32) * NSUB + s) * 576];      // a row of the first block
-        for (int i = 0; i < 576; i += 4) for (int norm = LIMIT + 1, pass = 0; norm > LIMIT; ++pass) {
+        if (mode == 3) {
+            if (s == 0 && t == (owner ? 15 : cnt - 1)) {
+                std::fill_n(v, 8, -50);         // 8 * 82 * -50 = -32800, needs four-product dots
+                std::fill_n(v + 64, 4, 127);    // 4 * 82 * 127 = 41656, needs two-product dots
+                std::fill_n(v + 76, 4, 127);    // same, in the second codeword of the next pair
+                std::fill_n(v + 128, 4, -49);
+                std::fill_n(v + 132, 4, -50);   // limit 106 equals the rounded sum, safe to combine
+                // The dot fits (25256), but the four low products sum to 41656 and would carry.
+                for (int i = 192; i < 200; ++i) v[i] = i & 2 ? 127 : -50;
+            }
+        } else for (int i = 0; i < 576; i += 4) for (int norm = LIMIT + 1, pass = 0; norm > LIMIT; ++pass) {
             norm = 0;
             for (int b = i; b < i + 4; ++b) {
                 if (!pass) v[b] = mode == 0 ? std::max(-127, std::min(127, (int)normal(rng))) : mode == 1 ? (u[b] < 0) == (t & 1) ? 127 : -127 : t & 1 ? -u[b] : u[b];
@@ -196,16 +232,36 @@ template <int NT, int NSUB> void run(int cnt, int rate, int mode, const std::vec
         scale[t][s] = t % 4 == 3 || cnt - t == 1 ? std::ldexp(1.0f + (rng() % 1000) / 1000.0f, s % 2 ? -18 : -(int)(rng() % 3)) : (t + mode) % NSUB == s;
         src[36].x = bits<int>(scale[t][s]);
     }
-    packed.assign(2 * NSUB * NT * n2_launch::MoEPack, NAN);
-    for (int b = 0; b < NSUB * 9; ++b)
-        block(NT * 16, b, [] { n2_moe_pack(nsub, segments, info, entries.data(), x.data(), packed.data(), LIMIT); });
-    for (int s = 0; s < NSUB; ++s) for (int k = 0; k < 9; ++k)
-        ++(bits<int>(packed[((NSUB + s) * n2_launch::MoEPack + n2_launch::MoEFlags) * NT + k]) ? splits : plain);
+    packed.assign(3 * NSUB * NT * n2_launch::MoEPack, NAN);
+    for (int y = 1; y <= (cnt == 32 ? 2 : 1); ++y) {
+        for (int b = 0; b < NSUB * 9; ++b)
+            block(NT * 16, b, [] { n2_moe_pack(nsub, segments, info, entries.data(), x.data(), packed.data(), LIMIT); }, y);
+        for (int s = 0; s < NSUB; ++s) {
+            const int* rows = reinterpret_cast<const int*>(&packed[(y * NSUB + s) * n2_launch::MoEPack * NT]);
+            for (int k = 0; k < 9; ++k) ++(rows[n2_launch::MoEFlags * NT + k] ? splits : plain);
+            if (!fault && mode == 3 && s == 0 && cnt == 32) {
+                // Chunk 1 has 4 * 127^2 in each pair, giving a limit of 32.
+                for (int q = 0; q < 4; ++q) {
+                    const int tag = (owner ? y == 1 : y == 2) ? 0 : 127;
+                    for (int t = 0; t < NT; ++t) assert((rows[(32 + 2 * q) * NT + t] >> 24) == tag);
+                }
+            }
+            for (int t = info[y].y; t < NT; ++t) {
+                for (int r = 0; r < n2_launch::MoEFlags; ++r) assert(rows[r * NT + t] == rows[r * NT]);
+                assert(rows[n2_launch::MoEScales * NT + t] == bits<int>(scale[0][s]));
+            }
+        }
+    }
 
     const float untouched = -12345.0f;
-    out.assign(24 * 8 * H, untouched);
+    out.assign(40 * 8 * H, untouched);
     meta[EID] = {NSUB == 4 ? (uint32_t)rate : 0, NSUB == 2 ? (uint32_t)rate : 0, NSUB == 4 ? OFFSET : 0u, NSUB == 2 ? OFFSET : 0u};
     constexpr int ROWS = 256 / NSUB, last = H / ROWS - 1;
+    if (cnt == 32) {
+        block(256, last, [] { moe_grouped<NT, 8, NSUB, NSUB == 2>(pay.data(), al.data(), meta, segments, info, entries.data(),
+            reinterpret_cast<const int4*>(packed.data()), reinterpret_cast<const uint32_t*>(book), out.data()); }, 2);
+        for (float v : out) if (v != untouched) { printf("wrong output from the inactive partner\n"); exit(1); }
+    }
     for (int b : {0, last / 2, last})
         block(256, b, [] { moe_grouped<NT, 8, NSUB, NSUB == 2>(pay.data(), al.data(), meta, segments, info, entries.data(),
             reinterpret_cast<const int4*>(packed.data()), reinterpret_cast<const uint32_t*>(book), out.data()); });
@@ -232,6 +288,32 @@ template <int NT, int NSUB> void run(int cnt, int rate, int mode, const std::vec
     for (float v : out) if (v != untouched) { printf("wrong output: stray write at count %d\n", cnt); exit(1); }
 }
 
+// Only lane 63 of the first wave has large codewords. The last
+// active token in the selected segment sets the bound. Padding duplicates the zero first token.
+void guarded_dots() {
+    constexpr int NSUB = 4, rate = 8;
+    memset(book, 82, sizeof book);
+    memset(book[0], 1, 4);
+    pay.assign(OFFSET + 72 * NSUB * rate * 576, 0);
+    uint8_t* p = &pay[OFFSET + NSUB * rate * 576];   // second tile, first sub-block
+    // A leading byte of 11 selects two codewords with four +82 weights each.
+    for (int k = 0; k < 4; ++k) p[k * rate * 64 + 31 * 16 + 3] = 11;
+    p[rate * 64 + 31 * 16 + 1] = 11;  // codewords 2 and 3 of chunk 1
+    std::vector<int8_t> w(H * NSUB * 576, 1);
+    decode(p, rate, 31, &w[63 * NSUB * 576]);
+    for (int cnt : {13, 14, 15, 16, 32}) for (int owner = 0; owner <= (cnt == 32); ++owner) {
+        accepted = rejected = splits = plain = 0;
+        run<16, NSUB>(cnt, rate, 3, w, owner);
+        // Two eight-product rejections at lane 63. In the paired path,
+        // each of the three blocks also rejects both tagged pairs.
+        const int groups = cnt == 32 ? 2 : 1;
+        assert(splits == 1 && plain == groups * 4 * 9 - 1);
+        assert(rejected == (cnt == 32 ? 8 : 2));
+        assert(accepted + rejected == groups * 3 * (4 * 9 - (cnt != 32)) * 8);
+    }
+    printf("PASS eight-product guard and both fallbacks at counts 13-16 and 32\n");
+}
+
 template <int NSUB> void projection() {
     for (int rate = 4; rate <= 8; ++rate) {
         pay.resize(OFFSET + 72 * NSUB * rate * 576);
@@ -240,8 +322,11 @@ template <int NSUB> void projection() {
         constexpr int ROWS = 256 / NSUB, last = H / ROWS - 1;
         for (int b : {0, last / 2, last}) for (int row = b * ROWS; row < (b + 1) * ROWS; ++row) for (int s = 0; s < NSUB; ++s)
             decode(&pay[OFFSET + (row / 32 * NSUB + s) * rate * 576], rate, row % 32, &w[(row * NSUB + s) * 576]);
-        for (int mode = 0; mode < 3; ++mode) for (int cnt = 3; cnt <= 16; ++cnt)
-            if (cnt <= 8) run<8, NSUB>(cnt, rate, mode, w); else run<16, NSUB>(cnt, rate, mode, w);
+        for (int mode = 0; mode < 3; ++mode) {
+            for (int cnt = 3; cnt <= 16; ++cnt)
+                if (cnt <= 8) run<8, NSUB>(cnt, rate, mode, w); else run<16, NSUB>(cnt, rate, mode, w);
+            run<16, NSUB>(32, rate, mode, w);
+        }
     }
 }
 
@@ -302,16 +387,17 @@ void single_token() {
 
 int main(int argc, char** argv) {
     fault = argc > 1 ? std::atoi(argv[1]) : 0;
+    al.assign(128 * H, 0x4000);
+    guarded_dots();
     // A codebook with FV5.1's largest squared norm, which gives its cutoff of 39399.
     for (auto& c : book) for (int n = 1 << 20; n > 27251;) { n = 0; for (int8_t& v : c) { v = int(rng() % 255) - 127; n += v * v; } }
     const int8_t widest[4] = {107, -105, 69, 4};
     memcpy(book[7], widest, 4);
-    al.resize(128 * H);
     for (uint16_t& v : al) v = 0x4000 + rng() % 0x1000;
     single_token();
     projection<4>();
     projection<2>();
-    printf("PASS counts 3-16, %d split and %d plain chunks, order matters in %d sums\n", splits, plain, order_matters);
+    printf("PASS counts 3-16 and 32, %d split and %d plain chunks, order matters in %d sums\n", splits, plain, order_matters);
     return !(splits && plain && order_matters);
 }
 """
@@ -378,8 +464,11 @@ def device_code(text):
 
     code = re.sub(r'\basm\(".*?\);(?=\s*(?:\n|//))', emulate, code, flags=re.S)
     code = code.replace("__builtin_assume(", "assert(")
-    code = code.replace("using Row = int __attribute__((ext_vector_type(ACTIVE)));",
-                        "struct Row { int v[ACTIVE]; int operator[](int i) const { return v[i]; } };")
+    # Mark just the barrier that publishes the staged codebook.
+    code = re.sub(r"(n2_launch::MoEPack;\s*)__syncthreads\(\)", r"\1/* LUT */ __syncthreads()", code)
+    for width in ("NT", "ACTIVE"):
+        code = code.replace(f"using Row = int __attribute__((ext_vector_type({width})));",
+                            f"struct Row {{ int v[{width}]; int operator[](int i) const {{ return v[i]; }} }};")
     assert "asm(" not in code and "ext_vector_type" not in code
     return code
 
@@ -398,9 +487,17 @@ class MoePackedTest(unittest.TestCase):
             ("wrong sign strip", "(lane + 2) & (k == 4 ? 15 : 31)", "(lane + 1) & (k == 4 ? 15 : 31)"),
             ("dropped last token", "cnt > ACTIVE", "cnt > ACTIVE + 1"),
             ("narrow split at five tokens", "NT == N2_MOE_MID && cnt <= 4", "NT == N2_MOE_MID && cnt <= 5"),
+            ("ignored upper half of ballot", "__ballot(a.norm + b.norm > limit)", "uint32_t(__ballot(a.norm + b.norm > limit))"),
+            ("ignored upper half of paired ballot", "__ballot(a.norm + b.norm > bound)", "uint32_t(__ballot(a.norm + b.norm > bound))"),
+            ("rounded weights down", "norm + TRELLIS_NORM_UNIT - 1", "norm"),
             ("never split", "__builtin_expect(!split, 1)", "true"),
-            ("reassociated sum", "sum[t] + __uint_as_float(p[rows]) + __uint_as_float(p[2 * rows])",
-             "sum[t] + (__uint_as_float(p[rows]) + __uint_as_float(p[2 * rows]))"),
+            ("ignored partner split", "max(norm, other) > max_x_norm2", "si.w != 2 && max(norm, other) > max_x_norm2"),
+            ("ignored owner split", "limit << 24", "(si.w == 1 && !limit ? 127 : limit) << 24"),
+            ("wrong partner entries", "entries[j * NT + t]", "entries[t]"),
+            ("duplicate partner", "si.w == 2", "false"),
+            ("missing codebook barrier", "/* LUT */ __syncthreads()", "(void)0"),
+            ("reassociated sum", "sum + __uint_as_float(p[rows]) + __uint_as_float(p[2 * rows])",
+             "sum + (__uint_as_float(p[rows]) + __uint_as_float(p[2 * rows]))"),
             ("swapped row", "scratch + t * (threads - rows) + tid", "scratch + t * (threads - rows) + (tid ^ 32)"),
         )
         for i, (name, original, broken) in enumerate(faults, 1):

@@ -1,6 +1,12 @@
 // CPU-only test of the rows forward_chunk() keeps for test_quality --chunk: every token gets one, where read_row() looks for it, and
 // nothing changes without them. The driver's entry points are test doubles, so this checks launches and addresses, not arithmetic.
 // Build and run: python3 -m unittest tests.test_chunk_rows
+// Use the Polaris launch constants with the same mock driver as the CUDA tests.
+#ifdef N2_TEST_POLARIS
+#define N2_POLARIS 1
+#include "n2_launch.h"
+#undef N2_POLARIS
+#endif
 #include "n2_engine.h"
 #include <map>
 #include <set>
@@ -329,10 +335,39 @@ static void check_q8_dispatch() {
     }
 }
 
+// Check the real Q and O dispatch for every tail size, including partial pairs.
+static void check_polaris_dense() {
+    TestEngine e(KV_Q8, 2048, Engine::MAX_CHUNK);
+    struct Grid {
+        CUfunction fn;
+        unsigned x, y, z, bx, by, bz;
+        bool operator==(const Grid&) const = default;
+    };
+    static std::vector<Grid> calls;
+    e.gpu.cu.cuLaunchKernel = [](CUfunction fn, unsigned x, unsigned y, unsigned z, unsigned bx, unsigned by, unsigned bz,
+                                  unsigned, CUstream, void**, void**) {
+        calls.push_back({ fn, x, y, z, bx, by, bz });
+        return OK;
+    };
+    for (int n = 1; n <= Engine::MAX_CHUNK; ++n) for (bool output : { false, true }) {
+        const bool wide = (97 <= n && n <= 128) || (161 <= n && n <= 192) || n >= 225;
+        const unsigned nt = wide ? 64 : 32, tiles = (n + nt - 1) / nt;
+        const unsigned rows = (output ? 2304 : 3072 + 3072 + 384) / (wide ? 96 : 64);
+        const unsigned x = wide && tiles % 2 == 0 ? 2 : tiles;
+        const auto name = output ? (wide ? "n2_oproj_batch_wide" : "n2_oproj_batch")
+                                 : (wide ? "n2_attn_q_batch_wide" : "n2_attn_q_batch");
+        calls.clear();
+        e.project_dense(output, n, nullptr);
+        check(calls == std::vector<Grid>{ { e.gpu.get_fn(name), x, rows, tiles / x, 256, 1, 1 } },
+              std::string(name) + " grid for " + std::to_string(n) + " tokens");
+    }
+}
+
 int main() {
     try {
         draft_launches();
         check_q8_dispatch();
+        if constexpr (POLARIS) check_polaris_dense();
         if constexpr (BLACKWELL) {
             // Capture every row to prevent the last pass from shortening the expert range.
             TestEngine e(KV_Q8, 2048, 64);
@@ -440,6 +475,14 @@ int main() {
             check(before == reduced256, "V4 small buffer and streamed K/V");
         }
 #endif
+        // Graphs and saved prefixes must keep the pass count chosen at session creation.
+        if constexpr (Engine::INT8_PROJECTIONS) for (int passes : { 0, 24, Engine::NUM_PASSES }) {
+            TestEngine e(KV_Q8, 2200, 256, 0, passes);
+            e.bind_int8_kernels();
+            e.int8_passes = passes ? 0 : Engine::NUM_PASSES;
+            refuses(e, [&] { e.bind_int8_kernels(); }, "changed INT8 pass count");
+            check(e.int8_count() == passes && e.int8_pass(47) == (passes != 0), "stable INT8 dispatch");
+        }
         // INT8 passes overwrite the buffer the rotated rows end up in, with and without capture.
         if constexpr (Engine::INT8_PROJECTIONS) for (int passes : { 1, 24, Engine::NUM_PASSES }) {
             TestEngine e(KV_Q8, 2200, 256, 0, passes);

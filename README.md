@@ -54,12 +54,12 @@ On first launch (both OSes), press **Enter** to auto-download `neutrino-2-mac.we
 - **Zero-Bank-Conflict `__shfl_sync` Register LUTs:** Eliminates constant-cache serialization for `NF3` / `NF4` / `NF5` weight dequantization (`2.9x–3.3x` faster attention & O-projections).
 - **CUDA Graphs (`cuGraphLaunch`):** Device-side `d_pos` captures all 48 looped passes + 4-tier LM head + argmax into a single GPU submission, eliminating ~960 Windows WDDM kernel launches per token.
 - **3:1 GQA-Shared Split-K FlashDecoding:** Reads each K/V head once across all 3 query heads (3× less KV bandwidth) and parallelizes sequence length 16× across SMs (**3.0× faster** at 2K+ context).
-- **Batched Prefill (`--prefill-chunk`, default 512 tokens per pass, about 1,000 while VRAM set aside for K/V in RAM is idle):** prompts run through all 48 passes in chunks, and the logits are **bit-identical** to a token-by-token prefill.
+- **Batched prefill** runs prompts through all 48 passes in chunks. The logits are **bit-identical** to reading one token at a time. `--prefill-chunk` defaults to 512 on Pascal and 1,024 on Polaris and Blackwell. Pascal can use up to 1,024 while the buffers for K/V in RAM are idle.
   - *Dense projections:* on Pascal a 128-bit global load that every lane shares costs ~10 SM cycles per warp, an FMA ~0.3. Each thread therefore computes 2–4 rows for 7–13 tokens at once, from inputs staged in shared memory, so that each load feeds many FMAs.
   - *MoE:* the chunk's (token, expert) pairs are grouped by expert. Each trellis-coded row is decoded once for up to 32 tokens, and 2 or 4 rows share each load of a token's input.
   - *Attention (Q8/Q4 KV):* 16 consecutive positions x 3 query heads share each decoded key and value. Batches of 2–8 tokens read the cache once, too.
   - *Small batches (up to 8 tokens):* separate kernels cut the work into many small blocks, because the prefill shapes would leave most SMs idle. One token uses the decode kernels. All of them give bit-identical results.
-  - The chunk buffers take 128 MiB for 512 tokens and 86 MiB for 256, because buffers that are never in use at the same time share memory, and the attention takes 128 tokens at a time. The chunk is halved automatically when they would push weights out of VRAM.
+  - The chunk buffers take 128 MiB for 512 tokens and 86 MiB for 256, because buffers that are never in use at the same time share memory, and the attention takes 128 tokens at a time. Under memory pressure Polaris tries smaller chunks one token at a time to keep weights and K/V in VRAM. The CUDA targets halve the chunk size.
 - **Speculative Decoding (`--draft <file>`):** [Neutrino-2-Draft](https://huggingface.co/FermionResearch/Neutrino-2-Draft) proposes up to 7 tokens, the model checks them in one pass, and only tokens it would have produced itself are kept. Greedy output is identical to plain decoding. It takes about 200 MiB of VRAM. When the last 6 tokens already occurred in the conversation, what followed them there is proposed instead, without using the drafter: on a GTX 1060, returning an edited file runs at 90 tok/s and quoting a log at 85.
 - **Experimental INT8 attention on Pascal.** On a GTX 1060 Mobile, `--int8-passes 48` raised throughput for a new 2,049-token text prompt by 29%. Reply generation changed little. Answers can change, so the default is 0. See the [measurements and checks](tests/int8.md) before using it on `sm_61`.
 - **Prompt Reuse (`src/n2_prefix_cache.h`):** a prompt that was read before is not read again. The logits are bit-identical to reading all of it.
@@ -177,7 +177,9 @@ build/polaris/neutrino2 --prompt 'What is 17 times 23?' --temp 0
 
 Set `ROCM_PATH` to use an existing compatible installation and `HIP_CLANG` to select a different compiler. The executable embeds native gfx803 code and links the selected HIP runtime. Keep that runtime available. The default cache is Q8 with a 131,072-token context (65,536 for FP16). Startup reports the actual allocation and any offload. Pass `--draft FILE` and `--vision FILE` to load the optional models. Device arithmetic can round differently, so disk checkpoints are target-specific.
 
-For a comparable plain decode measurement across GPUs, use `--bench --ctx 16384 --kv q8` without a drafter. To compare several batch widths against single-token logits, run the following from the project root.
+Polaris uses about 243 MiB of scratch for 1,024 prompt tokens or 128 MiB for 512. When VRAM is tight, automatic cache placement reduces the chunk toward 512 before moving long-range K/V to RAM. Use `--prefill-chunk 512` for smaller batches or more frequent cancellation checks.
+
+For a comparable measurement across GPUs, use `--bench --ctx 16384 --kv q8 --prefill-chunk 512` without a drafter. To compare several batch widths against single-token logits, run the following from the project root.
 
 ```bash
 python3 tools/build.py --target polaris --cpp-only --src src/test_parity.cpp --out build/polaris/test_parity

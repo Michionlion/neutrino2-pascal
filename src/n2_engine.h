@@ -646,6 +646,8 @@ struct Neutrino2Engine {
 
     // Refuse what the INT8 kernels were not made for. Running FP32 instead would answer a comparison wrongly.
     void bind_int8_kernels() {
+        if (int8_bound && int8_count() != int8_passes)
+            throw std::logic_error("cannot change INT8 passes after binding session kernels");
         if (int8_passes < 0 || int8_passes > NUM_PASSES) throw std::runtime_error("INT8 attention passes must be 0-48");
         if (int8_passes && !INT8_PROJECTIONS) throw std::runtime_error("INT8 attention projections need the Pascal build");
         if (int8_passes && (gpu.info.cc_major != 6 || gpu.info.cc_minor != 1))
@@ -664,14 +666,16 @@ struct Neutrino2Engine {
             fn_i8.quant       = gpu.get_fn("n2_dense_quant");
         }
         int8_from = NUM_PASSES - int8_passes;
+        int8_bound = true;
     }
 
-    void load_weights(const std::string& weights_path, bool quiet) {
-        std::error_code ec;
-        const uint64_t file_bytes = std::filesystem::file_size(weights_path, ec);
-        const uint64_t weight_bytes = ec ? 0 : resident_weights(file_bytes);
+    void fit_session(uint64_t weight_bytes, bool quiet) {
+        const uint64_t room = gpu.vram_cap_bytes > weight_bytes ? gpu.vram_cap_bytes - weight_bytes : 0;
         if (kv_vram_rows < 0) {
             kv_vram_rows = 0;
+            // Give up the extra prompt width before streaming any long-range K/V.
+            if (POLARIS && gpu.vram_cap_bytes && prefill_chunk > 512)
+                fit_prefill_chunk(room, quiet, 512);
             const KvMode gm = pass_kv_mode(kv_mode, false);
             const uint64_t need = weight_bytes + session_budget();
             if (gpu.vram_cap_bytes > 0 && need > gpu.vram_cap_bytes && gm != KV_FP16 && prefill_chunk > 1) {
@@ -684,8 +688,13 @@ struct Neutrino2Engine {
                                         (double)(max_seq - kv_vram_rows) * freed * 4 / 3 / 1048576.0);
             }
         }
-        if (gpu.vram_cap_bytes > 0 && prefill_chunk > 1)
-            fit_prefill_chunk(gpu.vram_cap_bytes > weight_bytes ? gpu.vram_cap_bytes - weight_bytes : 0, quiet);
+        if (gpu.vram_cap_bytes && prefill_chunk > 1) fit_prefill_chunk(room, quiet);
+    }
+
+    void load_weights(const std::string& weights_path, bool quiet) {
+        std::error_code ec;
+        const uint64_t file_bytes = std::filesystem::file_size(weights_path, ec);
+        fit_session(ec ? 0 : resident_weights(file_bytes), quiet);
         W.load(weights_path, gpu, session_budget(), quiet);
     }
 
@@ -1212,10 +1221,13 @@ struct Neutrino2Engine {
         const int wide_nt = output ? n2_launch::WideO : n2_launch::WideQKV;
         const bool wide = wide_polaris(tokens) || wide_blackwell(tokens, false);
         const int nt = wide ? wide_nt : output ? O_NT : DENSE_NT;
-        const int tiles = wide && BLACKWELL ? 4 : n2_launch::DenseGroups * n2_launch::DenseRows;
+        const int tiles = wide ? n2_launch::WideRows : n2_launch::DenseGroups * n2_launch::DenseRows;
         const auto fn = output ? (wide ? fn_oproj_batch_wide : fn_oproj_batch)
                                : (wide ? fn_attn_q_batch_wide : fn_attn_q_batch);
-        launch_b(output ? 7 : 4, fn, (tokens + nt - 1) / nt, ((output ? 72 : 204) + tiles - 1) / tiles, 1,
+        // On Polaris walk all rows of a pair of token tiles before starting the next pair.
+        const int blocks = (tokens + nt - 1) / nt;
+        const bool pair = POLARIS && wide && blocks % 2 == 0;
+        launch_b(output ? 7 : 4, fn, pair ? 2 : blocks, ((output ? 72 : 204) + tiles - 1) / tiles, pair ? blocks / 2 : 1,
                  n2_launch::DenseThreads, 1, 1, args);
     }
 
@@ -2222,6 +2234,7 @@ struct Neutrino2Engine {
 
 private:
     int int8_from = NUM_PASSES;     // first pass that projects in INT8, see int8_count()
+    bool int8_bound = false;
 };
 
 // Produces the reply one token at a time, by plain decoding or, with a drafter loaded, by speculation. Both give the same

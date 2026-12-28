@@ -1,7 +1,8 @@
 // Compare every verification row with single-token decoding, including partial commits.
 // test_verify WEIGHTS DRAFTER [KV [VRAM_ROWS]] [--require-graphs] [--int8-passes N]
 // test_verify --self-test    (no GPU or weights needed, also run with UBSan)
-#include "n2_engine.h"
+#include "test_cache.h"
+#include <array>
 #include <climits>
 
 static size_t target_launches(const Neutrino2Engine& e) {
@@ -72,13 +73,18 @@ static void check_moe_split(Neutrino2Engine& e) {
         throw std::runtime_error("split fixture no longer overflows");
     // The first two inputs straddle the FV5.1 squared-norm cutoff (39399).
     // Unequal even/odd activations also catch reusing either packed pair.
-    struct Case { int8_t x[4]; bool split; };
+    // The preceding state 0xae32 ends in -codeword[104][2] = 84. In the
+    // last case both quartet dots fit in int16, but their sum (33788)
+    // does not. The eight-product guard alone must separate the two.
+    int8_t prev[4];
+    cu.check(cu.cuMemcpyDtoH_v2(prev, e.W.exp_lut_i8 + 104 * 4, sizeof(prev)), "preceding codeword");
+    struct Case { int8_t x[4]; bool split; int8_t prior = 0; };
     constexpr Case cases[] = {
         {{127, 54, 127, 65}, false}, {{122, 92, 124, 26}, true},
         {{127, 112, 127, 112}, true}, {{-127, -127, -127, -127}, true},
-        {{-126, 1, -127, -65}, false},
+        {{-126, 1, -127, -65}, false}, {{80, 80, 80, 80}, false, 127},
     };
-    constexpr int T = 16, H = Neutrino2Engine::HIDDEN;
+    constexpr int T = 32, H = Neutrino2Engine::HIDDEN;
     const uint32_t meta[] = { 8, 8, 0, 0 };
     const std::vector<uint16_t> pay(72 * 4 * 576 * 8 / 2, 0x32ae);  // tiles × sub-blocks × bytes / 2
     const std::vector<uint16_t> al(H, 0x5080);  // half(36) cancels /36
@@ -93,25 +99,28 @@ static void check_moe_split(Neutrino2Engine& e) {
     int entries[T];
     for (int t = 0; t < T; ++t) entries[t] = t * 8;
     put(c.seg_entries, entries);
-    for (int n = 3; n <= T; ++n) {
+    auto exercise = [&](int n, bool paired = false, int target = 0) {
         const int list = n <= e.MOE_MID ? 1 : 2;
-        const int counts[] = { 0, list == 1, list == 2 }, segment[] = { 0, n, 0, 0 };
+        const int counts[] = { 0, list == 1, paired ? 2 : list == 2 };
+        const int segments[2][4] = { { 0, n, 0, paired ? 1 : 0 }, { 0, n, n, 2 } };
         put(c.n_segs, counts);
-        put(c.seg_info + list * 128 * sizeof(segment), segment);
-        const int last = entries[n - 1];
+        put(c.seg_info + list * 128 * sizeof(segments[0]), segments);
+        const int last = entries[(target + 1) * n - 1];
         std::vector<int> x(T * e.DN_ROT);
         int* sub = x.data() + (last * 2 + 1) * 37 * 4;
-        for (const auto& [v, split] : cases) {
-            const int expected = -w[2] * v[0] - w[3] * v[1] + w[0] * v[2] - w[1] * v[3];
+        for (const auto& [v, split, prior] : cases) {
+            const int expected = -w[2] * v[0] - w[3] * v[1] + w[0] * v[2] - w[1] * v[3] - prev[2] * prior;
+            if (prior && std::abs(expected) <= 32767) throw std::runtime_error("paired split fixture no longer overflows");
+            reinterpret_cast<int8_t*>(sub + 142)[3] = prior;
             memcpy(sub + 143, v, 4); // k = 8, q = 15
             sub[144] = 0x3f800000;  // scale 1
-            sub[145] = 128 * (v[0] + v[1] + v[2] + v[3]);
+            sub[145] = 128 * (v[0] + v[1] + v[2] + v[3] + prior);
             put(c.moe_dn_rot, x);
             e.experts(layer, T, true);
             float row[H];
             cu.check(cu.cuMemcpyDtoHAsync_v2(row, c.moe_dn + last * sizeof(row), sizeof(row), e.gpu.stream), "split output");
             const int nt = list == 1 ? e.MOE_MID : e.MOE_NT;
-            const int offset = (n2_launch::MoEPack + n2_launch::MoEFlags) * nt + 8;
+            const int offset = ((2 * target + 1) * n2_launch::MoEPack + n2_launch::MoEFlags) * nt + 8;
             int flag;
             cu.check(cu.cuMemcpyDtoHAsync_v2(&flag, c.moe_packed + offset * sizeof(int), sizeof(flag), e.gpu.stream), "split flag");
             e.gpu.wait(e.gpu.stream, "split projection");
@@ -138,22 +147,80 @@ static void check_moe_split(Neutrino2Engine& e) {
         e.gpu.wait(e.gpu.stream, "gate projection");
         for (float f : row) if (f != (w[2] + w[3] - w[0] + w[1]) * 0x1p-19f)
             throw std::runtime_error("wrong gate/up reduction at count " + std::to_string(n));
-    }
-    printf("PASS packed expert split on full and partial segments\n");
+    };
+    for (int n = 3; n <= 16; ++n) exercise(n);
+    // Force both the four- and eight-product guards in each half while
+    // the partner is all zero. Random inputs can mask the second guard.
+    exercise(16, true, 0);
+    exercise(16, true, 1);
+    printf("PASS packed expert split on partial, full and paired segments\n");
 }
 
-// Experts 0..7 receive 1..8 tokens respectively. Rotate the assignment order
-// so that the down projection must follow the entry, not just the token.
-static void check_short_experts(Neutrino2Engine& e) {
-    constexpr int T = 8, entries = T * 8;
+// Check the actual GPU reservations. A missing pair can give the right
+// answer while decoding every weight twice. Clear tags for the reference.
+static void unpair_experts(Neutrino2Engine& e, const std::vector<uint32_t>& ids) {
+    auto& cu = e.gpu.cu;
     auto& c = e.C;
-    if (c.cap < T || e.segment_width(T) != 4) throw std::runtime_error("short expert layout");
+    e.gpu.wait(e.gpu.stream, "expert grouping");
+    int n;
+    cu.check(cu.cuMemcpyDtoH_v2(&n, c.n_segs + 2 * sizeof(int), sizeof(n)), "large count");
+    if (n < 1 || n > e.large_segments((int)ids.size() / 8)) throw std::runtime_error("wrong large count");
+    using Segment = std::array<int, 4>;
+    const auto start = c.seg_info + 256 * sizeof(Segment);
+    std::vector<Segment> seg(n), expected;
+    std::vector<int> entries(ids.size());
+    cu.check(cu.cuMemcpyDtoH_v2(seg.data(), start, n * sizeof(Segment)), "large segments");
+    cu.check(cu.cuMemcpyDtoH_v2(entries.data(), c.seg_entries, entries.size() * sizeof(int)), "assignments");
+    std::vector<bool> seen(ids.size());
+    int count[128] = {};
+    for (auto id : ids) ++count[id];
+    int off = 0;
+    for (int i = 0; i < 128; ++i) {
+        for (int j = 0; j < count[i]; ++j) {
+            const int x = entries[off + j];
+            if ((size_t)x >= ids.size() || ids[x] != (unsigned)i || seen[x])
+                throw std::runtime_error("misrouted expert assignment");
+            seen[x] = true;
+        }
+        for (int j = 0; j + 8 < count[i]; j += 16) {
+            const int tag = j < count[i] / 32 * 32 ? 1 + j / 16 % 2 : 0;
+            expected.push_back({i, std::min(16, count[i] - j), off + j, tag});
+        }
+        off += count[i];
+    }
+    for (int j = 0; j < n; ++j) if (seg[j][3] == 1 &&
+        (j + 1 == n || seg[j + 1] != Segment{seg[j][0], 16, seg[j][2] + 16, 2}))
+        throw std::runtime_error("missing adjacent expert partner");
+    std::sort(seg.begin(), seg.end());
+    std::sort(expected.begin(), expected.end());
+    if (seg != expected) throw std::runtime_error("wrong expert segments or pair tags");
+    for (auto& s : seg) s[3] = 0;
+    cu.check(cu.cuMemcpyHtoD_v2(start, seg.data(), n * sizeof(Segment)), "unpair segments");
+}
+
+// The paired-expert fixture uses the chunk buffers before loading the drafter.
+static constexpr int PAIRED_TOKENS = 73;
+static void reserve_test_scratch(Neutrino2Engine& e) {
+    if constexpr (POLARIS) e.min_chunk = PAIRED_TOKENS;
+    e.extra_reserve = e.draft_reserve(e.prefill_chunk);
+}
+
+// Rotate slots so down must follow the entry, not just the token.
+// Blackwell compares short and full projections. Polaris reuses the same
+// descriptors for successively shorter runs to catch stale partner tags.
+static void check_grouped_experts(Neutrino2Engine& e, int T) {
+    const int entries = T * 8;
+    auto& c = e.C;
+    if (c.cap < T || e.segment_width(T) != (POLARIS ? 16 : 4)) throw std::runtime_error("expert layout");
     auto& cu = e.gpu.cu;
     auto stream = e.gpu.stream;
-    uint32_t ids[entries];
-    for (int t = 0; t < T; ++t) for (int j = 0; j < 8; ++j)
-        ids[t * 8 + ((j + t) & 7)] = t <= j ? j : 8 + t * 8 + j;
-    cu.check(cu.cuMemcpyHtoDAsync_v2(c.top8_ids, ids, sizeof(ids), stream), "short expert IDs");
+    const int counts[] = {31, 32, 33, 47, 48, 49, 64, 65};
+    std::vector<uint32_t> ids(entries);
+    for (int t = 0; t < T; ++t) for (int j = 0; j < 8; ++j) {
+        const bool chosen = POLARIS ? T == PAIRED_TOKENS || t < counts[j] : t <= j;
+        ids[t * 8 + ((j + t) & 7)] = chosen ? j : POLARIS ? 8 + j : 8 + t * 8 + j;
+    }
+    cu.check(cu.cuMemcpyHtoDAsync_v2(c.top8_ids, ids.data(), ids.size() * sizeof(int), stream), "expert IDs");
 
     const int saved = e.small_t;
     std::mt19937 rng(49);
@@ -164,35 +231,60 @@ static void check_short_experts(Neutrino2Engine& e) {
             int sum = 0;
             for (int j = 0; j < 576; ++j) {
                 bytes[j] = (int)(rng() % 255) - 127;
+                // Alternate low-norm chunks with full-range inputs. This exercises
+                // the eight-product path even when the GPU reorders expert entries.
+                if (POLARIS && (j / 64) % 2) bytes[j] /= 4;
                 sum += bytes[j];
             }
             x[i + 144] = 0x3c000000 + (rng() & 0x007fffff);
             x[i + 145] = 128 * sum;
         }
         cu.check(cu.cuMemcpyHtoDAsync_v2(down ? c.moe_dn_rot : c.ffn_rot, x.data(), x.size() * 4, stream), "short expert input");
-        auto run = [&](int limit) {
-            e.small_t = limit;
+        auto run = [&](bool reference) {
+            e.small_t = (reference && !POLARIS) ? 0 : saved;
             int n = T, width = e.segment_width(T);
             void* args[] = { &c.top8_ids, &n, &width, &c.n_segs, &c.seg_info, &c.seg_entries };
             e.launch_b(8, e.fn_moe_group, 1, 1, 1, 256, 1, 1, args);
+            if (POLARIS && reference) unpair_experts(e, ids);
             std::vector<uint32_t> words(entries * e.HIDDEN);
             const auto dst = down ? c.moe_dn : c.moe_gu;
-            cu.check(cu.cuMemsetD8Async(dst, limit ? 0xff : 0xfe, words.size() * 4, stream), "short expert sentinel");
+            cu.check(cu.cuMemsetD8Async(dst, reference ? 0xff : 0xfe, words.size() * 4, stream), "short expert sentinel");
             e.experts(e.W.layers[0], T, down);
             cu.check(cu.cuMemcpyDtoHAsync_v2(words.data(), dst, words.size() * 4, stream), "short expert output");
             e.gpu.wait(stream, "short experts");
             return words;
         };
-        const auto reference = run(0);
-        if (run(saved) != reference) throw std::runtime_error(down ? "short down mismatch" : "short gate/up mismatch");
+        const auto reference = run(true);
+        if (run(false) != reference) throw std::runtime_error(down ? "expert down mismatch" : "expert gate/up mismatch");
     }
-    puts("PASS short expert counts 1..8 match full projections");
+    if constexpr (POLARIS) printf("PASS paired expert projections at %d tokens\n", T);
+    else puts("PASS short expert counts 1..8 match full projections");
 }
 
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--self-test") {
             using Engine = Neutrino2Engine;
+            using Args = CacheTestArgs;
+            auto parse = [](Args::Test test, std::initializer_list<const char*> words) {
+                return Args(test, (int)words.size(), words.begin());
+            };
+            const auto prefix = parse(Args::Prefix, {"test", "w", "q8", "0", "d", "--int8-passes",
+                                                     Engine::INT8_PROJECTIONS ? "48" : "0", "--gpu-checkpoints"});
+            const auto verify = parse(Args::Verify, {"test", "w", "d", "q4", "1024", "--require-graphs", "--int8-passes", "0"});
+            if (!prefix.gpu_checkpoints || prefix.passes != (Engine::INT8_PROJECTIONS ? 48 : 0) || prefix.drafter != "d" ||
+                !verify.require_graphs || verify.kv != KV_Q4 || verify.rows != 1024)
+                throw std::runtime_error("wrong test configuration");
+            auto reject = [&](Args::Test test, std::initializer_list<const char*> words) {
+                try { parse(test, words); } catch (const std::runtime_error&) { return; }
+                throw std::runtime_error("accepted malformed test arguments");
+            };
+            reject(Args::Verify, {"test", "w", "d", "q8", "1024junk"});
+            reject(Args::Verify, {"test", "w", "--int8-passes", "0"});
+            reject(Args::Prefix, {"test", "w", "q8", "--int8-passes"});
+            reject(Args::Prefix, {"test", "w", "q8", "0", "d", "extra"});
+            reject(Args::Prefix, {"test", "w", "--int8-passes", "0", "--int8-passes", "1"});
+            printf("PASS cache test arguments\n");
             const auto limit = Engine::draft_reserve(Engine::MAX_CHUNK);
             for (int requested : { Engine::MAX_CHUNK + 1, 1 << 28, INT_MAX })
                 if (Engine::draft_reserve(requested) != limit)
@@ -247,6 +339,40 @@ int main(int argc, char** argv) {
 #endif
             if constexpr (POLARIS) {
                 constexpr uint64_t model = 4500ULL << 20;
+                {
+                    Engine s;
+                    s.max_seq = 2048;
+                    s.kv_mode = KV_Q8;
+                    s.kv_vram_rows = 0;
+                    reserve_test_scratch(s);
+                    s.gpu.vram_cap_bytes = model + Engine::estimate_kv_and_scratch_bytes(s.max_seq, KV_Q8)
+                        + Engine::chunk_scratch_bytes(64) + s.extra_reserve;
+                    s.fit_session(model, true);
+                    if (s.prefill_chunk != PAIRED_TOKENS) throw std::runtime_error("wrong paired expert scratch floor");
+                }
+                for (bool draft : {false, true}) for (int width : {512, 768, 1024}) {
+                    Engine s;
+                    s.max_seq = 131072;
+                    s.kv_mode = KV_Q8;
+                    s.kv_vram_rows = -1;
+                    s.prefill_chunk = 1024;
+                    if (draft) s.extra_reserve = Engine::draft_reserve(1024);
+                    const uint64_t cap = model + Engine::estimate_kv_and_scratch_bytes(s.max_seq, KV_Q8)
+                        + Engine::chunk_scratch_bytes(width) + s.extra_reserve;
+                    s.gpu.vram_cap_bytes = cap;
+                    s.fit_session(model, true);
+                    if (s.prefill_chunk != width || s.kv_vram_rows || model + s.session_budget() != cap)
+                        throw std::runtime_error("prompt width displaced resident K/V");
+                    if (width == 512) {
+                        s.kv_vram_rows = -1;
+                        s.prefill_chunk = 1024;
+                        --s.gpu.vram_cap_bytes;
+                        s.fit_session(model, true);
+                        if (!s.kv_vram_rows || s.prefill_chunk != 512 || model + s.session_budget() >= cap)
+                            throw std::runtime_error("unexpected K/V spill boundary");
+                    }
+                }
+                printf("PASS prompt width and resident K/V budget\n");
                 const uint64_t slot = Engine::estimate_kv_and_scratch_bytes(8192, KV_Q8) +
                     Engine::chunk_scratch_bytes(32) + Engine::draft_reserve(32);
                 Engine e;
@@ -297,25 +423,23 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        int int8_passes = 0;
-        if (argc > 2 && std::string(argv[argc - 2]) == "--int8-passes") {
-            int8_passes = Neutrino2Engine::parse_int8_passes(argv[argc - 1]);
-            argc -= 2;
-        }
-        const bool strict = argc > 1 && std::string(argv[argc - 1]) == "--require-graphs";
-        if (strict) --argc;
-        if (argc < 3 || argc > 5) throw std::runtime_error("usage: test_verify WEIGHTS DRAFTER [KV [VRAM_ROWS]] [--require-graphs] [--int8-passes N]");
-        KvMode kv = KV_Q8;
-        if (argc > 3 && !parse_kv_mode(argv[3], kv)) throw std::runtime_error("invalid KV mode");
+        const CacheTestArgs args(CacheTestArgs::Verify, argc, argv);
+        const bool strict = args.require_graphs;
+        const KvMode kv = args.kv;
+        constexpr int ctx = 2048;
+        if (args.rows >= ctx) throw std::runtime_error("VRAM_ROWS must leave room for a RAM tail in the 2048-token test");
         Neutrino2Engine e;
-        e.kv_vram_rows = argc > 4 ? std::stoi(argv[4]) : 0;
-        e.int8_passes = int8_passes;
-        e.extra_reserve = e.draft_reserve(e.prefill_chunk);
-        e.init(argv[1], 2048, kv);
+        e.kv_vram_rows = args.rows;
+        e.int8_passes = args.passes;
+        reserve_test_scratch(e);
+        e.init(args.weights, ctx, kv);
+        if (args.rows > 0 && (!e.tail.on() || e.tail.vram_rows != args.rows))
+            throw std::runtime_error("requested K/V spill boundary unavailable");
         if (e.int8_count()) printf("[int8] attention projections in the last %d of %d passes\n", e.int8_count(), e.NUM_PASSES);
         if constexpr (POLARIS) check_moe_split(e);
-        if constexpr (BLACKWELL) check_short_experts(e);
-        e.load_drafter(argv[2]);
+        if constexpr (POLARIS) for (int t : {PAIRED_TOKENS, 65, 31}) check_grouped_experts(e, t);
+        if constexpr (BLACKWELL) check_grouped_experts(e, 8);
+        e.load_drafter(args.drafter);
         e.warm_up(true);
 
         // Check that warm-up actually created each graph, before any replay can create it lazily.
@@ -337,7 +461,7 @@ int main(int argc, char** argv) {
 
         constexpr int anchor = 992;
         std::mt19937 rng(47);
-        std::vector<uint32_t> tokens(anchor + 152 + e.SMALL_T);
+        std::vector<uint32_t> tokens(ctx + e.SMALL_T);
         for (auto& id : tokens) id = 1000 + rng() % 95000;
         auto check_history = [&] {
             if (e.kv_tokens.size() != (size_t)e.pos || !std::equal(e.kv_tokens.begin(), e.kv_tokens.end(), tokens.begin()))
@@ -365,7 +489,7 @@ int main(int argc, char** argv) {
             }
             visit(e.draft.fin, tap_bytes);
         };
-        auto draft_state = [&](int begin, int n, int stride = 0) {
+        auto committed_state = [&](int begin, int n, int stride = 0) {
             std::vector<uint8_t> state(2 * std::size(e.draft.L) * (n + 1) * kv_bytes + (stride ? 5 : 1) * tap_bytes);
             size_t offset = 0;
             // Read the preceding live row on singleton replays too. Never poison it.
@@ -376,6 +500,9 @@ int main(int argc, char** argv) {
             });
             e.gpu.wait(e.gpu.stream, "draft state");
             state.resize(offset);
+            // The logits use staged K/V. Check the accepted rows after the
+            // copy to RAM too, even when there is no room for one more token.
+            append_host_kv(e, begin, e.pos, state);
             return state;
         };
         if (one(0)) {
@@ -423,10 +550,10 @@ int main(int argc, char** argv) {
                         }
                         if (e.pos != pos + 1) throw std::runtime_error("single-token commit did not advance by one");
                         check_history();
-                        auto state = draft_state(pos, 1, stride);
+                        auto state = committed_state(pos, 1, stride);
                         if (path == Chunk) saved.push_back(std::move(state));
                         else if (state != saved[index++])
-                            throw std::runtime_error("wrong single-token draft state at " + std::to_string(pos));
+                            throw std::runtime_error("wrong single-token state at " + std::to_string(pos));
                     }
                 }
             }
@@ -434,8 +561,9 @@ int main(int argc, char** argv) {
         }
 
         using Batch = std::pair<int, int>;  // width, accepted
-        auto check_batches = [&](int prefix, const std::vector<Batch>& batches) {
-            int rows = 4;    // decode four more tokens after the last verification
+        bool checked_spill = false;
+        auto check_batches = [&](int prefix, const std::vector<Batch>& batches, int followup = 4) {
+            int rows = followup;
             for (Batch b : batches) rows += b.second;
             if (prefix + rows + e.SMALL_T > (int)tokens.size()) throw std::runtime_error("not enough test tokens");
             const std::vector<uint32_t> prompt(tokens.begin(), tokens.begin() + prefix);
@@ -456,7 +584,7 @@ int main(int argc, char** argv) {
             for (const auto& [n, accept] : batches) {
                 const int begin = e.pos;
                 for (int t = 0; t < accept; ++t) step(begin + t - prefix);
-                committed.push_back(draft_state(begin, n));
+                committed.push_back(committed_state(begin, n));
             }
             for (int i = e.pos - prefix; i < rows; ++i) step(i);
             for (float f : ref) if (!std::isfinite(f)) throw std::runtime_error("nonfinite reference");
@@ -501,8 +629,9 @@ int main(int argc, char** argv) {
                         e.spec_buf.row != -1 || e.spec_pick || e.spec_next != ids[i])
                         throw std::runtime_error("wrong verification commit");
                     check_history();
-                    if (draft_state(e.pos - accept, n) != committed[batch++])
-                        throw std::runtime_error("wrong draft commit at " + std::to_string(e.pos - accept));
+                    if (committed_state(e.pos - accept, n) != committed[batch++])
+                        throw std::runtime_error("wrong committed state at " + std::to_string(e.pos - accept));
+                    if (n > 1 && e.pos > e.tail.vram_rows) checked_spill = true;
                 }
                 for (; i < rows; ++i) {
                     e.forward_1tok(ids[i], true, got.data());
@@ -532,6 +661,10 @@ int main(int argc, char** argv) {
         for (int n = e.SMALL_T; n >= 1; --n)
             for (int a = 1; a <= n; ++a) batches.push_back({ n, a });
         check_batches(anchor, batches);
+        // A singleton can store its row before the speculative commit. Force
+        // a multi-token commit to RAM even at the final context position.
+        if (e.tail.on() && !checked_spill)
+            check_batches(e.tail.vram_rows - 1, {{2, 2}}, std::min(4, ctx - e.tail.vram_rows - 1));
         return 0;
     } catch (const std::exception& ex) {
         fprintf(stderr, "FAIL: %s\n", ex.what());
