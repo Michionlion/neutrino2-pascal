@@ -108,6 +108,18 @@ static CUresult launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz, uns
               bx == n2_launch::DenseThreads, "wrong expanded K/V grid");
     } else if (name == "n2_attn_kv_batch_nf5") {
         ++packed_nf5;
+    } else if (POLARIS && (is("n2_i8_attn_qkv_") || is("n2_attn_qkv_"))) {
+        const int n = *static_cast<int*>(args[20]);
+        check(n >= 1 && n <= 8 && name.back() - '0' == n && gx == (n < 5 ? 272u : 136u) &&
+              gy == 1 && gz == 1 && bx == 192, "small QKV grid");
+    } else if (POLARIS && (is("n2_i8_oproj_t") || is("n2_oproj_t") ||
+                           name == "n2_i8_oproj_sconv_resid_1tok" || name == "n2_oproj_sconv_resid_1tok")) {
+        check(gx == 72 && gy == 1 && gz == 1 && bx == 256, "small O grid");
+    } else if (POLARIS && (name == "n2_i8_attn_q_batch" || is("n2_i8_attn_kv_batch_") || name == "n2_i8_oproj_batch")) {
+        const bool q = name == "n2_i8_attn_q_batch", o = name == "n2_i8_oproj_batch";
+        const int n = *static_cast<int*>(args[q ? 13 : o ? 6 : 9]);
+        const unsigned rows = q ? 68 : o ? 24 : 32;
+        check(n > 0 && gx == unsigned((n + 63) / 64) && gy == rows && gz == 1 && bx == 256, "INT8 projection grid");
     } else if (is("n2_dense_quant")) {      // in place, over the rotated rows or the attention output
         ++quantized;
         return overwrite(ptr(0), (size_t)*static_cast<int*>(args[1]) * 128 * sizeof(float));
@@ -148,7 +160,7 @@ struct TestEngine : Engine {
     TestEngine(KvMode mode, int ctx, int chunk, int vram_rows = 0, int int8 = 0) {
         eng = this;
         int8_passes = int8;
-        if (int8) gpu.info.cc_major = 6, gpu.info.cc_minor = 1;
+        if (int8 && !POLARIS) gpu.info.cc_major = 6, gpu.info.cc_minor = 1;
         auto& cu = gpu.cu;
         cu.cuMemAlloc_v2 = [](CUdeviceptr* p, size_t n) { static CUdeviceptr next = 1 << 20; *p = next; next += n + 4096; return OK; };
         cu.cuMemFree_v2 = [](CUdeviceptr) { return OK; };
@@ -335,6 +347,126 @@ static void check_q8_dispatch() {
     }
 }
 
+// Check projections pass by pass. The grids alone cannot distinguish
+// FP32 and INT8 decode, or tell which rows each piece of O will read.
+static void check_polaris_int8(int passes) {
+    struct Call {
+        std::string name;
+        std::vector<CUdeviceptr> pointers;
+        std::vector<int> counts = {};
+    };
+    static std::vector<Call> expected;
+    static size_t next;
+    static std::string path;
+    TestEngine e(KV_Q8, 2048, 128, 0, passes);
+    for (int l = 0; l < 24; ++l) {
+        auto& L = e.W.layers[l];
+        CUdeviceptr at = 0x80000 + 0x1000 * l;
+        for (auto* p : { &L.q_pay, &L.q_sc, &L.og_pay, &L.og_sc, &L.rel_pay, &L.rel_sc, &L.k_pay, &L.k_sc,
+                         &L.v_pay, &L.v_sc, &L.o_pay, &L.o_sc, &L.q_eora_A, &L.q_eora_B, &L.o_eora_A, &L.o_eora_B })
+            *p = at += 0x100;
+    }
+    e.gpu.cu.cuLaunchKernel = [](CUfunction fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,
+                                  unsigned, CUstream, void** args, void**) {
+        const auto& name = *reinterpret_cast<const std::string*>(fn);
+        if (!name.starts_with("n2_i8_") && !name.starts_with("n2_attn_") &&
+            !name.starts_with("n2_oproj_") && !name.starts_with("n2_eora_b_") && name != "n2_dense_quant") return OK;
+        if (next == expected.size()) throw std::logic_error(path + "extra " + name);
+        const auto& want = expected[next++];
+        if (name != want.name) throw std::logic_error(path + "expected " + want.name + ", got " + name);
+        // Each projection takes pointers, then its shape arguments.
+        int i = 0;
+        auto arg = [&](auto value, const char* kind) {
+            check(*static_cast<decltype(value)*>(args[i]) == value, path + name + kind + std::to_string(i));
+            ++i;
+        };
+        for (auto ptr : want.pointers) arg(ptr, " pointer ");
+        for (int n : want.counts) arg(n, " count ");
+        if (name == "n2_dense_quant")
+            check(gx == unsigned(want.counts[0] + 3) / 4 && gy == 1 && gz == 1 && bx == 128, path + "quantization grid");
+        return launch(fn, gx, gy, gz, bx, by, bz, 0, nullptr, args, nullptr);
+    };
+    auto run = [&](int T, bool head, bool decode = false) {
+        path = std::to_string(passes) + " INT8 passes, " + (decode ? "decode" : "chunk " + std::to_string(T)) + (head ? " with head, " : " without head, ");
+        expected.clear();
+        next = 0;
+        const auto& C = e.C;
+        const auto x = decode ? e.d_x_rot : C.x_rot;
+        constexpr size_t O = 3072 * sizeof(float), U = 32 * sizeof(float);
+        for (int p = 0; p < Engine::NUM_PASSES; ++p) {
+            const auto& L = e.W.layers[e.pass_layer[p]];
+            const bool i8 = p >= Engine::NUM_PASSES - passes;
+            const std::string prefix = i8 ? "n2_i8_" : "n2_", nf = L.kv_is_nf5 ? "nf5" : "nf4";
+            const int xs = Engine::HIDDEN * (L.is_sliding && !e.pass_loop_idx[p] ? 1 : 3);
+            // K/V still needs all rows. The final attention keeps six for the two convs, plus one for the head.
+            const int n = p == Engine::NUM_PASSES - 1 && T > 8 ? 6 + head : T;
+            const int skip = T - n;
+            // These cases each fit one attention batch (at most 128 tokens).
+            auto wide = [i8](int rows) { return !i8 && rows >= 97 ? "_wide" : ""; };
+            const auto qa = L.has_eora ? L.q_eora_A : 0;
+            const auto oa = L.has_eora ? L.o_eora_A : 0;
+            const CUdeviceptr u = L.has_eora ? (decode ? e.d_eora_u : C.eora_u + skip * U) : 0;
+            auto adapter = [](int rows) { return rows > 8 ? "n2_eora_b_batch" : rows > 1 ? "n2_eora_b_t4" : "n2_eora_b_t1"; };
+            if (L.has_eora && !decode)
+                expected.push_back({ adapter(n), {L.q_eora_B, C.x_norm + skip * xs * sizeof(float), u},
+                                    {Engine::HIDDEN, xs, n} });
+            if (i8) expected.push_back({ "n2_dense_quant", {x}, {T * xs / 128} });
+            if (T <= 8) {
+                expected.push_back({ prefix + "attn_qkv_" + nf + "_t" + std::to_string(T),
+                    {L.q_pay, L.q_sc, L.og_pay, L.og_sc, L.rel_pay, L.rel_sc,
+                     L.k_pay, L.k_sc, L.v_pay, L.v_sc,
+                     x, qa, u, decode ? e.d_q_raw : C.q_raw, decode ? e.d_og_raw : C.og_raw,
+                     decode ? e.d_rel_raw : C.rel_raw, decode ? e.d_k_raw : C.k_raw, decode ? e.d_v_raw : C.v_raw},
+                    {xs == Engine::HIDDEN, xs, T} });
+            } else {
+                expected.push_back({ prefix + "attn_q_batch" + wide(n),
+                    {L.q_pay, L.q_sc, L.og_pay, L.og_sc, L.rel_pay, L.rel_sc,
+                     x + skip * xs * sizeof(float), qa, u, C.q_raw + skip * O,
+                     C.og_raw + skip * O, C.rel_raw + skip * 384 * sizeof(float)}, {xs, n} });
+                expected.push_back({ prefix + "attn_kv_batch_" + nf + wide(T),
+                    {L.k_pay, L.k_sc, L.v_pay, L.v_sc, x, C.k_raw, C.v_raw},
+                    {xs == Engine::HIDDEN, xs, T} });
+            }
+            const auto rot = decode ? e.d_o_rot : C.o_rot + skip * O;
+            if (L.has_eora) {
+                if (decode) expected.push_back({ "n2_eora_b_rotate", {L.o_eora_B, e.d_o_unrot, u, e.d_o_mid, L.Q_o_in, rot} });
+                else {
+                    // Attention covers whole 16-row groups. O consumes only the retained suffix.
+                    const int first = skip / 16 * 16;
+                    expected.push_back({ adapter(T - first), {L.o_eora_B, C.o_unrot, C.eora_u + first * U},
+                                         {3072, 3072, T - first} });
+                }
+            }
+            if (i8) expected.push_back({ "n2_dense_quant", {rot}, {n * 3072 / 128} });
+            if (decode) expected.push_back({ prefix + "oproj_sconv_resid_1tok",
+                {L.o_pay, L.o_sc, rot, oa, u, L.post_attn_conv, e.passes[p].o_sconv, e.d_hidden, e.d_resid} });
+            else if (n > 8) expected.push_back({ prefix + "oproj_batch" + wide(n),
+                {L.o_pay, L.o_sc, rot, oa, u, C.o_out}, {n} });
+            else {
+                // Input and adapter start at skip. Output is compact, starting at row zero.
+                auto piece = [&](int t, int rows) {
+                    expected.push_back({ prefix + "oproj_t" + std::to_string(rows),
+                        {L.o_pay, L.o_sc, rot + t * O, oa, u ? u + t * U : 0, C.o_out + t * ROW} });
+                };
+                const int first = n > (i8 ? 4 : 7) ? (n + 1) / 2 : n;
+                piece(0, first);
+                if (first < n) piece(first, n - first);
+            }
+        }
+        e.reset_cache(); forget();
+        if (decode) e.forward_1tok(tokens[0], head);
+        else e.forward_chunk(tokens.data(), T, head);
+        check(next == expected.size(), path + "missing Polaris projection");
+    };
+    for (bool head : { false, true }) {
+        run(1, head, true);
+        for (int n : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 65, 97 }) run(n, head);
+    }
+    e.W.layers[e.pass_layer[Engine::NUM_PASSES - 1]].has_eora = true;   // exercise both offsets together
+    run(9, true);
+    run(65, true);
+}
+
 // Check the real Q and O dispatch for every tail size, including partial pairs.
 static void check_polaris_dense() {
     TestEngine e(KV_Q8, 2048, Engine::MAX_CHUNK);
@@ -367,7 +499,10 @@ int main() {
     try {
         draft_launches();
         check_q8_dispatch();
-        if constexpr (POLARIS) check_polaris_dense();
+        if constexpr (POLARIS) {
+            check_polaris_dense();
+            for (int passes : { 0, 1, 24, Engine::NUM_PASSES }) check_polaris_int8(passes);
+        }
         if constexpr (BLACKWELL) {
             // Capture every row to prevent the last pass from shortening the expert range.
             TestEngine e(KV_Q8, 2048, 64);
@@ -486,7 +621,7 @@ int main() {
         // INT8 passes overwrite the buffer the rotated rows end up in, with and without capture.
         if constexpr (Engine::INT8_PROJECTIONS) for (int passes : { 1, 24, Engine::NUM_PASSES }) {
             TestEngine e(KV_Q8, 2200, 256, 0, passes);
-            for (int T : { 1, 2, 4, 5, 7, 8, 9, 16, 17, 64, 159, 256 })
+            for (int T : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 63, 64, 65, 129, 159, 256 })
                 for (int at : { 0, 1023, 1024, 2200 - T }) one_chunk(e, at, T, std::to_string(passes) + " INT8 passes");
         }
         {

@@ -113,9 +113,13 @@ static void print_help() {
         "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 512, less if VRAM is tight,\n"
         "                         up to 1024 while buffers for K/V in RAM are idle)\n"
 #endif
-#if !defined(N2_BLACKWELL) && !defined(N2_POLARIS)
+#ifndef N2_BLACKWELL
         "  --int8-passes <N>      Experimental: INT8 attention projections in the last N of 48 passes (default: 0)\n"
+#ifdef N2_POLARIS
+        "                         INT8 is emulated. Answers can change. Each N keeps its own --cache-dir entries\n"
+#else
         "                         Reads prompts faster. Answers can change. Each N keeps its own --cache-dir entries\n"
+#endif
 #endif
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
         "  --device <idx>         GPU index (default: 0)\n"

@@ -88,7 +88,7 @@ struct Neutrino2Engine {
     static constexpr int OPROJ_T = POLARIS ? 7 : SMALL_T;
     static constexpr int I8_OPROJ_T = 4;    // INT8 has its own set of small output projections
     static constexpr bool FUSE_PROJECTIONS = POLARIS || BLACKWELL;
-    static constexpr bool INT8_PROJECTIONS = !POLARIS && !BLACKWELL;    // only this build has the kernels for int8_passes
+    static constexpr bool INT8_PROJECTIONS = !BLACKWELL;
     static constexpr int STACK_SLOTS = 4;   // earlier states kept for the residual mix
     static constexpr int MAX_CHUNK = 1024;
     static constexpr int DN_ROT = 8 * 2 * 4 * 37;   // words per token in moe_dn_rot: 8 experts x 2 sub-blocks x N2_XQ int4
@@ -389,7 +389,7 @@ struct Neutrino2Engine {
         const char* const end = s.data() + s.size();
         const auto r = std::from_chars(s.data(), end, n);
         if (r.ec != std::errc{} || r.ptr != end || n > (unsigned)NUM_PASSES) throw std::runtime_error("--int8-passes must be 0-48, not '" + s + "'");
-        if (n && !INT8_PROJECTIONS) throw std::runtime_error("--int8-passes needs the Pascal build");
+        if (n && !INT8_PROJECTIONS) throw std::runtime_error("--int8-passes needs the Pascal or Polaris build");
         return (int)n;
     }
     // Passes this session really runs in INT8. Captured graphs and saved states depend on it, so it is final once the kernels are bound.
@@ -649,14 +649,14 @@ struct Neutrino2Engine {
         if (int8_bound && int8_count() != int8_passes)
             throw std::logic_error("cannot change INT8 passes after binding session kernels");
         if (int8_passes < 0 || int8_passes > NUM_PASSES) throw std::runtime_error("INT8 attention passes must be 0-48");
-        if (int8_passes && !INT8_PROJECTIONS) throw std::runtime_error("INT8 attention projections need the Pascal build");
-        if (int8_passes && (gpu.info.cc_major != 6 || gpu.info.cc_minor != 1))
+        if (int8_passes && !INT8_PROJECTIONS) throw std::runtime_error("INT8 attention projections need the Pascal or Polaris build");
+        if (int8_passes && !POLARIS && (gpu.info.cc_major != 6 || gpu.info.cc_minor != 1))
             throw std::runtime_error("INT8 attention projections need an sm_61 GPU, this one is " + gpu.info.arch());
         if constexpr (INT8_PROJECTIONS) if (int8_passes) {
             for (int nf5 = 0; nf5 < 2; ++nf5) {
                 const std::string nf = nf5 ? "nf5" : "nf4";
-                for (int t = 1; t <= SMALL_T; ++t)      // no kernel of its own for 7 tokens
-                    fn_i8.qkv[nf5][t] = gpu.get_fn(("n2_i8_attn_qkv_" + nf + "_t" + std::to_string(t == 7 ? 8 : t)).c_str());
+                for (int t = 1; t <= SMALL_T; ++t)      // Pascal pads seven tokens to eight
+                    fn_i8.qkv[nf5][t] = gpu.get_fn(("n2_i8_attn_qkv_" + nf + "_t" + std::to_string(!POLARIS && t == 7 ? 8 : t)).c_str());
                 fn_i8.kv_batch[nf5] = gpu.get_fn(("n2_i8_attn_kv_batch_" + nf).c_str());
             }
             for (int t = 1; t <= I8_OPROJ_T; ++t) fn_i8.oproj[t] = gpu.get_fn(("n2_i8_oproj_t" + std::to_string(t)).c_str());
@@ -1236,11 +1236,19 @@ struct Neutrino2Engine {
         void* args[] = { &x, &groups };
         launch_b(bucket, fn_i8.quant, (uint32_t)(groups + 3) / 4, 1, 1, 128, 1, 1, args);
     }
+    // Polaris uses the same split and row layout for both projection types.
+    void project_small_qkv(bool nf5, int tokens, bool i8, void** args) {
+        const CUfunction fn = (i8 ? fn_i8.qkv : fn_qkv)[nf5][tokens];
+        const bool split = i8 && !POLARIS ? tokens == 1 : tokens <= n2_launch::QSplitMax;
+        const int warps = i8 ? n2_launch::I8DecodeWarps : n2_launch::q_warps(tokens);
+        launch_b(4, fn, split ? 272 / n2_launch::q_rows(tokens) : 34, 1, 1, split ? 32 * warps : 128, 1, 1, args);
+    }
+
     void project_dense_i8(bool output, int tokens, void** args) {
         constexpr int nt = n2_launch::I8Tokens;
-        const int tiles = 4 * (output ? n2_launch::I8Rows : n2_launch::I8QRows);
+        const int tiles = POLARIS ? n2_launch::WideRows : 4 * (output ? n2_launch::I8Rows : n2_launch::I8QRows);
         launch_b(output ? 7 : 4, output ? fn_i8.o_batch : fn_i8.q_batch, (uint32_t)(tokens + nt - 1) / nt,
-                 ((output ? 72 : 204) + tiles - 1) / tiles, 1, 128, 1, 1, args);
+                 ((output ? 72 : 204) + tiles - 1) / tiles, 1, n2_launch::DenseThreads, 1, 1, args);
     }
 
     // Blackwell splits short batches into groups of up to four DP4A inputs
@@ -1513,10 +1521,9 @@ struct Neutrino2Engine {
                                  &d_x_rot, &ea, &eu,
                                  &d_q_raw, &d_og_raw, &d_rel_raw, &d_k_raw, &d_v_raw,
                                  &shared_qkv, &xs, &one };
-                if (int8_pass(p)) {
-                    quantize(d_x_rot, n_attn_streams * (HIDDEN / 128), 4);
-                    launch_b(4, fn_i8.qkv[L.kv_is_nf5][1], 272 / n2_launch::I8Rows, 1, 1, 32 * n2_launch::I8DecodeWarps, 1, 1, args);
-                } else launch_b(4, fn_qkv[L.kv_is_nf5][1], 272 / n2_launch::q_rows(1), 1, 1, 32 * n2_launch::q_warps(1), 1, 1, args);
+                const bool i8 = int8_pass(p);
+                if (i8) quantize(d_x_rot, n_attn_streams * (HIDDEN / 128), 4);
+                project_small_qkv(L.kv_is_nf5, 1, i8, args);
             }
 
             // ---- Q/REL/SINK Prep + K/V Short-Conv + KV Cache Store (reads device d_pos!) ----
@@ -1580,10 +1587,10 @@ struct Neutrino2Engine {
                 void* args[] = { &op, &os, &d_o_rot, &ea, &eu,
                                  &pac, &kv.o_sconv,
                                  &d_hidden, &d_resid, &push_dst, &rep };
-                if (int8_pass(p)) {
-                    quantize(d_o_rot, 3072 / 128, 7);
-                    launch_b(7, fn_i8.oproj_resid, 72 / n2_launch::I8Rows, 1, 1, 256, 1, 1, args);
-                } else launch_b(7, fn_oproj_sconv_resid, 72 / n2_launch::ORows, 1, 1, 32 * n2_launch::o_warps(1), 1, 1, args);
+                const bool i8 = int8_pass(p);
+                if (i8) quantize(d_o_rot, 3072 / 128, 7);
+                launch_b(7, i8 ? fn_i8.oproj_resid : fn_oproj_sconv_resid, 72 / n2_launch::ORows, 1, 1,
+                         32 * n2_launch::o_warps(1), 1, 1, args);
                 if (rep) stack_len++;
             }
 
@@ -1934,11 +1941,7 @@ struct Neutrino2Engine {
                 if (small) {
                     void* a_s[] = { &qp, &qs, &ogp, &ogs, &rp, &rs, &kp, &ks, &vp, &vs, &C.x_rot, &ea, &eu,
                                     &C.q_raw, &C.og_raw, &C.rel_raw, &C.k_raw, &C.v_raw, &shared_qkv, &xs, &iT };
-                    const bool split = i8 ? T == 1 : T <= n2_launch::QSplitMax;
-                    if (i8) launch_b(4, fn_i8.qkv[L.kv_is_nf5][T], split ? 272 / n2_launch::I8Rows : 34, 1, 1,
-                                     split ? 32 * n2_launch::I8DecodeWarps : 128, 1, 1, a_s);
-                    else launch_b(4, fn_qkv[L.kv_is_nf5][T], split ? 272 / n2_launch::q_rows(T) : 34, 1, 1,
-                                  split ? 32 * n2_launch::q_warps(T) : 128, 1, 1, a_s);
+                    project_small_qkv(L.kv_is_nf5, T, i8, a_s);
                 } else {
                     CUdeviceptr x = at(C.x_rot, q0, xs), q = at(C.q_raw, q0, 3072), og = at(C.og_raw, q0, 3072), rel = at(C.rel_raw, q0, 384);
                     if (eu) eu = at(eu, q0, 32);
@@ -1949,7 +1952,7 @@ struct Neutrino2Engine {
                     void* args_kv[] = { &kp, &ks, &vp, &vs, &C.x_rot, &C.k_raw, &C.v_raw, &shared_qkv, &xs, &iT };
                     constexpr int kv_nt = n2_launch::WideQKV;
                     if (i8) launch_b(4, fn_i8.kv_batch[L.kv_is_nf5], (uT + n2_launch::I8KVTokens - 1) / n2_launch::I8KVTokens,
-                                     64 / (4 * n2_launch::I8Rows), 1, 128, 1, 1, args_kv);
+                                     64 / n2_launch::DenseGroups / n2_launch::I8Rows, 1, n2_launch::DenseThreads, 1, 1, args_kv);
                     else if (BLACKWELL && L.kv_is_nf5 && T >= n2_launch::KV5ExpandStart &&
                              C.k_stage + 2 * n2_launch::KV5MatrixBytes <= C.start + chunk_bytes_total) {
                         // k_stage follows all live projection inputs and outputs. Attention
@@ -2106,7 +2109,7 @@ struct Neutrino2Engine {
                 if (i8) quantize(rot, nq * (3072 / 128), 7);
                 const CUfunction* project = i8 ? fn_i8.oproj : fn_oproj;
                 const int max_tokens = i8 ? I8_OPROJ_T : OPROJ_T;
-                const int blocks = 72 / (i8 ? n2_launch::I8Rows : n2_launch::ORows);
+                const int blocks = 72 / n2_launch::ORows;
                 if (nq > small_t) {
                     if (i8) project_dense_i8(true, nq, args);
                     else project_dense(true, nq, args);

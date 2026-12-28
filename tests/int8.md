@@ -4,7 +4,9 @@
 
 The weights are the same. Each group of 128 rotated inputs is rounded to 8 bits with its own scale, and the NF4 and NF5 levels are rounded to integers. **This is an approximation, so answers can change.** For a given N, the logits should not depend on how a prompt is split into chunks or on drafted tokens. The GPU checks below compare them bit for bit.
 
-- Only the Pascal build has the kernels, and they only run on an `sm_61` GPU. Anything else refuses N above 0.
+- The Pascal (`sm_61`) and Polaris (`gfx803`) builds accept N above 0. The Blackwell build accepts only 0.
+- On Polaris, the projection kernels use FP32 for exact sums of the integer products. The GPU has no native four-byte dot instruction. Generation can slow down, especially at high pass counts. Leave N at 0 for ordinary interactive use.
+- Compare logits on the same GPU. Device math can round differently across architectures.
 - Every N has its own states in `--cache-dir`. Those saved without INT8 stay valid for N = 0.
 
 ## What changed on a GTX 1060 Mobile
