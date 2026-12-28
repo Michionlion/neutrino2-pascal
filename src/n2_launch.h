@@ -64,8 +64,8 @@ enum : int { DenseGroups = POLARIS ? 1 : DenseWarps };
 // complete rows. The smaller row tiles also expose more blocks on short prompts.
 constexpr int DenseMinBlocks = BLACKWELL ? 3 : 4;
 constexpr int DenseRows = POLARIS || BLACKWELL ? 2 : 3;
-// Number of 32-row tiles per block in the wide Q and O projections.
-enum : int { WideRows = POLARIS ? 3 : 4 };
+// Number of 32-row tiles per block in wide Q and O. Polaris INT8 keeps its 96-row layout.
+enum : int { WideRows = 4, I8WideRows = 3 };
 // The 32-token tile keeps more blocks resident for short prompts. Longer prompts reuse weights across 64 tokens.
 constexpr int WideQKV = 64, WideO = POLARIS ? 64 : BLACKWELL ? 48 : 32;
 enum : int { WideStart = WideQKV + WideQKV / 2 + 1 };
@@ -99,7 +99,7 @@ constexpr int HeadTokens = POLARIS ? 4 : 8;
 constexpr int HeadTiles = POLARIS ? 4 : 8, HeadTiles8 = POLARIS ? 4 : 16;
 constexpr int DraftRows = POLARIS ? 1 : BLACKWELL ? 2 : 4, DraftWarps = POLARIS || BLACKWELL ? 8 : 4;
 // Optional INT8 projections. Pascal uses 12 tokens for Q/O, 13 for K/V.
-// Polaris reuses the wide prompt tiles for exact integer products in FP32.
+// Polaris uses 64-token tiles for exact integer products in FP32.
 // One token uses a warp per 384 columns. Use enumerators to avoid device globals.
 enum : int { I8Rows = 2, I8QRows = 3, I8Tokens = POLARIS ? WideQKV : 12, I8KVTokens = POLARIS ? WideQKV : 13, I8DecodeWarps = 6 };
 }

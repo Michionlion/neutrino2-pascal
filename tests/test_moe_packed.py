@@ -1,9 +1,9 @@
-"""CPU checks of the packed Polaris expert kernels for single-token decode and groups of 3 to 16 and 32.
+"""CPU checks of the Polaris router and packed experts for one token and groups of 3 to 16 and 32.
 
 Compiles the kernel source with the host C++ compiler. Fibers stand in for the 256 threads of a block, and inline gfx803
-instructions become their integer definitions. An independent decoder supplies the expected bits of each row.
+instructions become their integer definitions. The original selector checks routing and an independent decoder checks each row.
 This checks arithmetic, row and token indices and reduction order. Check the generated ISA and timing separately.
-After changing the packed expert code, run python3 -m unittest tests.test_moe_packed (no GPU required).
+After changing the router or packed expert code, run python3 -m unittest tests.test_moe_packed (no GPU required).
 """
 import os
 from pathlib import Path
@@ -385,9 +385,41 @@ void single_token() {
     printf("PASS single-token packed dots at rates 4-8\n");
 }
 
+// Compare the entire Polaris block with the original 32-lane selector.
+// Move ties through the top eight. The last case ties all 128 experts.
+void check_router() {
+    static float raw[128], biased[128], weights[8], ref_weights[8];
+    static uint32_t ids[8], ref_ids[8];
+    for (int e = 0; e <= 128; ++e) {
+        for (int i = 0; i < 128; ++i) {
+            raw[i] = e ? std::ldexp(float(i + 1), -7 - i % 25) : 0.f;
+            biased[(e + i) % 128] = float(e % 8 + 1 - i);
+        }
+        biased[(e + 64) % 128] = INFINITY;  // Invalid keys must outrank even +inf to trigger fallback.
+        for (float score : {std::nextafter(1.f, INFINITY), -0.f, 0.f, INFINITY, -INFINITY,
+                            NAN, -NAN, -1e31f, -1e30f, std::nextafter(-1e30f, INFINITY)}) {
+            if (e == 128) std::fill_n(biased, 128, score);
+            else biased[e] = score;
+            block(64, 0, [] {
+                if (threadIdx.x < 32) router_top8(raw, biased, ref_ids, ref_weights, threadIdx.x);
+            });
+            fallback_lanes = 0;
+            std::fill_n(ids, 8, 128); std::fill_n(weights, 8, NAN);
+            block(256, 0, [] { router_rank(raw, biased, ids, weights); });
+            if (fallback_lanes != (score > -1e30f ? 0 : 32) ||
+                memcmp(ids, ref_ids, sizeof ids) || memcmp(weights, ref_weights, sizeof weights)) {
+                printf("wrong output: router expert %d score %a, %d fallback lanes\n", e, score, fallback_lanes);
+                exit(1);
+            }
+        }
+    }
+    printf("PASS router IDs, weights and fallback at all 128 experts\n");
+}
+
 int main(int argc, char** argv) {
     fault = argc > 1 ? std::atoi(argv[1]) : 0;
     al.assign(128 * H, 0x4000);
+    if (!fault) check_router();
     guarded_dots();
     // A codebook with FV5.1's largest squared norm, which gives its cutoff of 39399.
     for (auto& c : book) for (int n = 1 << 20; n > 27251;) { n = 0; for (int8_t& v : c) { v = int(rng() % 255) - 127; n += v * v; } }
@@ -410,6 +442,10 @@ def between(text, first, last):
 
 def device_code(text):
     code = "\n".join((
+        between(text, "void router_top8(", "\n}") + "\n}",
+        # Count calls from the ranker. Exceptional scores can leave the same winners.
+        "int fallback_lanes;\n#define router_top8(...) (++fallback_lanes, router_top8(__VA_ARGS__))",
+        between(text, "void router_rank(", "\n}") + "\n}\n#undef router_top8",
         between(text, "#define N2_XQ ", "// Load a quantized sub-block"),
         between(text, "// Polaris V_PERM uses", "#else\nconstexpr int TRELLIS_SEL_BITS = 4;"),
         between(text, "constexpr int N2_TRELLIS_LUT", '// 13. MoE Gate-Up'),
@@ -420,16 +456,18 @@ def device_code(text):
     # Require the complete instruction, signedness and operands to match the
     # emulation. A new assembly form needs its own reference expression.
     definitions = {
+        'asm("v_mul_i32_i24 %0, %2, %1" : "=v"(hash) : "v"(h), "s"(-9427 * 512));':
+            'hash = uint32_t(i24(h) * (-9427 * 512));',
+        'asm("v_and_b32_sdwa %0, %1, %2 dst_unused:UNUSED_PAD src0_sel:WORD_1 src1_sel:WORD_1" : "=v"(top) : "v"(hash), "v"(masks));':
+            'top = (hash >> 16) & (masks >> 16);',
+        'asm("v_bfe_u32 %0, %1, 7, 12" : "=v"(lo) : "v"(hash));':
+            'lo = (hash >> 7) & 0xfffu;',
         'asm("v_mul_u32_u24 %0, %2, %1" : "=v"(v) : "v"(x), "s"(M));':
             'v = (x & 0xffffffu) * M;',
         'asm("v_mul_i32_i24_sdwa %0, %1, sext(%2) dst_unused:UNUSED_PAD src0_sel:BYTE_%3 src1_sel:BYTE_%3" : "=v"(v) : "v"(a), "v"(b), "n"(I));':
             'v = ((a >> (8*I)) & 255) * int8_t(b >> (8*I));',
-        'asm("v_mul_u32_u24_sdwa %0, %1, %2 dst_unused:UNUSED_PAD src0_sel:WORD_1 src1_sel:DWORD" : "=v"(h) : "v"(h), "v"(34997));':
-            'h = (h >> 16) * 34997u;',
-        'asm("v_and_b32 %0, %2, %1" : "=v"(top) : "v"(h >> 9), "s"(0x1fc));':
-            'top = (h >> 9) & 0x1fcu;',
-        'asm("v_and_b32 %0, %2, %1" : "=v"(lo) : "v"(h), "s"(0xffc));':
-            'lo = h & 0xffcu;',
+        'asm("v_mul_u32_u24_sdwa %0, %1, %2 dst_unused:UNUSED_PAD src0_sel:WORD_1 src1_sel:WORD_0" : "=v"(h) : "v"(h), "v"(masks));':
+            'h = (h >> 16) * (masks & 0xffffu);',
         'asm("v_xor_b32_sdwa %0, %1, %1 dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:DWORD" : "=v"(v) : "v"(st));':
             'v = st ^ ((st >> 8) & 255);',
         'asm("v_xor_b32_sdwa %0, %1, %1 dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:DWORD" : "=v"(h[j]) : "v"(st));':
@@ -480,6 +518,7 @@ class MoePackedTest(unittest.TestCase):
         # Compile once. Select one broken expression per process and verify
         # the reference comparison catches it. With fault=0 all originals run.
         faults = (
+            ("lost selector bit", "(lo ^ top) >> 2", "(lo ^ (top & ~4u)) >> 2"),
             ("wrong half-wave", "(uint32_t)ptr - lo", "0u"),
             ("lost first sign", "trellis_abs_signs(p0, x.x)", "trellis_abs_signs(p0, (k || j) ? x.x : x.x & ~0x08000000)"),
             ("unit scale", "am * (1.0f / 127.0f)", "1.0f"),

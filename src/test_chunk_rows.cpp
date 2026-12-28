@@ -484,7 +484,7 @@ static void check_polaris_dense() {
     for (int n = 1; n <= Engine::MAX_CHUNK; ++n) for (bool output : { false, true }) {
         const bool wide = (97 <= n && n <= 128) || (161 <= n && n <= 192) || n >= 225;
         const unsigned nt = wide ? 64 : 32, tiles = (n + nt - 1) / nt;
-        const unsigned rows = (output ? 2304 : 3072 + 3072 + 384) / (wide ? 96 : 64);
+        const unsigned rows = (output ? 2304 : 3072 + 3072 + 384) / (wide ? 128 : 64);
         const unsigned x = wide && tiles % 2 == 0 ? 2 : tiles;
         const auto name = output ? (wide ? "n2_oproj_batch_wide" : "n2_oproj_batch")
                                  : (wide ? "n2_attn_q_batch_wide" : "n2_attn_q_batch");

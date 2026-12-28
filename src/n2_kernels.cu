@@ -2662,6 +2662,16 @@ extern "C" __global__ void n2_router_fused_t1(
 }
 
 #if defined(__HIP__) || defined(N2_BLACKWELL)
+// Keep each base in scalar registers on Polaris. Only the lane offset varies.
+__device__ __forceinline__ float norm_load(const float* p, int b, int tid) {
+#ifdef __HIP__
+    const auto buf = __builtin_amdgcn_make_buffer_rsrc((void*)p, 0, 2304 * sizeof(float), 0x00027000);
+    return __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(buf, (unsigned)tid * 4, b * 1024, 0));
+#else
+    return __ldg(p + b * 256 + tid);
+#endif
+}
+
 // One token: mix of S states (S = 1: none) + RMSNorm, repeated by every block, then
 //   blocks 0 .. n_rot - 1 rotate one of 3 parts of a stream (attention), or one of the 4 quantized sub-blocks (experts),
 //   the other 16 multiply fp16 rows by the normed stream 0: 8 router rows, or 2 rows of the Q EoRA B.
@@ -2688,26 +2698,35 @@ __device__ __forceinline__ bool norm_project(
     for (int s = 0; s < S; ++s) {
         const float* src = s < S - 1 ? stack + s * 2304 : S == 1 ? cur + st * 2304 : cur;
         #pragma unroll
-        for (int b = 0; b < 9; ++b) v[s][b] = __ldg(src + b * 256 + tid);
+        for (int b = 0; b < 9; ++b) v[s][b] = norm_load(src, b, tid);
     }
     #pragma unroll
     for (int b = 0; b < 9; ++b) {
-        if constexpr (S > 1) q[b] = __ldg(queries + st * 2304 + b * 256 + tid);
-        wn[b] = __ldg(nw + b * 256 + tid);
+        if constexpr (S > 1) q[b] = norm_load(queries + st * 2304, b, tid);
+        wn[b] = norm_load(nw, b, tid);
     }
     if (rotate) {
         #pragma unroll
-        for (int b = 0; b < 9; ++b) sn[b] = __ldg(signs + b * 256 + tid);
-        if (tid < 81) s_Q[tid] = Q9[tid];
+        for (int b = 0; b < 9; ++b) sn[b] = norm_load(signs, b, tid);
+        // Split rotation reads just three Q9 rows, uniform across the wave.
+        if (!POLARIS && tid < 81) s_Q[tid] = Q9[tid];
     } else {
+#ifdef __HIP__
+        constexpr int rows_per_block = ROUTER ? 8 : 2;
+        const unsigned first = (blockIdx.x - n_rot) * rows_per_block;
+        const int row = ROUTER ? wid : wid >> 2;
+        const auto buf = __builtin_amdgcn_make_buffer_rsrc((void*)(rows + first * 2304), 0, rows_per_block * 4608, 0x00027000);
+#else
         const int row = (blockIdx.x - n_rot) * (ROUTER ? 8 : 2) + (ROUTER ? wid : wid >> 2);
+#endif
         #pragma unroll
         for (int j = 0; j < STEPS; ++j) if (ROUTER || col + j * STEP < 2304) {
-            const auto* p = reinterpret_cast<const uint4*>(rows + row * 2304 + col + j * STEP);
-#ifdef N2_BLACKWELL
-            w[j] = ld_early(p);
+#ifdef __HIP__
+            const unsigned offset = (row * 2304 + col) * 2;
+            w[j] = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(buf, offset, j * STEP * 2, 0));
 #else
-            w[j] = __ldg(p);
+            const auto* p = reinterpret_cast<const uint4*>(rows + row * 2304 + col + j * STEP);
+            w[j] = ld_early(p);
 #endif
         }
     }
@@ -2752,7 +2771,7 @@ __device__ __forceinline__ bool norm_project(
         }
         #pragma unroll
         for (int b = 0; b < 9; ++b) x[b] *= sn[b];
-        r51_rotate_2304<ROUTER, true, POLARIS && ROUTER>(x, s_Q, reinterpret_cast<float (*)[256]>(s_x), x_rot_out, st * 2304, 0, group);
+        r51_rotate_2304<ROUTER, true, POLARIS && ROUTER>(x, POLARIS ? Q9 : s_Q, reinterpret_cast<float (*)[256]>(s_x), x_rot_out, st * 2304, 0, group);
         return false;
     }
     #pragma unroll
@@ -2768,6 +2787,48 @@ __device__ __forceinline__ bool norm_project(
     return true;
 }
 
+#ifdef __HIP__
+// The last block ranks 128 experts in parallel. Each lane pair compares
+// expert e to [e, 128) then [0, e). Adding one to the wrapped keys lets
+// lower IDs win ties with the same unsigned comparison.
+__device__ __forceinline__ void router_rank(
+    const float* raw, const float* biased, uint32_t* top8_ids, float* top8_weights
+) {
+    const int tid = threadIdx.x;
+    __shared__ uint32_t keys[256], ids[8];
+    __shared__ float winners[8];
+    const int e = tid / 2, part = tid % 2;
+    const float w = raw[e];
+    const float score = biased[e];
+    // Map both zeros to the same key. Put NaNs and scores at or below the
+    // removal sentinel above +inf so any such input selects router_top8.
+    const uint32_t u = __float_as_uint(score);
+    const bool invalid = !(score > -1e30f);
+    const uint32_t key = invalid ? 0xfffffffeu : ((u >> 31) ? 0u - u : u ^ 0x80000000u);
+    keys[e + part * 128] = key + part;
+    __syncthreads();
+    int better = 0;
+    #pragma unroll 32
+    for (int j = 0; j < 64; ++j) better += keys[e + part + 2 * j] > key;
+    better += __shfl_xor_sync(0xFFFFFFFFu, better, 1);
+    if (!part && better < 8) {
+        ids[better] = invalid ? 128 : e;
+        winners[better] = w;
+    }
+    __syncthreads();
+    if (tid >= 32) return;
+    if (ids[0] == 128) {
+        router_top8(raw, biased, top8_ids, top8_weights, tid);
+    } else if (tid < 8) {
+        float sum_w = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) sum_w += winners[j];
+        top8_ids[tid] = ids[tid];
+        top8_weights[tid] = winners[tid] * (8.0f / (sum_w + 1e-20f));
+    }
+}
+#endif
+
 template <int S>
 __device__ __forceinline__ void norm_router(
     const float* stack, const float* cur, const float* query, const float* nw, const float* signs, const float* Q9,
@@ -2775,15 +2836,20 @@ __device__ __forceinline__ void norm_router(
     uint32_t* top8_ids, float* top8_weights, uint32_t* done_cnt, float eps
 ) {
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float bias = POLARIS && blockIdx.x >= 4 ? __ldg(router_bias + (blockIdx.x - 4) * 8 + wid) : 0.0f;
     float logit;
     if (!norm_project<S, true>(stack, cur, query, nw, signs, Q9, gate_w, nullptr, x_rot_out, 0, 4, eps, logit)) return;
     if (lane == 0) {
         const int e = (blockIdx.x - 4) * 8 + wid;
         const float sc = 1.0f / (1.0f + expf(-logit));
         scores[e] = sc;
-        biased[e] = sc + router_bias[e];
+        biased[e] = sc + (POLARIS ? bias : router_bias[e]);
     }
+#ifdef __HIP__
+    if (last_block(done_cnt, n2_launch::NormProjectBlocks)) router_rank(scores, biased, top8_ids, top8_weights);
+#else
     if (last_block(done_cnt, n2_launch::NormProjectBlocks) && wid == 0) router_top8(scores, biased, top8_ids, top8_weights, lane);
+#endif
 }
 
 template <int S>
@@ -2935,26 +3001,26 @@ __device__ __forceinline__ uint32_t trellis_mix(uint32_t h) {
     return h ^ bfe32<7, 9>(h);
 }
 #ifdef __HIP__
-template <bool PACKED = false>
 __device__ __forceinline__ uint2 trellis_indices(uint32_t h, bool high = false) {
+    // Use both halves of one VGPR. The high-state multiply uses the
+    // low half and the selector mask uses the high half.
+    constexpr uint32_t masks = (0x1fcu << 16) | 34997u;
     if (high) {
-        asm("v_mul_u32_u24_sdwa %0, %1, %2 dst_unused:UNUSED_PAD src0_sel:WORD_1 src1_sel:DWORD"
-            : "=v"(h) : "v"(h), "v"(34997));
+        asm("v_mul_u32_u24_sdwa %0, %1, %2 dst_unused:UNUSED_PAD src0_sel:WORD_1 src1_sel:WORD_0"
+            : "=v"(h) : "v"(h), "v"(masks));
         h ^= bfe32<7, 9>(h);
     } else h = trellis_mix(h);
-    // Fold the four-byte LDS stride into the multiply. Hash bits 0..15 now occupy bits 2..17.
-    h = mulw16<56109 * 4>(h);
-    if constexpr (PACKED) {
-        // Keep the masks in scalar registers and both offsets aligned.
-        uint32_t top, lo;
-        asm("v_and_b32 %0, %2, %1" : "=v"(top) : "v"(h >> 9), "s"(0x1fc));
-        asm("v_and_b32 %0, %2, %1" : "=v"(lo)  : "v"(h),      "s"(0xffc));
-        __builtin_assume(!(lo & 3));
-        __builtin_assume(!(top & 3));
-        return make_uint2((lo ^ top) >> 2, 1024 + (top >> 2));
-    }
-    const uint32_t top = (h >> 9) & 0x1fcu;
-    return make_uint2(((h ^ top) & 0xffcu) >> 2, 1024 + (top >> 2));
+    // -9427 equals 56109 modulo 65536. A signed 24-bit multiply
+    // places the hash in bits 9..24. Extract bits 7..18 (two low
+    // zeros) and 18..24, both aligned to the four-byte LDS stride.
+    uint32_t hash, top, lo;
+    asm("v_mul_i32_i24 %0, %2, %1" : "=v"(hash) : "v"(h), "s"(-9427 * 512));
+    asm("v_and_b32_sdwa %0, %1, %2 dst_unused:UNUSED_PAD src0_sel:WORD_1 src1_sel:WORD_1"
+        : "=v"(top) : "v"(hash), "v"(masks));
+    asm("v_bfe_u32 %0, %1, 7, 12" : "=v"(lo) : "v"(hash));
+    __builtin_assume(!(lo & 3));
+    __builtin_assume(!(top & 3));
+    return make_uint2((lo ^ top) >> 2, 1024 + (top >> 2));
 }
 __device__ __forceinline__ uint2 trellis_read(uint2 p, const uint32_t* __restrict__ lut) {
     return make_uint2(lut[p.x], lut[p.y]);
@@ -3081,13 +3147,13 @@ struct TrellisReader {
     __device__ __forceinline__ static uint2 indices(const uint32_t* h, int j) {
         if constexpr (!FUSED) return trellis_indices(h[j]);
         if constexpr (RATE == 4 || RATE == 8)
-            return trellis_indices<true>(h[j], j & (8 / RATE));
+            return trellis_indices(h[j], j & (8 / RATE));
         const int i = word(j) + 1, r = shift(j);
         const uint32_t st = r > 16 ? __funnelshift_r(h[i], h[i - 1], r) : h[i] >> r;
         uint32_t v;
         asm("v_xor_b32_sdwa %0, %1, %1 dst_unused:UNUSED_PAD src0_sel:BYTE_1 src1_sel:DWORD"
             : "=v"(v) : "v"(st));
-        return trellis_indices<true>(v);
+        return trellis_indices(v);
     }
 #endif
     // State j ends this many bits before the end of its word.
@@ -5366,27 +5432,29 @@ __device__ __forceinline__ float quad_dot4(float a, float4 w, float4 x) {
     return a;
 }
 
-// Decode each NF4/NF5 group once per 32 or 64 tokens. Wide Q and O
-// share those inputs across three 32-row tiles. Preserve the scale
-// groups and 384-column partials of dense_rows_split.
+// Decode each NF4/NF5 group once per 32 or 64 tokens. Preserve the
+// scale groups and 384-column partials of dense_rows_split.
 template <int K, int NT, bool NF5, int R, bool I8 = false>
 __device__ __forceinline__ void dense_tiled(
     const void* __restrict__ pay, const uint16_t* __restrict__ sc,
     const float* __restrict__ x, int stride, int tile, int T,
     float* __restrict__ out, int width, const uint16_t* __restrict__ A, const float* __restrict__ u) {
     static_assert(NT == 32 || NT == 64);
-    static_assert(R == 2 || (R == 3 && NT == 64 && !NF5));
-    constexpr bool wide = R == 3;              // Wide Q/O
+    static_assert(R == 2 || (R == (I8 ? 3 : 4) && NT == 64 && !NF5));
+    constexpr bool wide = R > 2;                    // Wide Q/O
     constexpr bool kv = R == 2 && NT == 64 && !I8;  // Wide FP32 K/V
-    constexpr int Rows = wide ? 12 : 4, Lanes = wide ? 32 : 64;
-    constexpr int Step = wide ? 32 : 16, N = NT / Step;
-    // Quads share weights. Wide Q/O computes 12 rows on two tokens per
-    // lane, while K/V and smaller Q/O compute four rows on N tokens.
-    const int tid = threadIdx.x, lane = tid % Lanes;
+    constexpr bool transposed = kv || R == 4;
+    // Each quad shares four rows. Wide FP32 Q/O computes eight rows
+    // on four tokens per lane. INT8 keeps twelve rows on two tokens.
+    constexpr int Lanes = R == 3 ? 32 : 64, Rows = 4 * (32 * R / Lanes);
+    constexpr int Step = 4 * (n2_launch::DenseThreads / Lanes), N = NT / Step;
+    int tid = threadIdx.x;
+    const int lane = tid % Lanes;
     int row = lane & ~3, tok = tid / Lanes * 4 + lane % 4;
     const int t0 = (blockIdx.x + (wide ? 2 * blockIdx.z : 0)) * NT;
-    const int rx = tid / 4, wc = (tid % 4) * 2;
-    auto index = [&](int r) { return 32 * (r / 4) + row + r % 4; };
+    constexpr int Readers = R == 4 ? 2 : 4;  // lanes loading each 32-column weight row
+    const int rx = tid / Readers, wc = (tid % Readers) * (8 / Readers);
+    auto index = [&](int r) { return Lanes * (r / 4) + row + r % 4; };
     constexpr int group = NF5 ? 64 : 128, groups = 384 / group, per_tile = K / group;
     // Signed INT8 products and every group partial fit exactly in FP32.
     // Even 128 * 127 * 118 is below 2^24. Scale only after the full dot.
@@ -5403,16 +5471,19 @@ __device__ __forceinline__ void dense_tiled(
     auto scales = buffer(sc, width * per_tile * 2);
 
     // Four consecutive columns per LDS read, in fma_rows_tokens order.
-    // K/V reads four groups of tokens per lane. Keep adjacent tokens
-    // together and pad each column to avoid shared-memory bank conflicts.
-    __shared__ float4 w[8][32 * R + 1], in[kv ? 8 : NT][kv ? NT + 1 : 9];
+    // Transpose the inputs when each lane reads four groups of FP32
+    // tokens. Keep adjacent tokens together and pad each column.
+    __shared__ float4 w[8][32 * R + 1], in[transposed ? 8 : NT][transposed ? NT + 1 : 9];
     struct Stage { uint32_t bits, extra; float4 v[NT / 32]; } next;
     auto fetch = [&](int col) {
         const unsigned g = col / group, ch = col % group / 32;
-        const unsigned offset = (tid & 127) * 4 + (rx / 32) * per_tile * bytes;
+        const unsigned offset = (tid % (32 * Readers)) * (16 / Readers) + (rx / 32) * per_tile * bytes;
         const unsigned step = (tile * per_tile + g) * bytes;
-        next.bits = __builtin_amdgcn_raw_buffer_load_b32(codes, offset, step + ch * 512, 0);
-        if constexpr (wide) {
+        if constexpr (R == 4) {
+            const auto pair = __builtin_amdgcn_raw_buffer_load_b64(codes, offset, step + ch * 512, 0);
+            next.bits = pair[0]; next.extra = pair[1];
+        } else next.bits = __builtin_amdgcn_raw_buffer_load_b32(codes, offset, step + ch * 512, 0);
+        if constexpr (R == 3) {
             // Another four NF4 codes per lane cover the third 32-row tile.
             next.extra = __builtin_amdgcn_raw_buffer_load_b16(codes, tid * 2, step + 2 * per_tile * bytes + ch * 512, 0);
         } else if constexpr (NF5) {
@@ -5437,11 +5508,13 @@ __device__ __forceinline__ void dense_tiled(
     auto stage_input = [&]() {
         #pragma unroll
         for (int i = 0; i < NT / 32; ++i) {
-            if constexpr (kv) in[tid & 7][tid / 8 + i * 32] = next.v[i];
+            if constexpr (transposed) in[tid & 7][tid / 8 + i * 32] = next.v[i];
             else in[tid / 8 + i * 32][tid & 7] = next.v[i];
         }
     };
-    auto decode = [&](uint32_t bits, int first) {
+    auto decode = [&](uint32_t& bits, int first) {
+        // Keep shifts close to their uses on the 128-row tile.
+        if (R == 4 && first == 0) asm("" : "+v"(bits));
         float v[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -5458,11 +5531,19 @@ __device__ __forceinline__ void dense_tiled(
         stage_input();
         w[wc][rx] = decode(next.bits, 0);
         w[wc + 1][rx] = decode(next.bits, 4);
-        if constexpr (wide) w[tid & 7][64 + tid / 8] = decode(next.extra, 0);
+        if constexpr (R == 3) w[tid & 7][64 + tid / 8] = decode(next.extra, 0);
+        if constexpr (R == 4) {
+            w[wc + 2][rx] = decode(next.extra, 0);
+            w[wc + 3][rx] = decode(next.extra, 4);
+        }
     };
     fetch(0);
     if constexpr (wide || kv) stage();
 
+    // Wide FP32 Q/O needs 32 totals per lane. Keeping five in LDS
+    // between partials leaves room for two workgroups per CU.
+    constexpr int Saved = 5;
+    __shared__ float carry[Saved][n2_launch::DenseThreads];
     float sum[Rows][N] = {};
     #pragma unroll 1
     for (int s = 0; s < K / 384; ++s) {
@@ -5490,10 +5571,43 @@ __device__ __forceinline__ void dense_tiled(
                     if constexpr (wide || kv) __builtin_amdgcn_sched_barrier(0);
                 };
                 const unsigned col = g * group + ch * 32;
-                if constexpr (wide) {
-                    __syncthreads();
-                    // Repeat the final in-bounds load to keep prefetch unconditional.
-                    fetch(min(col + 32, K - 32u));
+                __syncthreads();
+                // Repeat the final in-bounds load to keep prefetch unconditional.
+                if constexpr (wide || kv) fetch(min(col + 32, K - 32u));
+                if constexpr (R == 4) {
+                    // Keep two inputs and two weights live. After the last LDS
+                    // reads, overlap the next tile's decode with the final MACs.
+                    float4 x0 = in[0][tok], w0 = w[0][lane];
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        const bool last = c == 7;
+                        const float4 w1 = w[c][lane + 64];
+                        float4 x1 = in[c][tok + Step];
+                        dot(0, 0, w0, x0); dot(1, 0, w1, x0);
+                        x0 = in[c][tok + 2 * Step];
+                        dot(0, 1, w0, x1); dot(1, 1, w1, x1);
+                        x1 = in[c][tok + 3 * Step];
+                        dot(0, 2, w0, x0);
+                        float4 lo, hi;
+                        if (last) {
+                            __syncthreads();
+                            stage_input();
+                            lo = decode(next.bits, 0);
+                            hi = decode(next.bits, 4);
+                        }
+                        dot(1, 2, w1, x0);
+                        if (last) { w[wc][rx] = lo; lo = decode(next.extra, 0); }
+                        else x0 = in[c + 1][tok];
+                        dot(0, 3, w0, x1);
+                        if (last) { w[wc + 1][rx] = hi; hi = decode(next.extra, 4); }
+                        else w0 = w[c + 1][lane];
+                        dot(1, 3, w1, x1);
+                        if (last) {
+                            w[wc + 2][rx] = lo;
+                            w[wc + 3][rx] = hi;
+                        }
+                    }
+                } else if constexpr (R == 3) {
                     float4 w0 = w[0][lane], w1 = w[0][lane + 32], x0 = in[tok][0];
                     #pragma unroll
                     for (int c = 0; c < 8; ++c) {
@@ -5534,8 +5648,6 @@ __device__ __forceinline__ void dense_tiled(
                     // Keep two of the four token vectors live. Once every
                     // lane has read the last column, stage the next tile
                     // while finishing the remaining two dot products.
-                    __syncthreads();
-                    fetch(min(col + 32, K - 32u));
                     float4 x0 = in[0][tok], x1 = in[0][tok + Step];
                     #pragma unroll
                     for (int c = 0; c < 8; ++c) {
@@ -5557,7 +5669,6 @@ __device__ __forceinline__ void dense_tiled(
                         else x1 = in[c + 1][tok + Step];
                     }
                 } else {
-                    __syncthreads();
                     stage();
                     __syncthreads();
                     if (col + 32 < K) fetch(col + 32);
@@ -5574,14 +5685,13 @@ __device__ __forceinline__ void dense_tiled(
             }
             #pragma unroll
             for (int r = 0; r < Rows; ++r) {
-                const unsigned step = ((tile + r / 4) * per_tile + g) * 64;
+                const unsigned step = ((tile + r / 4 * (Lanes / 32)) * per_tile + g) * 64;
                 float scale;
+                const unsigned pos = (row / 32) * per_tile * 64 + (row % 32) * 2;
                 if constexpr (wide || kv) {
-                    const unsigned pos = (row / 32) * per_tile * 64 + (row % 32) * 2;
                     const auto packed = __builtin_amdgcn_raw_buffer_load_b64(scales, pos, step, 0);
                     scale = h2f(packed[r / 2 % 2] >> (16 * (r % 2)));
                 } else {
-                    const unsigned pos = (row / 32) * per_tile * 64 + (row % 32) * 2;
                     scale = h2f(__builtin_amdgcn_raw_buffer_load_b16(scales, pos, step + r * 2, 0));
                 }
                 if constexpr (I8) {
@@ -5596,31 +5706,55 @@ __device__ __forceinline__ void dense_tiled(
         #pragma unroll
         for (int r = 0; r < Rows; ++r)
             #pragma unroll
-            for (int n = 0; n < N; ++n) sum[r][n] = s == 0 ? part[r][n] : sum[r][n] + part[r][n];
+            for (int n = 0; n < N; ++n) {
+                if (R == 4 && r * N + n < Saved) {
+                    float& z = carry[r * N + n][tid];
+                    z = s == 0 ? part[r][n] : z + part[r][n];
+                } else sum[r][n] = s == 0 ? part[r][n] : sum[r][n] + part[r][n];
+            }
+    }
+    if constexpr (R == 4) {
+        #pragma unroll
+        for (int i = 0; i < Saved; ++i) sum[i / N][i % N] = carry[i][tid];
+    }
+    if constexpr (transposed) {
+        // Recompute store indices to shorten their register lifetimes.
+        asm volatile("" : "+v"(tid));
+        row = tid % Lanes & ~3;
+        tok = tid / Lanes * 4 + tid % 4;
     }
     // Apply the same 32 FMAs as eora_add before writing the wide tile.
     // Reuse both LDS buffers for the adapter factors.
     if (wide && A && u) {
         __syncthreads();
         #pragma unroll
-        for (int n = 0; n < N; ++n) {
+        for (int n = 0; n < NT / 32; ++n) {
             const int t = min(t0 + tid / 8 + 32 * n, T - 1);
-            in[tid / 8 + 32 * n][tid % 8] = __ldg(reinterpret_cast<const float4*>(u) + t * 8 + tid % 8);
+            const float4 v = __ldg(reinterpret_cast<const float4*>(u) + t * 8 + tid % 8);
+            if constexpr (transposed) in[tid % 8][tid / 8 + 32 * n] = v;
+            else in[tid / 8 + 32 * n][tid % 8] = v;
         }
         #pragma unroll
         for (int b = 0; b < R; ++b) {
             const uint2 v = __ldg(reinterpret_cast<const uint2*>(A) + (tile + b) * 256 + tid);
-            w[tid / 32][b * 32 + lane] = make_float4(h2f(v.x), h2f(v.x >> 16), h2f(v.y), h2f(v.y >> 16));
+            w[tid / 32][b * 32 + tid % 32] = make_float4(h2f(v.x), h2f(v.x >> 16), h2f(v.y), h2f(v.y >> 16));
         }
         __syncthreads();
         #pragma unroll 1
         for (int c = 0; c < 8; ++c) {
-            const float4 input[2] = {in[tok][c], in[tok + Step][c]};
+            float4 input[N];
+            if constexpr (transposed) {
+                #pragma unroll
+                for (int n = 0; n < N; ++n) input[n] = in[c][tok + n * Step];
+            } else {
+                input[0] = in[tok][c];
+                input[1] = in[tok + Step][c];
+            }
             #pragma unroll
             for (int r = 0; r < Rows; ++r) {
                 const float4 v = w[c][index(r)];
                 #pragma unroll
-                for (int n = 0; n < 2; ++n) {
+                for (int n = 0; n < N; ++n) {
                     float& z = sum[r][n];
                     z = __fmaf_rn(v.x, input[n].x, z);
                     z = __fmaf_rn(v.y, input[n].y, z);
@@ -5629,13 +5763,6 @@ __device__ __forceinline__ void dense_tiled(
                 }
             }
         }
-    }
-    if constexpr (kv) {
-        // Recompute store indices to shorten their register lifetimes.
-        int dst = tid;
-        asm volatile("" : "+v"(dst));
-        row = dst % Lanes & ~3;
-        tok = dst / Lanes * 4 + dst % 4;
     }
     #pragma unroll
     for (int n = 0; n < N; ++n) {
@@ -6400,7 +6527,7 @@ __device__ __forceinline__ void trellis_chunk_dot(
     for (int q = 0; q < 16; ++q) {
         uint2 words, w;
         if constexpr (medium) {
-            words = trellis_read(trellis_indices<true>(h[q]), lut);
+            words = trellis_read(trellis_indices(h[q]), lut);
             __builtin_amdgcn_sched_barrier(0);
         } else w = trellis_w_pairs(trellis_decode(h[q], lut));
         using Row = int __attribute__((ext_vector_type(ACTIVE)));
@@ -8571,7 +8698,7 @@ __device__ __forceinline__ void attn_i8_q_batch(
     float* __restrict__ q_out, float* __restrict__ og_out, float* __restrict__ rel_out, int x_stride, int T
 ) {
 #ifdef __HIP__
-    attn_q_batch<n2_launch::WideRows, NT, true>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, x_rot, q_eora_A, q_eora_u,
+    attn_q_batch<n2_launch::I8WideRows, NT, true>(q_pay, q_sc, og_pay, og_sc, rel_pay, rel_sc, x_rot, q_eora_A, q_eora_u,
                                                 q_out, og_out, rel_out, x_stride, T);
 #else
     __shared__ int4 s_x[NT][24];
@@ -8619,7 +8746,7 @@ __device__ __forceinline__ void oproj_i8_batch(
     const uint16_t* __restrict__ o_eora_A, const float* __restrict__ o_eora_u, float* __restrict__ out, int T
 ) {
 #ifdef __HIP__
-    oproj_batch<n2_launch::WideRows, NT, true>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, out, T);
+    oproj_batch<n2_launch::I8WideRows, NT, true>(o_pay, o_sc, o_rot, o_eora_A, o_eora_u, out, T);
 #else
     __shared__ int4 s_x[NT][24];
     const int tok0 = blockIdx.x * NT;

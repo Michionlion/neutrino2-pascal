@@ -1246,7 +1246,7 @@ struct Neutrino2Engine {
 
     void project_dense_i8(bool output, int tokens, void** args) {
         constexpr int nt = n2_launch::I8Tokens;
-        const int tiles = POLARIS ? n2_launch::WideRows : 4 * (output ? n2_launch::I8Rows : n2_launch::I8QRows);
+        const int tiles = POLARIS ? n2_launch::I8WideRows : 4 * (output ? n2_launch::I8Rows : n2_launch::I8QRows);
         launch_b(output ? 7 : 4, output ? fn_i8.o_batch : fn_i8.q_batch, (uint32_t)(tokens + nt - 1) / nt,
                  ((output ? 72 : 204) + tiles - 1) / tiles, 1, n2_launch::DenseThreads, 1, 1, args);
     }
