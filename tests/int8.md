@@ -4,26 +4,28 @@
 
 The weights are the same. Each group of 128 rotated inputs is rounded to 8 bits with its own scale, and the NF4 and NF5 levels are rounded to integers. **This is an approximation, so answers can change.** For a given N, the logits should not depend on how a prompt is split into chunks or on drafted tokens. The GPU checks below compare them bit for bit.
 
-- Only the Pascal build has the kernels, and they only run on an `sm_61` GPU. Anything else refuses N above 0.
+- The Pascal (`sm_61`) and Polaris (`gfx803`) builds accept N above 0. The Blackwell build accepts only 0.
+- On Polaris, the projection kernels use FP32 for exact sums of the integer products. The GPU has no native four-byte dot instruction. Generation can slow down, especially at high pass counts. Leave N at 0 for ordinary interactive use.
+- Compare logits on the same GPU. Device math can round differently across architectures.
 - Every N has its own states in `--cache-dir`. Those saved without INT8 stay valid for N = 0.
 
-## Evidence so far
+## What changed on a GTX 1060 Mobile
 
-One GTX 1060 Mobile, Q8 cache, 16K context, no drafter. Medians of three rounds with the standalone patch this was ported from.
+We timed the integrated implementation with a Q8 cache, 16K context, fixed README text and no drafter. The table gives median tokens per second over three runs. Use the same input file and check the two prompt ID hashes before comparing results across machines.
 
-| INT8 passes | 128 tokens | 2,049 tokens | Decode after 128 / 2,049 |
-|---:|---:|---:|---:|
-| 0 | 289 tok/s | 340 tok/s | 44.2 / 42.0 tok/s |
-| 24 | 320 tok/s | 381 tok/s | 44.5 / 42.2 tok/s |
-| 48 | 355 tok/s | 438 tok/s | 44.7 / 42.5 tok/s |
+| INT8 passes | Read 128 | Read 2,049 | Decode after 128 | Decode after 2,049 |
+|---:|---:|---:|---:|---:|
+| 0 | 289.1 | 333.4 | 44.2 | 41.9 |
+| 24 | 316.1 | 374.6 | 44.4 | 42.1 |
+| 48 | 352.9 | 429.0 | 44.8 | 42.4 |
 
-On the same card, the first port gave the same logits as that patch, bit for bit: all 200,058 after 1,100 tokens in chunks of 256, at 0, 24 and 48 passes. Later kernel changes outside the projections need this check again.
+At 48 passes the 2,049-token prompt finished about 1.37 seconds sooner. The decode gain was around 1%. In a separate check with the V4 drafter, eight short replies averaged 61.2, 59.7 and 60.9 tokens/s at 0, 24 and 48 passes. Expect most of the benefit on a long prompt that is new to the cache.
 
-The answer quality is still being evaluated. Unfinished runs show no net loss in single answers, but more repeated entries in long lists at 48 passes. That is not enough to change the default.
+An earlier standalone implementation scored 649, 659 and 657 correct answers out of 744 at 0, 24 and 48 passes. Under stricter grading the counts were 614, 624 and 620. These small differences do not establish a quality improvement. A separate small sample of long lists showed more repetition on some inputs. Keep 0 for baseline output and compare representative tasks before opting in.
 
 ## Without a GPU
 
-`src/test_int8.cpp` runs the engine on a stand-in for the driver. It checks the accepted values, the launches of every chunk width, drafted batch and graph at 0, 1, 2, 24, 47 and 48 passes, and which saved states each setting loads. `python3 -m unittest tests.test_chunk_rows tests.test_quality` covers `test_quality --chunk` with INT8 passes.
+`src/test_int8.cpp` runs the engine on a stand-in for the driver. It checks the accepted values, launches for representative chunk widths, all draft batch widths and graph replay at 0, 1, 2, 24, 47 and 48 passes, and which saved states each setting loads. `python3 -m unittest tests.test_chunk_rows tests.test_quality` covers `test_quality --chunk` with INT8 passes.
 
 ```sh
 python3 tools/build.py --target pascal --src src/test_int8.cpp --out build/test_int8 && build/test_int8
@@ -31,10 +33,10 @@ python3 tools/build.py --target pascal --src src/test_int8.cpp --out build/test_
 
 ## On a GTX 10 card
 
-Set `WEIGHTS` and `DRAFTER`. After one full build, `--cpp-only` is enough for the tests.
+Set `WEIGHTS`, `DRAFTER` and `TOKENIZER` to your model files. For the benchmark set `TEXT` to the [fixed text fixture](../LOCAL_INFERENCE.md#text-benchmark) or another file with at least 2,047 tokens. After one full build, `--cpp-only` is enough for the tests.
 
 ```sh
-python3 tools/build.py --target pascal --fast-embed
+python3 tools/build.py
 for t in parity verify prefix_cache; do
     python3 tools/build.py --target pascal --cpp-only --src src/test_$t.cpp --out build/test_$t
 done
@@ -48,7 +50,7 @@ for n in 0 24 48; do
     build/test_prefix_cache "$WEIGHTS" q8 0 "$DRAFTER" --int8-passes $n
 done
 for n in 0 24 48 48 24 0; do
-    build/neutrino2 --weights "$WEIGHTS" --bench --bench-runs 3 --kv q8 --ctx 16384 --int8-passes $n
+    build/neutrino2 --weights "$WEIGHTS" --tokenizer "$TOKENIZER" --bench --bench-text "$TEXT" --bench-runs 3 --kv q8 --ctx 16384 --int8-passes $n
 done
 ```
 

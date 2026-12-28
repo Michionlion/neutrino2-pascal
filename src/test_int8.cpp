@@ -157,8 +157,8 @@ static void check_values() {
 
 static bool is_int8(const std::string& name) { return name.starts_with("n2_i8_") || name == "n2_dense_quant"; }
 
-// What should run with n INT8 passes, made from the trace without any. Everything outside the projections stays, and the projections
-// keep their arguments. This also holds for the FP32 passes before them.
+// Derive the expected INT8 launches from the FP32 trace. Only the last n
+// passes change, and only their projections and input quantization.
 static Trace with_int8(const Trace& fp32, int n) {
     const auto kernel = [](const std::string& name) { return &kernels.at(name); };
     Trace out;
@@ -182,15 +182,30 @@ static Trace with_int8(const Trace& fp32, int n) {
         } else if (q) {     // The last pass can skip tokens whose Q nobody needs. K and V always need all of them.
             const Launch& next = fp32.at(i + 1);
             quant(next.args[4], next.args[9] * next.args[8]);
-            run((unsigned)(l.args[13] + 15) / 16, 26, 128);
+            run((unsigned)(l.args[13] + 11) / 12, 17, 128);
         } else if (kv) run((unsigned)(l.args[9] + 12) / 13, 8, 128);
         else if (name == "n2_oproj_batch") {
             quant(l.args[2], l.args[6] * 3072);
-            run((unsigned)(l.args[6] + 15) / 16, 9, 128);
-        } else {
-            // Five to eight tokens take two launches. Both read what was quantized before the first.
-            const auto tokens = [&](size_t k) { return k < fp32.size() && fp32[k].kernel->name.starts_with("n2_oproj_t") ? fp32[k].kernel->name.back() - '0' : 0; };
-            if (!tokens(i - 1)) quant(l.args[2], 3072 * std::max(1, tokens(i) + tokens(i + 1)));
+            run((unsigned)(l.args[6] + 11) / 12, 9, 128);
+        } else if (name.starts_with("n2_oproj_t")) {
+            // FP32 covers up to eight tokens in one launch. INT8 quantizes
+            // the same rows once, then projects up to four at a time.
+            const int tokens = name.back() - '0';
+            quant(l.args[2], 3072 * tokens);
+            const int first = tokens > 4 ? (tokens + 1) / 2 : tokens;
+            auto args = l.args;
+            auto project = [&](int count) {
+                out.push_back({ kernel("n2_i8_oproj_t" + std::to_string(count)), { 36, 1, 1, 256 }, args });
+            };
+            project(first);
+            if (tokens > first) {
+                args[2] += first * 3072 * sizeof(float);             // rotated input
+                if (args[4]) args[4] += first * 32 * sizeof(float);  // optional EoRA
+                args[5] += first * Engine::HIDDEN * sizeof(float);   // projection output
+                project(tokens - first);
+            }
+        } else {     // fused one-token projection, short convolution and residual
+            quant(l.args[2], 3072);
             run(36, 1, 256);
         }
     }
@@ -212,7 +227,7 @@ static std::vector<Path> paths(bool draft) {
     }
     all.push_back({ "one token", [](Engine& e) { e.forward_1tok(1000, true); }, 1 });
     all.push_back({ "one token without the head", [](Engine& e) { e.forward_1tok(1000, false); }, 1 });
-    for (int n : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 14, 16, 17, 32, 33, 256, 512 }) for (bool head : { true, false })
+    for (int n : { 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 16, 17, 23, 24, 25, 32, 33, 255, 256, 512 }) for (bool head : { true, false })
         all.push_back({ "chunk of " + std::to_string(n) + (head ? "" : " without the head"), [=](Engine& e) { e.forward_chunk(ids.data(), n, head); }, 1 });
     all.push_back({ "prompt of 1100 tokens", [](Engine& e) { e.prefill(ids); }, 3 });
     all.push_back({ "last token of a restored prompt", [](Engine& e) { e.resume({ ids.begin(), ids.begin() + 1099 }); e.prefill(ids, nullptr, true); }, 1 });

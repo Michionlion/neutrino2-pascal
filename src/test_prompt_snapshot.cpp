@@ -36,7 +36,7 @@ static std::vector<uint8_t> state(Neutrino2Engine& e, int n) {
 }
 
 int main(int argc, char** argv) try {
-    KvMode kv;
+    KvMode kv = KV_Q8;
     check((argc == 3 || argc == 4) && parse_kv_mode(argv[2], kv), "usage: test_prompt_snapshot WEIGHTS KV [DRAFTER]");
     if (!BLACKWELL) throw std::runtime_error("this test needs a Blackwell build");
     Neutrino2Engine e;

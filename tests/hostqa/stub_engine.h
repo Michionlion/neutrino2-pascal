@@ -48,6 +48,7 @@ struct VisionEncoder { uint64_t cache_key() { return 77; } };
 
 struct Neutrino2Engine {
     static constexpr int HIDDEN = 2304, VOCAB = 200058, NUM_PASSES = 2, MAX_CHUNK = 1024, SMALL_T = 8, SLIDING_WINDOW = 1024;
+    static constexpr int DENSE_NT = n2_launch::QTokens;
     static constexpr uint32_t CANCELLED = ~0u;
     static constexpr uint64_t SLOT_HEADROOM = 2048ULL << 20;
     static size_t draft_reserve(int) { return 0; }

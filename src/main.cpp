@@ -107,15 +107,19 @@ static void print_help() {
         "  --vision <path>        Read pictures, with the encoder of Inkling-2-Mini (tools/fetch_vision.py gets it).\n"
         "                         It takes no VRAM: its weights are copied from the file when a picture arrives\n"
         "  --image-tokens <N>     Scale pictures down to this many tokens of 40 x 40 pixels (default: 1024)\n"
-#ifdef N2_BLACKWELL
+#if defined(N2_BLACKWELL) || defined(N2_POLARIS)
         "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 1024, less if VRAM is tight)\n"
 #else
         "  --prefill-chunk <N>    Prompt tokens processed per pass, 1-1024 (default: 512, less if VRAM is tight,\n"
         "                         up to 1024 while buffers for K/V in RAM are idle)\n"
 #endif
-#if !defined(N2_BLACKWELL) && !defined(N2_POLARIS)
+#ifndef N2_BLACKWELL
         "  --int8-passes <N>      Experimental: INT8 attention projections in the last N of 48 passes (default: 0)\n"
+#ifdef N2_POLARIS
+        "                         INT8 is emulated. Answers can change. Each N keeps its own --cache-dir entries\n"
+#else
         "                         Reads prompts faster. Answers can change. Each N keeps its own --cache-dir entries\n"
+#endif
 #endif
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
         "  --device <idx>         GPU index (default: 0)\n"
@@ -336,7 +340,7 @@ int main(int argc, char** argv) {
         int int8_passes = 0;
         std::string effort = "medium";
         int ctx = 0;
-        int prefill_chunk = BLACKWELL ? 1024 : 512, max_chunk = Neutrino2Engine::MAX_CHUNK, kv_vram_rows = -1;
+        int prefill_chunk = BLACKWELL || POLARIS ? 1024 : 512, max_chunk = Neutrino2Engine::MAX_CHUNK, kv_vram_rows = -1;
         uint64_t vram_cap_mib = 0;
         int dev_idx = 0;
         int port = 8080;

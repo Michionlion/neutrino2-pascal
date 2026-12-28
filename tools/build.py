@@ -229,9 +229,12 @@ def compile_polaris(src: pathlib.Path, output: pathlib.Path, rocm: pathlib.Path)
     # Match NVRTC --fmad=false. Only explicit FMAs may contract, so different
     # chunk sizes and speculative verification round the same way.
     with staged(output) as tmp:
-        subprocess.run([clang, "-x", "hip", f"--rocm-path={rocm}", "--offload-arch=gfx803",
+        # Keep the hot decode loops aligned as unrelated prompt kernels change size.
+        alignment = ["-falign-functions=2048"] if src.name == "n2_kernels.cu" else []
+        subprocess.run([clang, *alignment, "-x", "hip", f"--rocm-path={rocm}", "--offload-arch=gfx803",
                         "--offload-device-only", "--no-gpu-bundle-output", "-mcode-object-version=5",
-                        "--gpu-max-threads-per-block=256",
+                        # polaris_device.h implements 32-lane groups within a wave64.
+                        "--gpu-max-threads-per-block=256", "-DHIP_DISABLE_WARP_SYNC_BUILTINS",
                         "-std=c++17", "-O3", "-ffp-contract=off", str(src), "-o", str(tmp)], check=True)
     print(f"[build] gfx803 -> {output.name} ({output.stat().st_size:,} bytes)")
     return output.read_bytes(), None

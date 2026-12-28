@@ -36,15 +36,33 @@ for n, chunk in (("150", "128"), ("1100", "256")):
 
 Compare the two output directories with `python3 tools/compare_logits.py [--exact] REFERENCE CANDIDATE`. Use `--exact` to check for byte differences on the same device with unchanged arithmetic. For different hardware or arithmetic, review the top choices and distribution differences alongside task results. The default reports differences without treating them as failures.
 
+## Checking draft verification
+
+Set `WEIGHTS` and `DRAFT` to the target and V4 weight files. Choose `pascal`, `polaris` or `blackwell` and run from the repository root on Linux.
+
+```sh
+target=polaris
+verify=build/test_verify_$target
+python3 tools/build.py --target "$target" --src src/test_verify.cpp --out "$verify"
+"$verify" --self-test
+"$verify" "$WEIGHTS" "$DRAFT" q8 0 --require-graphs
+"$verify" "$WEIGHTS" "$DRAFT" q8 512
+"$verify" "$WEIGHTS" "$DRAFT" q8 1024 --require-graphs
+```
+
+The self-test needs no GPU at runtime. The hardware test checks logits, samples, token history and the drafter’s K/V rows against one-token execution. After a partial acceptance it also checks that rejected proposals leave live rows intact across the 1,024-token ring boundary.
+
+On Polaris, use `q8 1 --require-graphs` to check direct decode with just one resident row. The 512-row command tests early rejections in VRAM and later batches in host memory. The 1,024-row command also checks partial commits that straddle the VRAM boundary. If graph capture fails, the engine can launch directly. Add `--require-graphs` to require every eligible width to be ready after warm-up and every eligible batch to replay.
+
 ## V4 recurrent steps
 
 Use this optional check after changing draft kernels. Keep the native model module from a reference build, then build the candidate for the same GPU. Both modules must have the kernel interfaces expected by the candidate host code. Use only trusted builds.
 
-Once the candidate is built, set `REFERENCE` to the saved module, `WEIGHTS` to the target weights and `DRAFTER` to the V4 draft weights. For Polaris run
+Once the candidate is built, set `REFERENCE` to the saved module, `WEIGHTS` to the target weights and `DRAFT` to the V4 draft weights. For Polaris run
 
 ```sh
 python3 tools/build.py --target polaris --cpp-only --src src/test_recurrence.cpp --out build/polaris/test_recurrence
-build/polaris/test_recurrence "$WEIGHTS" "$DRAFTER" "$REFERENCE" build/polaris/n2_kernels.hsaco
+build/polaris/test_recurrence "$WEIGHTS" "$DRAFT" "$REFERENCE" build/polaris/n2_kernels.hsaco
 ```
 
 For Pascal use `--target pascal`, the `build` directory and `n2_kernels_sm61.cubin`. For Blackwell use `--target blackwell`, `build/blackwell` and `n2_kernels_sm120.cubin`. Use an `.exe` output name on Windows.

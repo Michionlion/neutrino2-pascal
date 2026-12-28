@@ -2,8 +2,10 @@
 
 `tools/slots_api_test.py` checks `--slots N` through `/v1/chat/completions`, `/v1/models` and `/health`. It runs on Windows and Linux with Python 3.10+ and nothing else. It uses fixed public prompts, talks only to `127.0.0.1`, and needs a server of its own. Pick a free port. The client refuses 8080, the default port, and sends no chat to a server that reports another context, K/V mode or slot count than expected.
 
+The following example uses the [native Blackwell executable](../LOCAL_INFERENCE.md#rtx-5070-ti-on-windows) on Windows.
+
 ```powershell
-.\build\neutrino2.exe --serve --weights "$env:WEIGHTS" --tokenizer "$env:TOKENIZER" --slots 2 --ctx 16384 --kv q8 --no-browser --port 18231
+.\build\blackwell\neutrino2.exe --serve --weights "$env:WEIGHTS" --tokenizer "$env:TOKENIZER" --slots 2 --ctx 16384 --kv q8 --no-browser --port 18231
 # in another window:
 python tools\slots_api_test.py --port 18231
 python tools\slots_api_test.py --port 18231 --suite full --json build\slots2.json
