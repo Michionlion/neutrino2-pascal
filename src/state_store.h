@@ -39,8 +39,12 @@ struct StateStore {
     struct Prefix {
         const std::vector<uint32_t>& tokens;
         const std::vector<Section>& sections;
+        // The compute rule changes at this row. Two histories that changed
+        // at different rows cannot share anything past the earlier change.
+        size_t transition = SIZE_MAX;
         size_t common(Prefix other) const {
-            const size_t n = std::mismatch(tokens.begin(), tokens.end(), other.tokens.begin(), other.tokens.end()).first - tokens.begin();
+            size_t n = std::mismatch(tokens.begin(), tokens.end(), other.tokens.begin(), other.tokens.end()).first - tokens.begin();
+            if (transition != other.transition) n = std::min({n, transition, other.transition});
             auto a = sections.begin(), b = other.sections.begin();
             for (;;) {
                 while (a != sections.end() && a->kind != LABEL) ++a;
@@ -56,7 +60,8 @@ struct StateStore {
         uint64_t bytes = 0;                       // size of the state file alone
         std::vector<uint32_t> tokens;
         std::vector<Section> sections;
-        Prefix prefix() const { return { tokens, sections }; }
+        size_t transition = SIZE_MAX;     // reconstructed by the owner from the checked section table
+        Prefix prefix() const { return { tokens, sections, transition }; }
         std::filesystem::file_time_type used;     // file mtime = last use
         std::optional<uint64_t> reply_key;        // in-memory scheduling hint only, never part of the header
         const Section* find(uint32_t kind, uint32_t index) const {
@@ -66,6 +71,9 @@ struct StateStore {
         bool unfinished() const { return path.ends_with(".reply.n2state"); }
     };
     using EntryPtr = std::shared_ptr<Entry>;
+    // Validate layout-specific metadata on every disk admission, including
+    // a file that was unreadable on the first directory scan.
+    using Inspect = bool (*)(StateStore&, Entry&);
     using Put = std::function<void(const void* data, size_t n)>;
 
     std::vector<EntryPtr> entries;                // valid entries with our fingerprint, most recently used first
@@ -75,8 +83,8 @@ struct StateStore {
     std::function<uint64_t(uint64_t)> reserve;    // set by CacheTotal: asks for so many bytes in all, returns how many we may have
 
     StateStore(const std::string& dir, uint64_t fingerprint, uint64_t max_bytes,
-               std::function<bool(const Entry&)> prefer = {})
-        : favoured(std::move(prefer)), dir_(dir), fp_(fingerprint), max_bytes_(max_bytes) {
+               std::function<bool(const Entry&)> prefer = {}, Inspect inspect = nullptr)
+        : favoured(std::move(prefer)), dir_(dir), fp_(fingerprint), max_bytes_(max_bytes), inspect_(inspect) {
         namespace fs = std::filesystem;
         std::error_code ec;
         const bool existed = fs::exists(dir_, ec);
@@ -97,7 +105,8 @@ struct StateStore {
     }
 
     // What another layout left in an existing directory. Nothing is created, only invalid and abandoned files are deleted.
-    StateStore(const std::string& dir, const StateStore& like) : favoured(like.favoured), dir_(dir), fp_(like.fp_), max_bytes_(0) { scan(true); }
+    StateStore(const std::string& dir, const StateStore& like)
+        : favoured(like.favoured), dir_(dir), fp_(like.fp_), max_bytes_(0), inspect_(like.inspect_) { scan(true); }
 
 private:
     // Until this has worked once, a state we have not seen may use any of the rows, so nothing is cleaned up.
@@ -159,7 +168,9 @@ private:
         e->path = path; e->bytes = fs::file_size(path, ec); e->used = fs::last_write_time(path, no_time);
         uint64_t fp = 0; bool old = false;
         errno = 0;
-        const auto header = ec || no_time ? Header::UNREADABLE : read_header(*e, fp, old);
+        auto header = ec || no_time ? Header::UNREADABLE : read_header(*e, fp, old);
+        if (header == Header::VALID && !old && fp == fp_ && inspect_ && !inspect_(*this, *e))
+            header = Header::INVALID;
         if (header == Header::UNREADABLE || header == Header::NEWER) {
             const int error = errno;
             if (why) *why = header == Header::NEWER ? "written by a newer version, which can still use it" : ec ? ec.message() : no_time ? no_time.message()
@@ -197,11 +208,12 @@ public:
     std::string row_path(uint64_t id) const { return dir_ + "/" + hex(id) + ".n2rows"; }
 
     // Even a fork in the middle of a block can share its beginning.
-    std::vector<Section> shared_rows(const std::vector<uint32_t>& tokens, const std::vector<Section>& labels = {}) const {
+    std::vector<Section> shared_rows(const std::vector<uint32_t>& tokens, const std::vector<Section>& labels = {},
+                                     size_t transition = SIZE_MAX) const {
         std::vector<Section> out;
         size_t best = 0;
         for (const auto& e : entries) {
-            const size_t n = e->prefix().common({tokens, labels});
+            const size_t n = e->prefix().common({tokens, labels, transition});
             if (n <= best) continue;
             std::error_code ec;
             std::vector<Section> rows;
@@ -219,7 +231,8 @@ public:
 
     // Pass the sections from shared_rows() through unchanged. fill() is called only for new sections.
     EntryPtr save(const std::vector<uint32_t>& tokens, std::vector<Section> sections,
-                  const std::function<void(size_t i, const Put& put)>& fill, EntryPtr replace = {}, bool unfinished = false) {
+                  const std::function<void(size_t i, const Put& put)>& fill, EntryPtr replace = {}, bool unfinished = false,
+                  size_t transition = SIZE_MAX) {
         namespace fs = std::filesystem;
         if (replace && (replace == in_use || replace->unfinished() != unfinished)) return nullptr;
         const uint64_t hdr_size = 40ULL + 4ULL * tokens.size() + 32ULL * sections.size();
@@ -298,7 +311,7 @@ public:
         }
         const auto hdr = build_header(fp_, size, tokens, sections);
         EntryPtr e = std::make_shared<Entry>();
-        e->path = path; e->bytes = size; e->tokens = tokens;
+        e->path = path; e->bytes = size; e->tokens = tokens; e->transition = transition;
         if (!f.seek(0) || !f.write_all(hdr.data(), hdr.size()) || !f.commit(path)) return fail("header commit");
         e->sections.swap(sections);
         if (replace) forget(replace);
@@ -607,6 +620,7 @@ private:
     friend struct CacheTotal;
     std::string dir_;
     uint64_t fp_, max_bytes_;
+    Inspect inspect_;
     bool told_ = false;                           // that a state had no room
     bool listed_ = false;                         // the whole directory has been read
     std::vector<EntryPtr> others_;                // count and can be deleted, but never match

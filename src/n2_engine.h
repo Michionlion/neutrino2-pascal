@@ -105,6 +105,9 @@ struct Neutrino2Engine {
     // Attention passes at the end that multiply their projections in INT8, 0 = none. Approximate: answers can change.
     // Set it before init() or attach_session(). Later changes have no effect, see int8_count().
     int int8_passes = 0;
+    // Prompt compute policy and independent cold-run control. Bind both before graph capture.
+    bool int8_prefill_only = false, cold_prompts = false;
+    enum class Phase { Reply, Prompt };
     int max_seq = 16384;
     int kv_vram_rows = 0;    // global-attention positions kept in VRAM, the rest is streamed from RAM (0 = all in VRAM, -1 = as many as fit)
     KvTail tail;
@@ -385,9 +388,17 @@ struct Neutrino2Engine {
         if (n && !INT8_PROJECTIONS) throw std::runtime_error("--int8-passes needs the Pascal build");
         return (int)n;
     }
-    // Passes this session really runs in INT8. Captured graphs and saved states depend on it, so it is final once the kernels are bound.
-    int int8_count() const { return NUM_PASSES - int8_from; }
-    bool int8_pass(int p) const { return INT8_PROJECTIONS && p >= int8_from; }
+    // Reply and verification graphs always use the bound reply precision.
+    int int8_count(Phase phase = Phase::Reply) const {
+        return NUM_PASSES - (phase == Phase::Prompt ? prompt_from : int8_from);
+    }
+    bool int8_pass(int p, Phase phase = Phase::Reply) const {
+        return INT8_PROJECTIONS && p >= (phase == Phase::Prompt ? prompt_from : int8_from);
+    }
+    bool cold_only() const { return bound_cold; }
+    bool mixed_precision() const { return prompt_from != int8_from; }
+    // Only the first part of a mixed history can be reused as a new prompt.
+    size_t prompt_rows() const { return mixed_precision() ? std::min(prompt_count, kv_tokens.size()) : kv_tokens.size(); }
 
     // Optional per-stage GPU profiler
     struct StageProfile {
@@ -642,7 +653,11 @@ struct Neutrino2Engine {
             fn_i8.o_batch     = gpu.get_fn("n2_i8_oproj_batch");
             fn_i8.quant       = gpu.get_fn("n2_dense_quant");
         }
-        int8_from = NUM_PASSES - int8_passes;
+        if (int8_prefill_only && int8_passes != NUM_PASSES)
+            throw std::runtime_error("prefill-only experiment requires all 48 prompt passes");
+        prompt_from = NUM_PASSES - int8_passes;
+        int8_from = int8_prefill_only ? NUM_PASSES : prompt_from;
+        bound_cold = cold_prompts;
     }
 
     void load_weights(const std::string& weights_path, bool quiet) {
@@ -847,14 +862,35 @@ struct Neutrino2Engine {
 
     // Make `p` the next position. The K/V before it is taken as it is.
     void seek(int p) {
+        if ((cold_only() || mixed_precision()) && p) throw std::logic_error("seek needs a reusable, uniform history");
+        set_position(p);
+    }
+private:
+    friend struct PrefixCache;
+    // Only the cache can restore a mixed history. Its checkpoint supplied
+    // both the exact rows and the phase transition checked against the file.
+    void restore_history(std::vector<uint32_t> tokens, size_t prompt) {
+        if (cold_only() || prompt > tokens.size() || tokens.size() > (size_t)max_seq)
+            throw std::logic_error("invalid cache history");
+        set_position((int)tokens.size());
+        kv_tokens = std::move(tokens);
+        prompt_count = prompt;
+    }
+    void set_position(int p) {
+        prompt_count = 0;
         pos = p;
         tail.fetched = -1;
         kv_tokens.assign((size_t)p, 1000);
         gpu.cu.check(gpu.cu.cuMemsetD32Async(d_pos, (unsigned)p, 1, gpu.stream), "set d_pos");
     }
 
+public:
     // Go on after `tokens`, whose K/V and short-conv states are in place.
-    void resume(std::vector<uint32_t> tokens) { seek((int)tokens.size()); kv_tokens = std::move(tokens); }
+    void resume(std::vector<uint32_t> tokens) {
+        if (cold_only() || mixed_precision()) throw std::logic_error("restore needs a reusable, uniform history");
+        seek((int)tokens.size());
+        kv_tokens = std::move(tokens);
+    }
 
     // Load the drafting head. Call after init().
     void load_drafter(const std::string& path) {
@@ -959,19 +995,26 @@ struct Neutrino2Engine {
             // Capture both resident decode shapes before the allocator is sealed.
             if (use_cuda_graphs && gpu.cu.has_graphs && direct_q8() &&
                 n2_launch::GqaDirectKeys < (tail.on() ? tail.vram_rows : max_seq)) {
-                seek(n2_launch::GqaDirectKeys);
+                set_position(n2_launch::GqaDirectKeys);
                 forward_1tok(1000, true);
                 seek(0);
             }
             for (bool head : { true, false }) forward_1tok(1000, head);
         }
         seek(0);
+        if (mixed_precision()) {
+            // Initialize prompt kernels eagerly. No INT8 work enters a reply graph.
+            if (prompt > 1) forward_chunk(toks.data(), prompt, true, nullptr, 0, {}, nullptr, Phase::Prompt);
+            seek(0);
+            forward_1tok(1000, true, nullptr, true, draft_on, Phase::Prompt);
+            seek(0);
+        }
         if (prompt > 1) forward_chunk(toks.data(), prompt, true);
         for (int pass = 0; pass < (tail.on() ? 2 : 1); ++pass) {
-            seek(pass ? std::max(0, tail.vram_rows - 4) : 0);   // the second start crosses into RAM
+            set_position(pass ? std::max(0, tail.vram_rows - 4) : 0);   // the second start crosses into RAM
             for (int n : { 8, 9, 4, 2, 1 }) {
                 if (n > chunk_cap || n > max_seq) continue;
-                if (pos + n > max_seq) seek(max_seq - n);
+                if (pos + n > max_seq) set_position(max_seq - n);
                 forward_chunk(toks.data(), n, true);
             }
             if (draft_on && pos + SMALL_T <= max_seq) {
@@ -1378,7 +1421,7 @@ struct Neutrino2Engine {
     }
 
     // Emit the 100% static GPU kernel graph for 1 token (all 48 passes + optional LM head + argmax + d_pos++)
-    void emit_1tok_kernels(bool compute_head, bool taps, bool direct) {
+    void emit_1tok_kernels(bool compute_head, bool taps, bool direct, Phase phase) {
         auto& cu = gpu.cu;
         CUstream st = gpu.stream;
         const float eps = 1e-6f;
@@ -1464,7 +1507,7 @@ struct Neutrino2Engine {
                                  &d_x_rot, &ea, &eu,
                                  &d_q_raw, &d_og_raw, &d_rel_raw, &d_k_raw, &d_v_raw,
                                  &shared_qkv, &xs, &one };
-                if (int8_pass(p)) {
+                if (int8_pass(p, phase)) {
                     quantize(d_x_rot, n_attn_streams * (HIDDEN / 128), 4);
                     launch_b(4, fn_i8.qkv[L.kv_is_nf5][1], 272 / n2_launch::I8Rows, 1, 1, 32 * n2_launch::I8DecodeWarps, 1, 1, args);
                 } else launch_b(4, fn_qkv[L.kv_is_nf5][1], 272 / n2_launch::q_rows(1), 1, 1, 32 * n2_launch::QWarps, 1, 1, args);
@@ -1531,7 +1574,7 @@ struct Neutrino2Engine {
                 void* args[] = { &op, &os, &d_o_rot, &ea, &eu,
                                  &pac, &kv.o_sconv,
                                  &d_hidden, &d_resid, &push_dst, &rep };
-                if (int8_pass(p)) {
+                if (int8_pass(p, phase)) {
                     quantize(d_o_rot, 3072 / 128, 7);
                     launch_b(7, fn_i8.oproj_resid, 72 / n2_launch::I8Rows, 1, 1, 256, 1, 1, args);
                 } else launch_b(7, fn_oproj_sconv_resid, 72 / n2_launch::ORows, 1, 1, 32 * n2_launch::o_warps(1), 1, 1, args);
@@ -1589,12 +1632,13 @@ struct Neutrino2Engine {
 
     // Run 1 token through all 48 passes (uses CUDA Graph automatically when available!)
     uint32_t forward_1tok(uint32_t tok_id, bool compute_head, float* out_logits_cpu = nullptr,
-                          bool sync_head = true, bool advance_draft = false) {
+                          bool sync_head = true, bool advance_draft = false, Phase phase = Phase::Reply) {
+        if (phase == Phase::Prompt && prompt_rows() != kv_tokens.size()) throw std::logic_error("prompt after reply rows");
         if (pos >= max_seq) throw std::runtime_error("Context length exceeded max_seq.");
         if (advance_draft && (!draft_on || !compute_head)) throw std::logic_error("draft taps require both heads");
         // Tokenwise prefill can also encounter an image. Only the chunk path loads its embedding.
         if (tok_id >= image::FIRST_ID || (tail.on() && pos >= tail.vram_rows))
-            return forward_chunk(&tok_id, 1, compute_head, out_logits_cpu);
+            return forward_chunk(&tok_id, 1, compute_head, out_logits_cpu, 0, {}, nullptr, phase);
         auto& cu = gpu.cu;
         CUstream st = gpu.stream;
         const float eps = 1e-6f;
@@ -1617,14 +1661,17 @@ struct Neutrino2Engine {
         auto& graph = !compute_head ? graph_body :
                       advance_draft ? graph_spec[1] :
                       direct ? graph_direct : graph_decode;
-        auto emit = [&] { emit_1tok_kernels(compute_head, advance_draft, direct); };
-        if (!use_cuda_graphs || prof || !gpu.replay(graph, emit)) emit();
+        auto emit = [&] { emit_1tok_kernels(compute_head, advance_draft, direct, phase); };
+        // A one-token prompt or tail must neither consume nor capture a reply graph.
+        const bool eager_prompt = phase == Phase::Prompt && mixed_precision();
+        if (eager_prompt || !use_cuda_graphs || prof || !gpu.replay(graph, emit)) emit();
         // The graph records four contiguous vectors. The ring index varies
         // for every replay, so commit the vectors on this stream afterwards.
         if (advance_draft) draft.commit(C.taps, 1, 1, pos, pos + 1);
 
         pos++;
         kv_tokens.push_back(tok_id);
+        if (phase == Phase::Prompt) prompt_count = kv_tokens.size();
         if (!compute_head) return 0;
 
         if (out_logits_cpu) return read_logits(out_logits_cpu);
@@ -1641,11 +1688,15 @@ struct Neutrino2Engine {
     // After a CANCELLED read (see ReadHooks), what has been read stays in the cache, so a repeated request goes on from there.
     uint32_t prefill(const std::vector<uint32_t>& tokens, float* out_logits_cpu = nullptr, bool reuse_prefix = false, size_t* out_reused = nullptr,
                      const ReadHooks& hooks = {}) {
+        if (cold_only()) {
+            if (hooks.initial.rows || hooks.at_mark) throw std::logic_error("cold prompts cannot take a checkpoint");
+            reuse_prefix = false;
+        }
         if (tokens.empty()) return 0;
         size_t start_idx = 0;
         // Picture IDs are local to an album. A direct caller without the
         // prefix cache has no proof that equal IDs mean equal embeddings.
-        if (reuse_prefix && !kv_tokens.empty() && tokens.size() > kv_tokens.size() &&
+        if (reuse_prefix && prompt_rows() == kv_tokens.size() && !kv_tokens.empty() && tokens.size() > kv_tokens.size() &&
             memcmp(tokens.data(), kv_tokens.data(), kv_tokens.size() * sizeof(uint32_t)) == 0 &&
             (hooks.pictures_checked >= kv_tokens.size() ||
              std::none_of(kv_tokens.begin(), kv_tokens.end(), [](uint32_t t) { return t >= image::FIRST_ID; }))) {
@@ -1675,8 +1726,10 @@ struct Neutrino2Engine {
                                 (T == 1 && (!draft_on || last) && use_single_token(pos) && tokens[i] < image::FIRST_ID);
             const auto snapshot = i ? PromptSnapshot{} : hooks.initial;
             if (snapshot.rows && (single || !hooks.at_mark)) throw std::logic_error("invalid snapshot hook");
-            const uint32_t r = single ? forward_1tok(tokens[i], last, out, true, draft_on && last)
-                                      : forward_chunk(tokens.data() + i, (int)T, last, out, until, snapshot);
+            // The final prompt token produces the first reply logits in prompt precision.
+            // TokenDecoder::next and every speculative round use the reply defaults.
+            const uint32_t r = single ? forward_1tok(tokens[i], last, out, true, draft_on && last, Phase::Prompt)
+                                      : forward_chunk(tokens.data() + i, (int)T, last, out, until, snapshot, nullptr, Phase::Prompt);
             if (snapshot.rows) hooks.at_mark(snapshot.rows);
             if (hooks.progress) hooks.progress(i + T, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             if (last) return r;
@@ -1691,7 +1744,7 @@ struct Neutrino2Engine {
     // last token only and the result is returned like forward_1tok's.
     // rows (tests only): also take every token through the whole last pass and the final norm, for read_row().
     uint32_t forward_chunk(const uint32_t* toks, int T, bool compute_head, float* out_logits_cpu = nullptr, int until = 0,
-                           PromptSnapshot snapshot = {}, ChunkRows* rows = nullptr) {
+                           PromptSnapshot snapshot = {}, ChunkRows* rows = nullptr, Phase phase = Phase::Reply) {
         if (T < 1 || (T > chunk_cap && (T > wide.cap || pos + T > tail.vram_rows))) throw std::runtime_error("forward_chunk: bad chunk size");
         if (pos + T > max_seq) throw std::runtime_error("Context length exceeded max_seq.");
         auto& cu = gpu.cu;
@@ -1705,6 +1758,9 @@ struct Neutrino2Engine {
         const uint32_t uT = (uint32_t)T;
         const bool small = T <= small_t;
         const bool spec = (bool)spec_pick;
+        if (spec && phase == Phase::Prompt) throw std::logic_error("verification is not prompt ingestion");
+        if (phase == Phase::Prompt && prompt_rows() != kv_tokens.size()) throw std::logic_error("prompt after reply rows");
+        if (cold_only() && snapshot.rows) throw std::logic_error("cold prompts cannot take a checkpoint");
         if (spec && T > SMALL_T) throw std::runtime_error("forward_chunk: too many drafted tokens");
         if (snapshot.rows) {
             if (!snapshot.device || !checkpoint_state || pos_base || spec || small || T > SLIDING_WINDOW ||
@@ -1820,7 +1876,7 @@ struct Neutrino2Engine {
             }
             const bool last_pass = p == NUM_PASSES - 1;
             const int q0 = last_pass ? last_q : 0, e0 = last_pass ? last_e : 0;     // tokens before them only need K/V (q0) and no experts (e0)
-            const bool i8 = int8_pass(p);
+            const bool i8 = int8_pass(p, phase);
 
             bool has_msg = (l >= 6 && l <= 17 && lp > 0);
             if (has_msg) {
@@ -2097,6 +2153,7 @@ struct Neutrino2Engine {
                 draft.commit(at(C.taps, o, H), C.cap, std::min(chunk_cap, n - o), pos_base + o, std::max(until, pos_base + n));
             pos += n;
             kv_tokens.insert(kv_tokens.end(), toks, toks + n);
+            if (phase == Phase::Prompt) prompt_count = kv_tokens.size();
             cu.check(cu.cuMemsetD32Async(d_pos, (unsigned int)pos, 1, st), "chunk set d_pos");
             tail.prefetch(pos);
         };
@@ -2133,7 +2190,9 @@ struct Neutrino2Engine {
     }
 
 private:
-    int int8_from = NUM_PASSES;     // first pass that projects in INT8, see int8_count()
+    int int8_from = NUM_PASSES, prompt_from = NUM_PASSES;
+    size_t prompt_count = 0;
+    bool bound_cold = false;
 };
 
 // Produces the reply one token at a time, by plain decoding or, with a drafter loaded, by speculation. Both give the same
@@ -2168,6 +2227,8 @@ struct TokenDecoder {
     }
     // The saved reply is in the K/V except for its last token, which has been sampled already.
     uint32_t resume(size_t prompt, uint32_t next) {
+        if (eng.cold_only() || prompt > eng.kv_tokens.size() || (eng.mixed_precision() && prompt != eng.prompt_rows()))
+            throw std::logic_error("reply does not match the saved prompt");
         replay = eng.kv_tokens.size() - prompt + 1;
         saved_next = next;
         return replay_next();

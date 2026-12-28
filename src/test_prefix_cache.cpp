@@ -1,5 +1,5 @@
 // Checks that reusing a prompt gives exactly the logits of reading all of it.
-// test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]] [--int8-passes N]
+// test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]] [--int8-passes N | --int8-prefill-only]
 // Takes about 2 minutes on a GTX 1060 and writes ~3 GB to a temporary directory.
 #include "n2_prefix_cache.h"
 #include <fstream>
@@ -98,9 +98,11 @@ static void check_draft_rows(Neutrino2Engine& e, const Ids& long_prompt, const s
 }
 
 int main(int argc, char** argv) {
-    const char* int8_arg = "0";
+    const bool mixed = argc > 2 && std::string(argv[argc - 1]) == "--int8-prefill-only";
+    if (mixed) --argc;
+    const char* int8_arg = mixed ? "48" : "0";
     if (argc > 2 && std::string(argv[argc - 2]) == "--int8-passes") { int8_arg = argv[argc - 1]; argc -= 2; }
-    if (argc < 2) { fprintf(stderr, "usage: test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]] [--int8-passes N]\n"); return 2; }
+    if (argc < 2) { fprintf(stderr, "usage: test_prefix_cache WEIGHTS [KV [VRAM_ROWS [DRAFTER [--gpu-checkpoints]]]] [--int8-passes N | --int8-prefill-only]\n"); return 2; }
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("n2_prefix_test_" + std::to_string(std::random_device{}()));
     try {
@@ -110,8 +112,10 @@ int main(int argc, char** argv) {
         Neutrino2Engine e;
         e.kv_vram_rows = argc > 3 ? atoi(argv[3]) : 0;
         e.int8_passes = Neutrino2Engine::parse_int8_passes(int8_arg);
+        e.int8_prefill_only = mixed;
         if (!drafter.empty()) e.extra_reserve = Neutrino2Engine::draft_reserve(e.prefill_chunk);
         e.init(argv[1], 4096, kv, 0, 0, true);
+        if (mixed) check(e.mixed_precision() && !e.cold_only(), "mixed prompt caching is enabled");
         if (e.int8_count()) printf("[int8] attention projections in the last %d of %d passes\n", e.int8_count(), e.NUM_PASSES);
         if (!drafter.empty()) e.load_drafter(drafter);
         const bool device = argc > 5 && std::string(argv[5]) == "--gpu-checkpoints";
@@ -146,7 +150,11 @@ int main(int argc, char** argv) {
             ReadHooks stop;
             stop.keep_going = [] { return false; };
             size_t reused = 1;
-            e.resume({1000, image::FIRST_ID});
+            if (mixed) {
+                bool refused = false;
+                try { e.resume({1000, image::FIRST_ID}); } catch (const std::logic_error&) { refused = true; }
+                check(refused, "cannot restore a mixed history from IDs alone");
+            } else e.resume({1000, image::FIRST_ID});
             e.prefill({1000, image::FIRST_ID, 1001}, nullptr, true, &reused, stop);
             check(!reused && e.kv_tokens.empty(), "direct prefill rejects unverified picture IDs");
         }
@@ -251,12 +259,47 @@ int main(int argc, char** argv) {
         TokenDecoder shorter(e, 0, 1, 0, rng, none);
         cache->start(shorter, cut, sys.size(), nullptr);
         cache->save_live();
-        const auto* whole = full->find(StateStore::ROWS, (uint32_t)chat1b.size());
+        // A disk-only retry point can leave the very last token in its own
+        // block. Compare with the original block containing the cut.
+        const StateStore::Section* whole = nullptr;
+        for (const auto& s : full->sections) if (s.kind == StateStore::ROWS && s.index >= cut.size()) { whole = &s; break; }
         const auto* part = store.entries.front()->find(StateStore::ROWS, (uint32_t)cut.size());
-        check(whole && part && whole->offset == part->offset, "cutting a block shares the original rows");
+        check(full->find(StateStore::ROWS, (uint32_t)chat1b.size()) && whole && whole->index > cut.size() &&
+              part && whole->offset == part->offset && whole->hash == part->hash && whole->bytes == part->bytes,
+              "cutting a block shares the original rows");
         e.reset_cache();
         run(chat1, cut.size(), "continuing from part of a block");
         cache->min_save = 1024;
+
+        if (mixed) {
+            const auto disk = (dir / "before-last").string();
+            const auto last = chat1.size() - 1;
+            e.reset_cache();
+            PrefixCache only(e, 0);
+            only.open(disk, 1ull << 30);
+            only.interval = 1e6;
+            size_t hit = 0;
+            TokenDecoder stop(e, 0, 1, 0, rng, none);
+            auto t = only.start(stop, chat1, 0, &hit, [&]{ return e.kv_tokens.size() < last; });
+            check(t == e.CANCELLED && !hit && e.kv_tokens.size() == last && only.store->entries.empty(),
+                  "cancel before P-1 hook with disk only");
+            TokenDecoder live(e, 0, 1, 0, rng, none);
+            t = only.start(live, chat1, 0, &hit);
+            e.read_head(live.logits.data());
+            check(hit == last && only.store->entries.size() == 1 &&
+                  !memcmp(fresh.at(&chat1).data(), live.logits.data(), e.VOCAB * sizeof(float)),
+                  "live P-1 retry saves disk point and matches cold logits");
+            t = only.next(live, t, 8);
+            only.finish(live, t, false);
+            only.save_live();
+            e.reset_cache();
+            only.open(disk, 1ull << 30);
+            TokenDecoder again(e, 0, 1, 0, rng, none);
+            only.start(again, chat1, 0, &hit);
+            e.read_head(again.logits.data());
+            check(hit == last && !again.pending() && !memcmp(fresh.at(&chat1).data(), again.logits.data(), e.VOCAB * sizeof(float)),
+                  "post-decode restart restores the cancelled P-1 checkpoint exactly");
+        }
 
         printf("-- interrupted reply\n");
         const auto path = (dir / "reply").string();

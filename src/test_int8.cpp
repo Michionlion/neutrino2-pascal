@@ -116,7 +116,8 @@ static const Neutrino2Weights& weights() {
     }();
     return w;
 }
-static std::unique_ptr<Engine> session(int passes, KvMode kv = KV_Q8, int cc = BLACKWELL ? 120 : 61) {
+static std::unique_ptr<Engine> session(int passes, KvMode kv = KV_Q8, int cc = BLACKWELL ? 120 : 61,
+                                       bool mixed = false, bool cold = false) {
     static std::map<int, std::unique_ptr<GpuContext>> owners;
     auto& owner = owners[cc];
     if (!owner) {
@@ -128,6 +129,8 @@ static std::unique_ptr<Engine> session(int passes, KvMode kv = KV_Q8, int cc = B
     next_address = 1ull << 32;      // the same addresses in every session, so that traces can be compared
     auto e = std::make_unique<Engine>();
     e->int8_passes = passes;
+    e->int8_prefill_only = mixed;
+    e->cold_prompts = cold;
     e->attach_session(*owner, weights(), 2048, kv, 512, 16ull << 30);
     return e;
 }
@@ -275,6 +278,11 @@ static void check_identities(const fs::path& dir) {
         ids.insert(PrefixCache::identity(kv, draft, n, 0x1234, 0x5678));
     }
     check(ok && formats.size() == 392 && ids.size() == 392, "392 combinations of K/V format, drafter and pass count have different identities");
+    for (KvMode kv : { KV_FP16, KV_Q8, KV_Q4, KV_Q8Q4 }) for (bool draft : { false, true }) {
+        formats.insert(PrefixCache::format_id(kv, draft, 48, true));
+        ids.insert(PrefixCache::identity(kv, draft, 48, 0x1234, 0x5678, true));
+    }
+    check(formats.size() == 400 && ids.size() == 400, "each mixed policy is distinct from all uniform identities");
     // The states people have now. Q8 with a drafter was 3011 before the weights are mixed in.
     uint64_t old = 3011;
     auto mix = [&](uint64_t x) { old = (old ^ x) * 0x9E3779B97F4A7C15ULL; old ^= old >> 32; };
@@ -284,8 +292,8 @@ static void check_identities(const fs::path& dir) {
 
     const std::vector<uint32_t> prompt(300, 1000);
     std::mt19937 rng(1);
-    auto read = [&](int passes, KvMode kv, bool save) {
-        auto e = session(passes, kv);
+    auto read = [&](int passes, KvMode kv, bool save, bool mixed = false) {
+        auto e = session(passes, kv, BLACKWELL ? 120 : 61, mixed);
         PrefixCache cache(*e, 1);       // a file also gets the checkpoint before the last token, which the same prompt needs
         cache.open(dir.string(), 4ull << 30);
         cache.min_save = 1;
@@ -307,6 +315,185 @@ static void check_identities(const fs::path& dir) {
     const auto quantized = std::count_if(trace.begin(), trace.end(), [](const Launch& l) { return l.kernel->name == "n2_dense_quant"; });
     check(hit && quantized == 48, "Q8 with 24 passes does, and reads the last token with 24 INT8 passes");
     check(read(0, KV_Q8, true) == 0 && read(0, KV_Q8, false) == 299 && read(24, KV_Q8, false) == 299, "both settings can share a directory");
+    check(read(48, KV_Q8, true, true) == 0 && read(48, KV_Q8, true) == 0 &&
+          read(48, KV_Q8, false, true) == 299 && read(48, KV_Q8, false) == 299 &&
+          read(0, KV_Q8, false) == 299 && read(24, KV_Q8, false) == 299,
+          "mixed and all three uniform policies share a directory without sharing states");
+    for (int policy : {0, 24, 48, 49}) {
+        auto e = session(std::min(48, policy), KV_Q8, 61, policy == 49, true);
+        PrefixCache cache(*e, 1);
+        bool blocked = false;
+        try { cache.open(dir.string(), 1ull << 30); } catch (const std::logic_error&) { blocked = true; }
+        size_t reused = 7;
+        TokenDecoder d(*e, 0, 1, 0, rng, ~0u);
+        cache.start(d, prompt, 0, &reused);
+        auto follow = prompt;
+        follow.push_back(1001);
+        cache.start(d, follow, 0, &reused);
+        check(blocked && !reused && cache.points.empty(), "explicit cold control refuses reuse for policy " + std::to_string(policy));
+    }
+}
+
+// The CPU driver writes zeroes. Exercise file admission and token history
+// without relying on floating point output or requiring a GPU.
+static void check_mixed_recovery(const fs::path& root) {
+    if (!Engine::INT8_PROJECTIONS) return;
+    using Ids = std::vector<uint32_t>;
+    using Section = StateStore::Section;
+    constexpr uint64_t limit = 2ull << 30, key = 17;
+    const Ids prompt(1111, 1000);
+    const uint32_t p = (uint32_t)prompt.size();
+    const auto mixed = [] { trace.clear(); return session(48, KV_Q8, 61, true); };
+    auto suspend = [&](const fs::path& dir) {
+        auto e = mixed();
+        PrefixCache c(*e, 1);
+        c.open(dir.string(), limit);
+        std::mt19937 rng(9);
+        TokenDecoder d(*e, 0, 1, 0, rng, ~0u);
+        uint32_t t = c.start(d, prompt, 0, nullptr, {}, key);
+        for (int i = 0; i < 3; ++i) t = c.next(d, t, 8);
+        c.finish(d, t, true);
+        const auto file = c.store->entries.at(0);
+        check(file->unfinished() && file->transition == p && file->tokens.size() == p + 3 &&
+              file->find(PrefixCache::STATE, p-1), "suspended reply owns its earlier prompt point");
+        return file;
+    };
+    {
+        const auto dir = root / "twice";
+        suspend(dir);
+        for (int round = 1; round <= 2; ++round) {
+            auto e = mixed();
+            PrefixCache c(*e, 1);
+            c.open(dir.string(), limit);
+            std::mt19937 rng(9);
+            TokenDecoder d(*e, 0, 1, 0, rng, ~0u);
+            size_t used = 0;
+            uint32_t t = c.start(d, prompt, 0, &used, {}, key);
+            check(used == p && d.pending() == size_t(2 + round) && e->prompt_rows() == p,
+                  "a matching request restores the original transition after restart " + std::to_string(round));
+            check(c.points.at(0).pos == p - 1, "reply resume restores the prompt point after restart " + std::to_string(round));
+            while (d.pending()) t = c.next(d, t, 8);
+            t = c.next(d, t, 8);
+            if (round == 1) {
+                c.finish(d, t, true);
+                const auto file = c.store->entries.at(0);
+                check(file->unfinished() && file->find(PrefixCache::STATE, p-1),
+                      "a second shutdown keeps the prompt point");
+            } else {
+                c.finish(d, t, false);
+                c.save_live();
+            }
+        }
+        auto e = mixed();
+        PrefixCache c(*e, 1);
+        c.open(dir.string(), limit);
+        std::mt19937 rng(9);
+        TokenDecoder d(*e, 0, 1, 0, rng, ~0u);
+        size_t used = 0;
+        c.start(d, prompt, 0, &used, {}, key);
+        check(used == p-1 && !d.pending(), "after two suspensions an ordinary retry reuses the prompt only");
+    }
+    {
+        const auto dir = root / "late";
+        const auto saved = suspend(dir);
+        auto e = mixed();
+        // A file that cannot be opened and a temporarily newer version take
+        // the same retry path. Use the latter even where permissions are ignored.
+        auto magic = [&](char version) {
+            std::fstream io(saved->path, std::ios::in | std::ios::out | std::ios::binary);
+            io.seekp(7); io.put(version); io.close();
+            if (!io) throw std::runtime_error("version fixture");
+        };
+        magic('3');
+        PrefixCache c(*e, 1);
+        c.open(dir.string(), limit);
+        check(c.store->entries.empty(), "unavailable reply initially excluded");
+        magic('2');
+        std::mt19937 rng(9);
+        Ids longer = saved->tokens;
+        longer.push_back(1277);
+        TokenDecoder follow(*e, 0, 1, 0, rng, ~0u);
+        size_t used = 0;
+        c.min_save = 1;
+        c.start(follow, longer, 17, &used, {}, key + 1);  // saving SHARED triggers reread()
+        const auto shared = c.store->shared_rows(longer, {}, longer.size());
+        auto it = std::find_if(c.store->entries.begin(), c.store->entries.end(), [](const auto& f){return f->unfinished();});
+        check(!used && it != c.store->entries.end() && (*it)->transition == p && (*it)->reply_key == key,
+              "late arrival validated and keyed on admission");
+        check(!shared.empty() && shared.back().index == p, "no generated suffix shared with a new longer prompt");
+        if (it != c.store->entries.end()) {
+            check(c.current().common((*it)->prefix()) == p, "retained device rows stop at the earlier transition");
+            c.save_live();
+            const auto& chat = *c.store->entries.front();
+            const auto* rows = chat.find(StateStore::ROWS, p);
+            const auto* saved_rows = saved->find(StateStore::ROWS, (uint32_t)saved->tokens.size());
+            check(rows && saved_rows && rows->offset == saved_rows->offset &&
+                  !chat.find(StateStore::ROWS, (uint32_t)saved->tokens.size()), "new chat references only the safe part of the older block");
+            bool ok = false;
+            try {
+                TokenDecoder retry(*e, 0, 1, 0, rng, ~0u);
+                c.start(retry, prompt, 0, &used, {}, key);
+                ok = used == p && retry.pending() == 3 && e->prompt_rows() == p;
+            } catch (const std::logic_error&) {}
+            check(ok, "late reply remains resumable after a new chat with identical token IDs");
+        }
+    }
+    {
+        const auto dir = root / "cancelled";
+        std::mt19937 rng(93);
+        const auto check_disk = [&](const Ids& ids) {
+            auto e = mixed();
+            auto open = [&]() {
+                e->reset_cache();
+                auto c = std::make_unique<PrefixCache>(*e, 0);
+                c->open(dir.string(), limit);
+                c->interval = 1e6;
+                return c;
+            };
+            auto c = open();
+            const auto before = c->store->entries.size();
+            size_t used = SIZE_MAX;
+            TokenDecoder interrupted(*e, 0, 1, 0, rng, ~0u);
+            auto t = c->start(interrupted, ids, 0, &used, [&]{ return e->kv_tokens.size() < p-1; });
+            check(t == Engine::CANCELLED && used == 0 && e->prompt_rows() == p-1 &&
+                  c->store->entries.size() == before, "cancel exactly at P-1 before the disk hook");
+            TokenDecoder live(*e, 0, 1, 0, rng, ~0u);
+            t = c->start(live, ids, 0, &used);
+            check(used == p-1 && c->store->entries.size() == before + 1,
+                  "live retry persists the previously unsaved prompt point");
+            t = c->next(live, t, 8);
+            c->finish(live, t, false);
+            c->save_live();
+            const auto path = c->store->entries.empty() ? "" : c->store->entries.front()->path;
+            c = open();
+            TokenDecoder restart(*e, 0, 1, 0, rng, ~0u);
+            c->start(restart, ids, 0, &used);
+            check(used == p-1 && !restart.pending() && !path.empty() && c->store->entries.front()->path == path,
+                  "disk-only restart reuses the cancelled point without rewriting it");
+        };
+        check_disk(prompt);
+        auto different = prompt;
+        ++different.front();
+        check_disk(different);    // same length, different history
+    }
+    {
+        const auto dir = root / "broken";
+        auto e = mixed();
+        const auto fp = PrefixCache::identity(KV_Q8, false, 48, e->W.identity, e->draft.identity, true);
+        const auto end = PrefixCache::PROMPT_ROWS;
+        StateStore raw(dir.string(), fp, limit);
+        for (const auto& meta : std::vector<std::vector<Section>>{
+            {}, {{end, 0}}, {{end, p+1}}, {{end, p-1}}, {{end, p}, {end, p}},
+            {{end, p}, {PrefixCache::REPLY, p-1}}, {{end, p}, {PrefixCache::REPLY, p}, {PrefixCache::REPLY, p}}
+        }) {
+            auto sections = meta;
+            sections.push_back({PrefixCache::STATE, p});
+            if (!raw.save(prompt, sections, [](size_t, const StateStore::Put&){})) throw std::runtime_error("bad boundary fixture");
+        }
+        PrefixCache c(*e, 0);
+        c.open(dir.string(), limit);
+        check(c.store->entries.empty(), "missing, duplicate and inconsistent boundaries rejected before use");
+    }
 }
 
 // A drafter with nothing but zeros
@@ -346,6 +533,7 @@ int main() {
         write_drafter(dir / "draft.bin");
         check_launches((dir / "draft.bin").string());
         check_identities(dir / "cache");
+        check_mixed_recovery(dir / "mixed");
     } catch (const std::exception& e) { check(false, e.what()); }
     std::error_code ec;
     fs::remove_all(dir, ec);

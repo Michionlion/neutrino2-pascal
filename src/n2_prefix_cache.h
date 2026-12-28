@@ -15,11 +15,13 @@
 struct PrefixCache {
     static constexpr int BLOCK = 1024;              // tokens per K/V section of a file
     static constexpr size_t MIN_GAIN = 256;         // tokens a file must save over what is in memory to be worth loading
-    enum Kind : uint32_t { CHAT, STATE, DRAFT, SHARED, READING, REPLY };
+    enum Kind : uint32_t { CHAT, STATE, DRAFT, SHARED, READING, REPLY, PROMPT_ROWS };
 
     Neutrino2Engine& eng;
     std::vector<StateStore::Section> live_labels;
-    StateStore::Prefix current() const { return {eng.kv_tokens, live_labels}; }
+    StateStore::Prefix current() const {
+        return {eng.kv_tokens, live_labels, eng.mixed_precision() ? eng.prompt_rows() : SIZE_MAX};
+    }
     std::unique_ptr<StateStore> store;
     size_t min_save = 1024;                         // tokens whose reading is worth a file (about 5 s on a GTX 1060)
     std::vector<uint8_t> buf;                       // file <-> GPU
@@ -44,7 +46,7 @@ struct PrefixCache {
     static size_t checkpoint_bytes(const Neutrino2Engine& e) { return bytes(state(e)); }
 
     PrefixCache(Neutrino2Engine& e, int n_points, CUdeviceptr arena = 0)
-        : eng(e), points((size_t)n_points), point_bytes(n_points ? checkpoint_bytes(e) : 0) {
+        : eng(e), points(e.cold_only() ? 0 : (size_t)n_points), point_bytes(points.empty() ? 0 : checkpoint_bytes(e)) {
         for (auto& c : points) {
             if (arena) { c.device = arena; arena += point_bytes; }
             else c.data.assign(point_bytes, 1);        // touched now, so that RAM use does not grow later
@@ -52,17 +54,19 @@ struct PrefixCache {
         eng.gpu.cu.check(eng.gpu.cu.cuStreamCreate(&copy, CU_STREAM_NON_BLOCKING), "cache stream");
     }
     ~PrefixCache() { if (copy) { eng.gpu.cu.cuStreamSynchronize(copy); eng.gpu.cu.cuStreamDestroy_v2(copy); } }
-    // Layout, K/V format and drafter in the low word. The number of INT8 passes has the upper word to itself: added to the low
-    // one, a change of both could cancel out. Nothing changes while it is 0.
-    static constexpr uint64_t format_id(KvMode kv, bool draft, int int8_passes) {
+    // The upper word encodes the prompt pass count and whether reply precision differs.
+    // The low word is reserved for layout, K/V format and the drafter.
+    static constexpr uint64_t format_id(KvMode kv, bool draft, int int8_passes, bool prefill_only = false) {
         // Draft checkpoints now carry all three rings. The target-only layout is unchanged.
         const uint64_t layout = draft ? 3 : 2;
-        return (uint64_t)int8_passes << 32 | (layout * 1000 + (uint64_t)kv * 10 + (draft ? 1 : 0));
+        // Mixed uses a new domain. All 49 existing uniform file identities are unchanged.
+        return (uint64_t)prefill_only << 63 | (uint64_t)int8_passes << 32 |
+               (layout * 1000 + (uint64_t)kv * 10 + (draft ? 1 : 0));
     }
     // Use the bytes the engine actually loaded. Reopening a path can identify
     // a replacement file, and sparse samples can miss a changed tensor.
-    static uint64_t identity(KvMode kv, bool draft, int int8_passes, uint64_t weights, uint64_t drafter) {
-        uint64_t id = format_id(kv, draft, int8_passes);
+    static uint64_t identity(KvMode kv, bool draft, int int8_passes, uint64_t weights, uint64_t drafter, bool prefill_only = false) {
+        uint64_t id = format_id(kv, draft, int8_passes, prefill_only);
         auto mix = [&](uint64_t x) { id = (id ^ x) * 0x9E3779B97F4A7C15ULL; id ^= id >> 32; };
         // Vendor math functions round differently.
         if (POLARIS) mix(0x67667838303302ULL);  // gfx803, native FP32 MAC
@@ -72,19 +76,13 @@ struct PrefixCache {
         return id;
     }
     void open(const std::string& dir, uint64_t max_bytes) {
-        const uint64_t id = identity(eng.kv_mode, eng.draft_on, eng.int8_count(), eng.W.identity, eng.draft.identity);
+        if (eng.cold_only()) throw std::logic_error("cold prompts cannot open a cache");
+        const uint64_t id = identity(eng.kv_mode, eng.draft_on, eng.int8_count(Neutrino2Engine::Phase::Prompt),
+                                     eng.W.identity, eng.draft.identity, eng.mixed_precision());
         // Favour shared states even when the cache size has been reduced since the last start.
-        store = std::make_unique<StateStore>(dir, id, max_bytes, [](const StateStore::Entry& e) { return e.find(SHARED, 0) != nullptr; });
+        store = std::make_unique<StateStore>(dir, id, max_bytes, [](const StateStore::Entry& e) { return e.find(SHARED, 0) != nullptr; },
+                                             eng.mixed_precision() ? inspect<true> : inspect<false>);
         buf.resize(8u << 20);
-        // Read only the small reply metadata here. Slot selection runs with
-        // the queue locked and must never open files or wait for the GPU.
-        for (const auto& e : store->entries) if (e->unfinished()) {
-            for (const auto& s : e->sections) if (s.kind == REPLY) {
-                uint64_t key; uint32_t next; std::mt19937 rng;
-                if (read_reply(*e, s, key, next, rng)) e->reply_key = key;
-                break;
-            }
-        }
     }
 
     static std::vector<StateStore::Section> picture_labels(const std::vector<uint32_t>& prompt, image::Album* album) {
@@ -105,6 +103,7 @@ struct PrefixCache {
     // Called on idle sessions only. Consult in-memory metadata, never the disk.
     // Do not claim credit for common tokens without a restorable checkpoint.
     size_t affinity(StateStore::Prefix incoming, uint64_t key) const {
+        if (eng.cold_only()) return 0;
         auto choice = lookup(incoming, key);
         if (choice.retry) return incoming.tokens.size();
         if (choice.file) return choice.file_at;
@@ -116,6 +115,11 @@ struct PrefixCache {
     // Like TokenDecoder::start(), from the best state there is. system_end: tokens of the prompt up to the first non-system message.
     uint32_t start(TokenDecoder& dec, const std::vector<uint32_t>& prompt, size_t system_end, size_t* reused,
                    const std::function<bool()>& keep_going = {}, uint64_t key = 0) {
+        if (eng.cold_only()) {
+            ReadHooks hooks{};
+            hooks.keep_going = keep_going;
+            return dec.start(prompt, false, reused, hooks);
+        }
         unfinished.reset();
         reply_key = key;
         auto labels = picture_labels(prompt, eng.album);
@@ -127,11 +131,11 @@ struct PrefixCache {
             if (!meta) continue;
             // Revalidate on use even if the slot was selected by its reply key.
             uint64_t saved_key; uint32_t next; std::mt19937 rng;
-            if (!read_reply(*e, *meta, saved_key, next, rng)) { store->remove(e); continue; }
+            if (!read_reply(*store, *e, *meta, saved_key, next, rng)) { store->remove(e); continue; }
             e->reply_key = saved_key;
             if (saved_key != key) continue;
             // Claim before loading so a crash in the GPU or parser cannot keep replaying this reply.
-            if (!store->consume(e) || !load_file(e, e->tokens.size())) continue;
+            if (!store->consume(e) || !load_file(e, e->tokens.size(), true)) continue;
             live_labels = std::move(labels);
             prompt_end = prompt.size();
             if (reused) *reused = prompt_end;
@@ -172,7 +176,22 @@ struct PrefixCache {
                 c.pos = pos; c.shared = true; c.age = ++clock; c.work = work;
                 return;
             }
-            if (pos == last) return keep(pos, false);
+            if (pos == last) {
+                // Without RAM checkpoints the last prompt snapshot must reach
+                // disk before the zero-pass reply overwrites the sliding rings.
+                // A cancelled prefill can be live at P-1 without ever
+                // having run this hook. Only a matching file covers it.
+                if (eng.mixed_precision() && points.empty() && store && pos + 1 >= min_save) {
+                    const auto live = current();
+                    const size_t bytes = checkpoint_bytes(eng);
+                    const bool saved = std::any_of(store->entries.begin(), store->entries.end(), [&](const auto& file) {
+                        const auto* s = file->find(STATE, (uint32_t)pos);
+                        return s && s->bytes == bytes && live.common(file->prefix()) == pos;
+                    });
+                    if (!saved) save(CHAT);
+                }
+                return keep(pos, false);
+            }
             const bool more = pos < std::max(system_end, fork) && !points.empty();     // one file for both
             if (more || !store || pos < min_save || !save(SHARED)) keep(pos, true);
         }, {} };
@@ -210,8 +229,7 @@ struct PrefixCache {
     // Write the live conversation to a file if reading it again would take a while. covered: tokens that will not be lost.
     void save_live(size_t covered = 0) {
         if (store) store->retry();      // at shutdown there may be nothing to save
-        const auto& live = eng.kv_tokens;
-        const size_t end = std::min(prompt_end, live.size());
+        const size_t end = std::min(prompt_end, eng.prompt_rows());
         if (!store || end < covered + min_save) return;
         for (const auto& e : store->entries)
             if (const size_t at = best_state(*e, e->prefix().common(current())); at + min_save > end) return;
@@ -287,8 +305,9 @@ private:
     }
 
     // Checkpoint in memory at the current position.
-    void keep(size_t pos, bool shared) {
+    void keep(size_t pos, bool shared, const StateStore::Entry* file = nullptr) {
         if (points.empty() || pos == 0) return;
+        if (!file && eng.mixed_precision() && pos != eng.prompt_rows()) throw std::logic_error("checkpoint outside prompt");
         Checkpoint* to = nullptr;
         for (auto& c : points) if (c.pos == pos) to = &c;
         // restore() invalidates everything beyond the reusable prefix. An
@@ -307,7 +326,12 @@ private:
             to = n_shared > 1 || !old ? deep : old;
         }
         to->pos = 0;
-        if (to->device) copy_device(to->device, false);
+        if (file) {
+            // Only the ordinary prompt point is optional. A damaged one must
+            // not replace the valid final state of a resumed request.
+            if (!load(*file, file->find(STATE, (uint32_t)pos),
+                      {{to->device, to->device ? nullptr : to->data.data(), point_bytes}})) return;
+        } else if (to->device) copy_device(to->device, false);
         else {
             uint8_t* p = to->data.data();
             for (const auto& s : state(eng)) { read(s, 0, p, s.n); p += s.n; }
@@ -316,11 +340,42 @@ private:
         to->pos = pos; to->shared = shared; to->age = ++clock; to->work = work;
     }
 
-    bool read_reply(const StateStore::Entry& e, const StateStore::Section& meta,
-                    uint64_t& key, uint32_t& next, std::mt19937& rng) {
-        if (meta.bytes > 16384 || !store->load(e, meta, buf.data(), buf.size(), [](size_t) {})) return false;
-        std::istringstream in(std::string((char*)buf.data(), (size_t)meta.bytes));
-        return (in >> key >> next >> rng) && next < eng.VOCAB;
+    static bool read_reply(StateStore& source, const StateStore::Entry& e, const StateStore::Section& meta,
+                           uint64_t& key, uint32_t& next, std::mt19937& rng) {
+        std::array<uint8_t, 16384> data;
+        if (meta.bytes > data.size() || !source.load(e, meta, data.data(), data.size(), [](size_t) {})) return false;
+        std::istringstream in(std::string((char*)data.data(), (size_t)meta.bytes));
+        return (in >> key >> next >> rng) && next < Neutrino2Engine::VOCAB;
+    }
+
+    // Called before publishing any disk entry. A rename can retire a reply,
+    // but only its checked header can say how its rows were computed.
+    template<bool Mixed> static bool inspect(StateStore& source, StateStore::Entry& e) {
+        const StateStore::Section* reply = nullptr;
+        size_t end = 0;
+        for (const auto& s : e.sections) {
+            if (s.kind == PROMPT_ROWS && Mixed) {
+                if (end || !s.index || s.bytes || s.index > e.tokens.size()) return false;
+                end = s.index;
+            }
+            if (s.kind == REPLY) {
+                if (Mixed && reply) return false;
+                reply = &s;
+            }
+        }
+        if (Mixed) {
+            if (!end || !e.find(STATE, (uint32_t)e.tokens.size())) return false;
+            if (reply ? reply->index != end : e.unfinished() || end != e.tokens.size()) return false;
+            for (const auto& s : e.sections) if (s.kind == STATE &&
+                (!s.index || (s.index > end && s.index != e.tokens.size()))) return false;
+            e.transition = end;
+        }
+        // Slot selection must do no I/O. Recheck this hint on actual use.
+        if (reply && e.unfinished()) {
+            uint64_t key; uint32_t next; std::mt19937 rng;
+            if (read_reply(source, e, *reply, key, next, rng)) e.reply_key = key;
+        }
+        return true;
     }
 
     void save_reply(TokenDecoder& dec, uint32_t cur) {
@@ -334,9 +389,25 @@ private:
     bool save(Kind kind, std::string reply = {}) {
         const auto t0 = std::chrono::steady_clock::now();
         eng.tail.sync();
-        const auto& toks = eng.kv_tokens;
+        const bool mixed = eng.mixed_precision();
+        const size_t prompt = eng.prompt_rows();
+        if (mixed && (!prompt || (kind == REPLY && prompt != prompt_end)))
+            throw std::logic_error("invalid precision boundary");
+        Checkpoint* last = nullptr;
+        if (kind == SHARED || kind == CHAT || (mixed && kind == REPLY)) for (auto& c : points)
+            if (c.pos && c.pos < eng.kv_tokens.size() && c.pos <= prompt && c.shared == (kind == SHARED) &&
+                (!last || c.pos > last->pos)) last = &c;
+        // A completed mixed chat only needs the last pure prompt checkpoint.
+        // Its global rows are still valid, but its recurrent state must be
+        // taken from the saved point, never from the end of the reply.
+        const bool trim = mixed && kind == CHAT && prompt < eng.kv_tokens.size();
+        if (trim && !last) return false;
+        std::vector<uint32_t> prefix;
+        if (trim) prefix.assign(eng.kv_tokens.begin(), eng.kv_tokens.begin() + last->pos);
+        const auto& toks = trim ? prefix : eng.kv_tokens;
         const size_t pos = toks.size();
-        auto secs = store->shared_rows(toks, live_labels);
+        const size_t transition = mixed ? std::min(prompt, pos) : SIZE_MAX;
+        auto secs = store->shared_rows(toks, live_labels, transition);
         const size_t shared = secs.empty() ? 0 : secs.back().index;
         std::vector<Spans> from(secs.size());
         auto add = [&](uint32_t k, size_t index, Spans s) {
@@ -361,12 +432,12 @@ private:
                 if (e != store->in_use && e->find(READING, 0) && e->prefix().common(current()) == e->tokens.size()) { replace = e; break; }
             if (kind != CHAT) add(kind, 0, {});
         }
-        Checkpoint* last = nullptr;
-        if (kind == SHARED || kind == CHAT) for (auto& c : points)
-            if (c.pos && c.pos < pos && c.shared == (kind == SHARED) && (!last || c.pos > last->pos)) last = &c;
         if (last) add(STATE, last->pos, { { last->device, last->device ? nullptr : last->data.data(), point_bytes } });
-        add(STATE, pos, state(eng));
-        if (eng.draft_on) add(DRAFT, 0, draft_input());
+        if (!trim) add(STATE, pos, state(eng));
+        // The next ordinary prompt always consumes at least one fresh token.
+        // Only a suspended reply can need the last drafter input in mixed mode.
+        if (eng.draft_on && (!mixed || kind == REPLY)) add(DRAFT, 0, draft_input());
+        if (mixed) add(PROMPT_ROWS, transition, {});
         for (const auto& label : live_labels) if (label.index < pos) secs.push_back(label);
         work = 0;      // don't try on every token when the disk is full
         eng.wait_embed();                           // the last chunk has begun, so those before it are done
@@ -382,7 +453,7 @@ private:
                 if (used == buf.size()) flush();
             }
             if (used) flush();
-        }, replace, kind == REPLY);
+        }, replace, kind == REPLY, transition);
         if (!now) return false;
         if (last) last->work = 0;
         if (kind == REPLY) {
@@ -391,7 +462,11 @@ private:
         }
         for (const auto& e : std::vector(store->entries)) {
             if (e == now || e == store->in_use || e->unfinished() || e->find(SHARED, 0)) continue;
-            const size_t common = e->prefix().common(current());
+            // With --checkpoints 0, a live save at P (or a second
+            // suspension) must not retire the only disk retry point at P-1.
+            if (mixed && !last && prompt_end > 1 && (kind == REPLY || (kind == CHAT && pos == prompt_end)) &&
+                e->find(STATE, (uint32_t)(prompt_end - 1))) continue;
+            const size_t common = e->prefix().common(now->prefix());
             if ((kind == CHAT && common >= first_state(*e)) ||
                 (kind == READING && common == e->tokens.size()) ||
                 (kind == REPLY && e->find(REPLY, (uint32_t)prompt_end) && common >= prompt_end)) store->remove(e);
@@ -416,7 +491,10 @@ private:
         return ok;
     }
 
-    bool load_file(const StateStore::EntryPtr& file, size_t to) {
+    bool load_file(const StateStore::EntryPtr& file, size_t to, bool resuming = false) {
+        if (eng.mixed_precision() && (!file->transition || file->transition > file->tokens.size() ||
+            (resuming ? !file->find(REPLY, (uint32_t)file->transition) : to > file->transition)))
+            throw std::logic_error("invalid request for mixed cache rows");
         const size_t kept = std::min(current().common(file->prefix()), to);
         store->touch(file);
         store->in_use = file;
@@ -427,7 +505,8 @@ private:
         for (auto& c : points) if (c.pos > kept) c.pos = 0;
         eng.kv_tokens.clear();
         bool ok = load(*file, file->find(STATE, (uint32_t)to), state(eng));
-        if (ok && eng.draft_on) ok = load(*file, file->find(DRAFT, 0), draft_input());
+        if (ok && eng.draft_on && (!eng.mixed_precision() || resuming))
+            ok = load(*file, file->find(DRAFT, 0), draft_input());
         const size_t stride = bytes(rows(0, 1));
         size_t a = 0;
         for (const auto& s : file->sections) if (s.kind == StateStore::ROWS && ok && a < to) {
@@ -444,8 +523,12 @@ private:
             eng.reset_cache();
             return false;
         }
-        eng.resume({ file->tokens.begin(), file->tokens.begin() + (ptrdiff_t)to });
+        eng.restore_history({ file->tokens.begin(), file->tokens.begin() + (ptrdiff_t)to }, std::min(to, file->transition));
         work = 0;
+        // A second shutdown can replace the consumed file. Restore the
+        // prompt checkpoint to an existing slot as well as the live rings.
+        if (resuming && eng.mixed_precision() && file->transition > 1 && file->find(STATE, (uint32_t)file->transition - 1))
+            keep(file->transition - 1, false, file.get());
         fprintf(stderr, "[cache] %zu tokens loaded from disk (%.1f s)\n", to, since(t0));
         return true;
     }
@@ -509,7 +592,7 @@ private:
                 eng.kv_tokens.clear();
                 return common;
             }
-            eng.resume({ prompt.begin(), prompt.begin() + (ptrdiff_t)to });
+            eng.restore_history({ prompt.begin(), prompt.begin() + (ptrdiff_t)to }, to);
             return common;
         }
     }

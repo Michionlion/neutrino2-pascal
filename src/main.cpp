@@ -116,6 +116,8 @@ static void print_help() {
 #if !defined(N2_BLACKWELL) && !defined(N2_POLARIS)
         "  --int8-passes <N>      Experimental: INT8 attention projections in the last N of 48 passes (default: 0)\n"
         "                         Reads prompts faster. Answers can change. Each N keeps its own --cache-dir entries\n"
+        "  --int8-prefill-only    48 INT8 prompt passes, zero reply passes. Uses separate prompt checkpoints\n"
+        "  --cold-prompts         Disable prefix reuse, checkpoints and reply resume for matched cold requests\n"
 #endif
         "  --vram-cap <MiB>       VRAM limit in MiB (0 = what is free at startup)\n"
         "  --device <idx>         GPU index (default: 0)\n"
@@ -155,13 +157,13 @@ static void stream_generate(Neutrino2Engine& eng, Neutrino2Tokenizer& tok,
                             float temp, float top_p, int top_k, int max_tokens,
                             bool reuse_prefix,
                             std::string& out_answer, std::string& out_reasoning,
-                            double& out_ttft_ms, double& out_tps, int& out_ntoks) {
+                            double& out_ttft_ms, double& out_tps, int& out_ntoks, PrefixCache* cache = nullptr) {
     std::mt19937 rng((uint32_t)std::chrono::steady_clock::now().time_since_epoch().count());
 
     auto t0 = std::chrono::steady_clock::now();
     size_t reused = 0;
     TokenDecoder dec(eng, temp, top_p, top_k, rng, Neutrino2Tokenizer::EOS_ID);
-    uint32_t cur_tok = dec.start(prompt_ids, reuse_prefix, &reused);
+    uint32_t cur_tok = cache ? cache->start(dec, prompt_ids, 0, &reused) : dec.start(prompt_ids, reuse_prefix, &reused);
     auto t_first = std::chrono::steady_clock::now();
     out_ttft_ms = std::chrono::duration<double, std::milli>(t_first - t0).count();
 
@@ -334,6 +336,7 @@ int main(int argc, char** argv) {
         std::string kv_str = "q8", draft_path, vision_path;
         int image_tokens = 1024;
         int int8_passes = 0;
+        bool int8_prefill_only = false, cold_prompts = false, explicit_int8 = false;
         std::string effort = "medium";
         int ctx = 0;
         int prefill_chunk = BLACKWELL ? 1024 : 512, max_chunk = Neutrino2Engine::MAX_CHUNK, kv_vram_rows = -1;
@@ -378,7 +381,12 @@ int main(int argc, char** argv) {
             else if (a == "--ctx" && i + 1 < argc) ctx = int_arg(a, argv[++i]);
             else if (a == "--kv-vram-ctx" && i + 1 < argc) kv_vram_rows = int_arg(a, argv[++i]);
             else if (a == "--prefill-chunk" && i + 1 < argc) max_chunk = prefill_chunk = std::max(1, int_arg(a, argv[++i]));
-            else if (a == "--int8-passes" && i + 1 < argc) int8_passes = Neutrino2Engine::parse_int8_passes(argv[++i]);
+            else if (a == "--int8-passes" && i + 1 < argc) {
+                int8_passes = Neutrino2Engine::parse_int8_passes(argv[++i]);
+                explicit_int8 = true;
+            }
+            else if (a == "--int8-prefill-only") int8_prefill_only = true;
+            else if (a == "--cold-prompts") cold_prompts = true;
             else if (a == "--vram-cap" && i + 1 < argc) vram_cap_mib = (uint64_t)std::max(0, int_arg(a, argv[++i]));
             else if (a == "--device" && i + 1 < argc) dev_idx = int_arg(a, argv[++i]);
             else if (a == "--port" && i + 1 < argc) port = int_arg(a, argv[++i]);
@@ -408,6 +416,14 @@ int main(int argc, char** argv) {
         }
         if (checkpoints < 0 || checkpoints > 64) throw std::runtime_error("--checkpoints must be 0-64");
         if (cache_mib < 0) throw std::runtime_error("--cache-size must be 0 or more");
+        if (int8_prefill_only) {
+            if (explicit_int8 && int8_passes != 48) throw std::runtime_error("--int8-prefill-only requires 48 prompt passes");
+            int8_passes = Neutrino2Engine::parse_int8_passes("48");
+        }
+        if (cold_prompts) {
+            if (!cache_dir.empty()) throw std::runtime_error("cold prompts are incompatible with --cache-dir");
+            checkpoints = 0;
+        }
         if (kv_vram_rows < -1) throw std::runtime_error("--kv-vram-ctx must be 0 or more");
         if (image_tokens < 1) throw std::runtime_error("--image-tokens must be at least 1");
         if (ctx != 0 && ctx < 256) throw std::runtime_error("--ctx must be at least 256");
@@ -514,6 +530,8 @@ int main(int argc, char** argv) {
         if (!vision_path.empty()) eng.min_chunk = eng.min_vision_chunk(image_tokens);    // the encoder borrows chunk scratch
         eng.kv_vram_rows = kv_vram_rows;
         eng.int8_passes = int8_passes;
+        eng.int8_prefill_only = int8_prefill_only;
+        eng.cold_prompts = cold_prompts;
         if (!draft_path.empty()) eng.extra_reserve = Neutrino2Engine::draft_reserve(prefill_chunk);
         auto t0 = std::chrono::steady_clock::now();
         eng.init(weights_path, ctx, kv, vram_cap_mib, dev_idx, false, slots);
@@ -522,6 +540,11 @@ int main(int argc, char** argv) {
                load_s, eng.gpu.vram_peak / 1048576.0,
                (eng.use_cuda_graphs && eng.gpu.cu.has_graphs) ? "available" : "disabled");
 
+        if (eng.cold_only()) printf("[startup] Cold requests, INT8 prompt passes %d, reply passes %d\n",
+                                    eng.int8_count(Neutrino2Engine::Phase::Prompt), eng.int8_count());
+        if (eng.mixed_precision() && !eng.cold_only())
+            printf("[startup] INT8 prompt passes %d, reply passes %d, separate prompt cache\n",
+                   eng.int8_count(Neutrino2Engine::Phase::Prompt), eng.int8_count());
         if (eng.int8_count()) printf("[startup] Experimental INT8 attention projections in the last %d of %d passes\n", eng.int8_count(), eng.NUM_PASSES);
 
         // Initialize and capture on one thread before publishing the listener.
@@ -565,6 +588,8 @@ int main(int argc, char** argv) {
             auto next = std::make_unique<Neutrino2Engine>();
             next->use_cuda_graphs = eng.use_cuda_graphs;
             next->int8_passes = eng.int8_passes;
+            next->int8_prefill_only = eng.int8_prefill_only;
+            next->cold_prompts = eng.cold_prompts;
             next->attach_session(eng.gpu, eng.W, ctx, kv, eng.prefill_chunk, eng.attached_budget() + checkpoint_bytes);
             warm(*next);
             extra.push_back(std::move(next));
@@ -598,6 +623,9 @@ int main(int argc, char** argv) {
         if (mode == "cli") {
             printf("\nInteractive Chat Ready! Commands: /clear, /think none|low|medium|high, /temp <f>, /stats, /quit\n\n");
             std::vector<ChatMessage> history;
+            // A generated suffix must be read again as part of the next prompt.
+            std::unique_ptr<PrefixCache> chat;
+            if (eng.mixed_precision() && checkpoints) chat = std::make_unique<PrefixCache>(eng, checkpoints);
             std::string line;
             while (true) {
                 printf("\x1b[36mYou>\x1b[0m ");
@@ -626,7 +654,7 @@ int main(int argc, char** argv) {
                 fflush(stdout);
                 std::string ans, reas;
                 double ttft = 0, tps = 0; int ntoks = 0;
-                stream_generate(eng, tok, ids, temp, top_p, top_k, cli_max_tokens, true, ans, reas, ttft, tps, ntoks);
+                stream_generate(eng, tok, ids, temp, top_p, top_k, cli_max_tokens, true, ans, reas, ttft, tps, ntoks, chat.get());
                 printf("\x1b[90m[%d tok · %.1f tok/s · TTFT %.0f ms · ctx %d/%d]\x1b[0m\n\n",
                        ntoks, tps, ttft, eng.pos, eng.max_seq);
                 history.push_back({ "assistant", ans, reas });

@@ -186,6 +186,15 @@ int main(int argc, char** argv) {
             return rows.empty() ? 0u : rows.back().index;
         };
         check(shared(a) == 5 && shared(b) == 2 && shared({}) == 2, "persisted rows require matching fingerprints");
+        auto& saved = *reopened.entries.at(0);
+        saved.transition = 3;
+        const StateStore::Prefix pure{ids, a}, before{ids, a, 1}, after{ids, a, 4};
+        check(pure.common(saved.prefix()) == 3 && saved.prefix().common(pure) == 3 &&
+              saved.prefix().common(before) == 1 && saved.prefix().common(after) == 3 &&
+              saved.prefix().common({ids, a, 3}) == 5, "identical IDs require the same compute history");
+        check(shared(a) == 3 && shared(b) == 2 && reopened.shared_rows(ids, a, 1).at(0).index == 1 &&
+              reopened.shared_rows(ids, a, 3).at(0).index == 5 && reopened.shared_rows(ids, a, 4).at(0).index == 3,
+              "disk row sharing stops at the first different picture or precision");
     }
 
     // 1. Round trip with odd section sizes and varied put() splits, plus reopen.
