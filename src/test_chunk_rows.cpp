@@ -49,11 +49,11 @@ static CUresult overwrite(CUdeviceptr p, size_t n) {
 static CUresult launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned, unsigned, unsigned, CUstream, void** args, void**) {
     const std::string& name = *reinterpret_cast<const std::string*>(fn);
     const auto ptr = [&](int i) { return *static_cast<CUdeviceptr*>(args[i]); };
+    const auto value = [&](int i) { return *static_cast<const int*>(args[i]); };
     const auto is = [&](const char* start) { return name.rfind(start, 0) == 0; };
     const Engine::ChunkBufs& C = eng->C;
     ++launches;
     if (name == "n2_gqa_verify_q8") {
-        const auto value = [&](int i) { return *static_cast<int*>(args[i]); };
         check(BLACKWELL && gx == 8 && gy == 16 && gz >= 2 && gz <= 8 && bx == 128, "Q8 verification grid");
         check(ptr(0) == C.q_ready && ptr(5) == C.k_stage && ptr(6) == C.v_stage &&
               ptr(7) == C.k_stage_sc && ptr(8) == C.v_stage_sc, "Q8 staged input rows");
@@ -126,6 +126,15 @@ static CUresult launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz, uns
 #ifdef N2_USE_PASCAL_REDUCER256
     } else if (name == "n2_kv_qkv_prep_prompt") {
         prep_offset256 = ptr(0) - C.q_raw;
+    } else if (name == "n2_gqa_batch_stage1" || name == "n2_gqa_batch_stage1_window") {
+        // Stage one indexes from the chunk start. Both reducers read from row zero
+        // of this batch, even when the first 16-query group starts before the chunk.
+        const int base = value(14), first = std::max(base, value(18));
+        const size_t rows = size_t(first - base);
+        check(rows * 3072 * sizeof(float) == prep_offset256, "attention batch start");
+        const size_t offset = rows * 24 * 16 * sizeof(float);
+        check(ptr(11) + offset * 128 == C.part_out && ptr(12) + offset == C.part_m && ptr(13) + offset == C.part_l,
+              "batch-local attention partials");
     } else if (name == "n2_gqa_reduce_h8q3_256") {
         ++reduced256;
         const int pass = int(convs.size() / 2) % Engine::NUM_PASSES;
@@ -138,6 +147,9 @@ static CUresult launch(CUfunction fn, unsigned gx, unsigned gy, unsigned gz, uns
         check(((ptr(0) | ptr(4) | ptr(5) | ptr(7)) & 15) == 0, "SM61 reduction vector alignment");
 #endif
     } else if (is("n2_gqa_reduce_h8q3")) {
+#ifdef N2_USE_PASCAL_REDUCER256
+        check(ptr(0) == C.part_out && ptr(1) == C.part_m && ptr(2) == C.part_l, "regular reducer partials");
+#endif
         const bool prompt = BLACKWELL && gy >= 32;
         check(prompt == (name == "n2_gqa_reduce_h8q3_prompt"), "wrong attention reduction for this batch");
         check(gx == (prompt ? 1u : 24u) && bx == (prompt ? 768u : 128u), "wrong attention reduction grid");
