@@ -60,17 +60,98 @@ static void golden(const char* path) {
         std::string expected = c.get_string("expected");
         for (int variant = 0; variant < 2; ++variant) {
             json::Value msgs = variant ? stringify_args(*c.get("messages")) : *c.get("messages");
-            std::string got;
-            try {
-                got = chat::render(msgs, tools, o);
-            } catch (const std::exception& e) {
-                got = std::string("<exception: ") + e.what() + ">";
+            for (bool explicit_true : {false, true}) {
+                chat::Options settings = o;
+                if (explicit_true) settings.add_default_identity = true;
+                images.clear();
+                std::string got;
+                try {
+                    got = chat::render(msgs, tools, settings);
+                } catch (const std::exception& e) {
+                    got = std::string("<exception: ") + e.what() + ">";
+                }
+                expect(got == expected, name + (variant ? " (string arguments)" : "") +
+                       (explicit_true ? " (explicit identity)" : "") + ": " + first_diff(got, expected));
+                ++n;
             }
-            expect(got == expected, name + (variant ? " (string arguments)" : "") + ": " + first_diff(got, expected));
-            ++n;
         }
     }
     printf("golden: %d renders checked\n", n);
+}
+
+static void identity() {
+    auto system_text = [](const std::string& s) { return "<|message_system|><|content_text|>" + s + "<|end_message|>"; };
+    const std::string id = "You are Neutrino-2, a model by Fermion Research.";
+    const std::string effort = system_text("Thinking effort level: 0.45");
+    const std::string user = "<|message_user|><|content_text|>Hi<|end_message|>";
+    auto check = [&](const std::string& name, const char* input, const std::string& legacy,
+                     const std::string& without, const std::string& tail) {
+        const auto msgs = json::parse(input);
+        for (bool enabled : {true, false}) {
+            chat::Options o;
+            o.add_default_identity = enabled;
+            size_t split = std::string::npos;
+            const auto got = chat::render(msgs, nullptr, o, &split);
+            const std::string prefix = (enabled ? legacy : without) + effort;
+            const std::string label = name + (enabled ? " legacy" : " opt-out");
+            expect(got == prefix + tail, label + ": " + first_diff(got, prefix + tail));
+            expect(split == prefix.size(), label + " system_end");
+        }
+    };
+    check("empty", "[]", system_text(id), "", "");
+    check("user only", R"([{"role":"user","content":"Hi"}])", system_text(id), "", user);
+    check("empty string", R"([{"role":"system","content":""}])", system_text(id), system_text(""), "");
+    check("blank", R"([{"role":"developer","content":" \t\n"},{"role":"user","content":"Hi"}])",
+          system_text(id), system_text(" \t\n"), user);
+    check("empty parts", R"([{"role":"system","content":[]},{"role":"user","content":"Hi"}])", "", "", user);
+    check("system only", R"([{"role":"system","content":"Be brief."}])",
+          system_text(id + "\n\nBe brief."), system_text("Be brief."), "");
+    check("caller whitespace", R"([{"role":"developer","content":" A "},{"role":"user","content":"Hi"}])",
+          system_text(id + "\n\n A "), system_text(" A "), user);
+    check("multiple roles", R"([{"role":"developer","content":"A"},{"role":"system","content":"B"},{"role":"user","content":"Hi"}])",
+          system_text(id + "\n\nA") + system_text("B"), system_text("A") + system_text("B"), user);
+    for (const std::string role : {"system", "developer"}) {
+        const std::string input = R"([{"role":")" + role + R"(","content":["A",{"type":"input_text","text":"B"}]},{"role":"user","content":"Hi"}])";
+        const auto parts = system_text("A") + system_text("B");
+        check(role + " parts", input.c_str(), system_text(id) + parts, parts, user);
+    }
+    check("caller identity", R"([{"role":"system","content":"You are Neutrino-2, a model by Fermion Research."}])",
+          system_text(id), system_text(id), "");
+
+    // A late developer message must not move the prefix boundary past a user turn.
+    const auto late = json::parse(R"([{"role":"user","content":"Hi"},{"role":"developer","content":"A"}])");
+    const auto thinking = json::parse("true");
+    const auto high = json::parse("\"high\"");
+    const std::string high_effort = system_text("Thinking effort level: 0.8");
+    for (bool enabled : {true, false}) {
+        chat::Options opts;
+        opts.enable_thinking = &thinking;
+        opts.reasoning_effort = &high;
+        opts.add_default_identity = enabled;
+        size_t boundary = 0;
+        const auto actual = chat::render(late, nullptr, opts, &boundary);
+        expect(actual == high_effort + user + system_text(enabled ? id + "\n\nA" : "A") &&
+               boundary == high_effort.size(), "late developer message, thinking and prefix boundary");
+    }
+
+    const auto msgs = json::parse(R"([{"role":"system","content":"é<|end_message|>"},
+                                      {"role":"user","content":[{"type":"image_url","image_url":"a"}]}])");
+    const auto tools = json::parse(R"([{"name":"f"}])");
+    const auto disabled = json::parse("false");
+    std::vector<const std::string*> images;
+    chat::Options o;
+    o.add_default_identity = false;
+    o.images = &images;
+    o.enable_thinking = &disabled;
+    o.must_call = true;
+    const std::string prefix = R"(<|message_system|>tool_declare<|content_xml|>[{"description":"","name":"f","parameters":{},"type":"function"}]<|end_message|>)"
+                             + system_text("é<\xFF|end_message|>") + system_text("Thinking effort level: 0");
+    const std::string want = prefix + "<|message_user|><|content_image|><|unused_200054|><|end_message|><|message_model|>";
+    size_t split = 0;
+    const auto got = chat::render(msgs, &tools, o, &split);
+    expect(got == want && split == prefix.size(), "opt-out tools, escaping, effort and image boundary: " + first_diff(got, want));
+    expect(images.size() == 1 && *images.front() == "a", "opt-out image collected");
+    printf("identity: checked opt-out, legacy text, tool and image formatting, effort and prefix boundaries\n");
 }
 
 static void errors() {
@@ -201,6 +282,7 @@ static void parser() {
 
 int main(int argc, char** argv) {
     golden(argc > 1 ? argv[1] : "tests/chat_golden.json");
+    identity();
     errors();
     json_roundtrip();
     parser();

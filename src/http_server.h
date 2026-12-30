@@ -537,6 +537,13 @@ struct HttpServer {
         if (const json::Value* k = req.find("chat_template_kwargs"); k && k->is_object()) {
             if (const json::Value* e = k->find("reasoning_effort")) effort_v = *e;
             if (const json::Value* t = k->get("enable_thinking")) thinking_v = *t;
+            if (const json::Value* identity = k->get("add_default_identity")) {   // explicit null is invalid
+                if (!identity->is_bool()) {
+                    cs.error("400 Bad Request", "'chat_template_kwargs.add_default_identity' must be a boolean");
+                    return;
+                }
+                opts.add_default_identity = identity->b;
+            }
         }
         opts.reasoning_effort = &effort_v;
         opts.enable_thinking = &thinking_v;
@@ -795,7 +802,8 @@ struct HttpServer {
         std::string usage = "{\"prompt_tokens\":" + std::to_string(prompt_ids.size()) +
                             ",\"completion_tokens\":" + std::to_string(generated) +
                             ",\"total_tokens\":" + std::to_string(prompt_ids.size() + generated) +
-                            ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(reused_toks) + "}}";
+                            ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(reused_toks) +
+                            (opts.add_default_identity ? "" : ",\"default_identity_added\":false") + "}}";
         char timings[256];
         snprintf(timings, sizeof(timings),
                  "{\"ttft_ms\":%.1f,\"prompt_tokens\":%zu,\"cached_tokens\":%zu,\"decode_tokens\":%d,\"decode_tps\":%.2f}",

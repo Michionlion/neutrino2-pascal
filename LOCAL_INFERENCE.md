@@ -136,6 +136,12 @@ Wait for `Server Ready!`. On a desktop, the chat page opens at `http://127.0.0.1
 
 From a second terminal, check the server with `curl http://127.0.0.1:8080/health`. In PowerShell, use `curl.exe`. The [API reference](README.md#openai-compatible-api) covers chat requests.
 
+### Omit the default identity
+
+To skip the automatic Neutrino-2 introduction for one chat completion, include `"chat_template_kwargs": {"add_default_identity": false}`. This keeps your system and developer text, tool declarations and thinking controls intact. It also works with no system message or an empty `messages` array. Omit the option or use `true` for the original behavior. Other values, including `null`, return HTTP 400.
+
+If the opt-out is required, accept the reply only when `usage.prompt_tokens_details.default_identity_added` is the JSON boolean `false`. Older servers can ignore the request option. For streaming, set `"stream_options": {"include_usage": true}` and check the final usage chunk before accepting the reply. Only successful opt-outs include the field.
+
 ### Stop safely
 
 Press Ctrl+C once in the server's terminal and wait for the command prompt to return. This cuts off any reply in progress.

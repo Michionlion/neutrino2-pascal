@@ -196,6 +196,7 @@ Pascal serves one request at a time. The native Blackwell and Polaris builds als
 | Feature | Notes |
 |---|---|
 | Messages | `system`, `developer`, `user`, `assistant`, `tool`. Content may be a string or an array of parts. |
+| Default identity | Set [`chat_template_kwargs.add_default_identity`](LOCAL_INFERENCE.md#omit-the-default-identity) to `false` to skip the automatic Neutrino-2 introduction for one request. Omission or `true` keeps the original template and usage fields. Non-booleans, including `null`, return 400. |
 | Images | With `--vision`, in `user` and `tool` messages, as `image_url` parts with a base64 data URL (PNG, JPEG, WebP, or the first frame of a GIF). The server does not fetch addresses. Without `--vision`, images return 400. |
 | Tool calling | `tools` use the model's native format. The model can only call tools that exist, and the arguments always follow the tool's JSON schema. `tool_choice` can be `auto`, `none`, `required` or a function. Replies carry `tool_calls` with JSON-string `arguments` and `finish_reason: "tool_calls"`, and stream as `delta.tool_calls`. `parallel_tool_calls: false` stops after the first call. |
 | History replay | Assistant `reasoning_content` and `tool_calls`, and `tool` results (matched by `tool_call_id` or `name`), render in the format the model generates. Replaying a conversation unchanged therefore reuses the whole cache. `usage.prompt_tokens_details.cached_tokens` reports how much was reused. |

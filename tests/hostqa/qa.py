@@ -144,6 +144,113 @@ def replies(d): return [os.path.join(p, f) for p, _, fs in os.walk(d) for f in f
 def disk(d): return sum(os.path.getsize(os.path.join(p, f)) for p, _, fs in os.walk(d) for f in fs)
 def resumed(log): return log.count("[cache] resuming at")
 
+def g_identity():
+    """Only a successful opt-out acknowledges the flag, including on a cache hit."""
+    if not __debug__:
+        raise RuntimeError("identity checks require assertions")
+    s = Server("--slots", 1, "--cache-dir", tmpdir())
+    base = msg("Hi", system="Be brief.", max_tokens=32)
+    field = "default_identity_added"
+    on = {"chat_template_kwargs": {"enable_thinking": True, "add_default_identity": True}}
+    off = {"chat_template_kwargs": {"enable_thinking": True, "add_default_identity": False}}
+
+    def probe(body, opted_out, pending=None):
+        wire = drain(pending if pending is not None else open_req(s.port, body))
+        r = parse(wire)
+        assert r["status"] == "HTTP/1.1 200 OK" and r["done"] and not r["err"], r
+        payload = wire.partition(b"\r\n\r\n")[2]
+        if body.get("stream"):
+            events = [json.loads(line[6:]) for line in payload.splitlines() if line.startswith(b"data: {")]
+            assert events[-1]["choices"] == [] and not any("usage" in e for e in events[:-1])
+            usage = events[-1]["usage"]
+        else:
+            usage = json.loads(payload)["usage"]
+        details = usage["prompt_tokens_details"]
+        assert set(usage) == {"prompt_tokens", "completion_tokens", "total_tokens", "prompt_tokens_details"}
+        assert details["cached_tokens"] == r["cached"]
+        assert wire.count(field.encode()) == int(opted_out)
+        if opted_out:
+            assert set(details) == {"cached_tokens", field} and details[field] is False, details
+        else:
+            assert set(details) == {"cached_tokens"}, details
+        return key(r), usage["prompt_tokens"], r["cached"]
+
+    try:
+        for stream in (False, True):
+            b = dict(base, stream=stream, stream_options={"include_usage": True})
+            legacy = probe(b, False)
+            enabled = probe({**b, **on}, False)
+            disabled = probe({**b, **off}, True)
+            repeat = probe({**b, **off}, True)
+            if not stream:  # first opt-out shares only the system role and text markers
+                assert disabled[2] <= 2
+            # The synthetic tokenizer uses one token per ordinary byte.
+            check(legacy[:2] == enabled[:2] and enabled[2] == enabled[1] - 1 and
+                  legacy[1] - disabled[1] == len("You are Neutrino-2, a model by Fermion Research.\n\n") and
+                  disabled[:2] == repeat[:2] and repeat[2] == repeat[1] - 1,
+                  f"identity prompt length, usage and cache hits (stream={stream})")
+            for value in (None, 0, 1, 0.5, "false", "true", "", [], {}):
+                request = dict(b, chat_template_kwargs={"add_default_identity": value})
+                head, data = raw(s.port, "POST", "/v1/chat/completions", request)
+                assert head.startswith(b"HTTP/1.1 400 ") and b"application/json" in head, (value, head)
+                error = json.loads(data)["error"]
+                assert error["type"] == "invalid_request_error" and "chat_template_kwargs.add_default_identity" in error["message"]
+                assert field.encode() not in data and b'"usage"' not in data
+            check(True, f"non-boolean identity values, including null, rejected before streaming (stream={stream})")
+        # Caller-supplied identity can make the rendered tokens identical in both modes.
+        same = msg("Hi", system="Neutrino", max_tokens=24)
+        a = probe({**same, **off}, True)
+        b = probe(same, False)
+        check(a[:2] == b[:2] and b[2] == b[1] - 1,
+              "acknowledgment follows the current request even for identical prompts")
+        wire = drain(open_req(s.port, dict(base, stream=True, **off)))
+        check(parse(wire)["done"] and b'"usage"' not in wire and field.encode() not in wire,
+              "no usage or acknowledgment on streams without include_usage")
+        for stream in (False, True):
+            bad = msg("@throw=1;", system="", stream=stream, stream_options={"include_usage": True}, **off)
+            wire = drain(open_req(s.port, bad))
+            check(parse(wire)["err"] and field.encode() not in wire and b'"usage"' not in wire,
+                  f"failed opt-out has no acknowledgment (stream={stream})")
+    finally:
+        s.close()
+
+    # Two active slots plus queued callers. The stub's generated text depends on
+    # every rendered token, so a stale prefix changes more than the token count.
+    common = msg("reply @slow=3000; @len=20;", system="Be brief.", max_tokens=48)
+    s = Server("--slots", 1, "--checkpoints", 0)
+    try:
+        expected = [probe({**common, **mode}, mode is off)[:2] for mode in (on, off)]
+        assert expected[0][0] != expected[1][0]
+    finally:
+        s.close()
+    s = Server("--slots", 2, "--cache-dir", tmpdir())
+    try:
+        pending = []
+        for i, mode in enumerate((on, off, {}, off, on, {}, off, on)):
+            b = dict(common, **mode, stream=bool((i // 2) % 2), stream_options={"include_usage": True})
+            pending.append((b, mode is off, open_req(s.port, b)))
+        assert s.wait(busy=2, timeout=5)
+        for body, disabled, connection in pending:
+            assert probe(body, disabled, connection)[:2] == expected[int(disabled)]
+        check(s.wait(0, 0), "concurrent mixed identity requests match isolated text, usage and prompt lengths")
+    finally:
+        s.close()
+
+    # A saved, interrupted opt-out must survive a legacy call without being
+    # consumed by it, and can still be resumed by an identical opt-out.
+    directory = tmpdir()
+    paused = msg("more @slow=6000; @len=140;", system="Be brief.", max_tokens=128)
+    rc, _, _, _ = interrupt(1, directory, [{**paused, **off}], nap=.2)
+    assert rc == 0 and len(replies(directory)) == 1
+    s = Server("--slots", 1, "--cache-dir", directory)
+    try:
+        probe(paused, False)
+        assert not resumed(s.text()) and len(replies(directory)) == 1
+        probe({**paused, **off}, True)
+        check(resumed(s.text()) == 1 and not replies(directory), "saved replies respect the rendered identity")
+    finally:
+        s.close()
+
 def overlap(label, *args, rounds=2, n=48):
     """n overlapping requests of every kind must equal their isolated replies."""
     rnd = random.Random(5); bodies = mixed(n, rnd); tmp = tmpdir()

@@ -25,6 +25,7 @@ struct Options {
     bool add_generation_prompt = true;
     bool must_call = false;         // the reply starts with a tool call, or with thinking
     std::vector<const std::string*>* images = nullptr;      // collects the pictures' URLs, one for each IMAGE_TOKEN in the prompt
+    bool add_default_identity = true;
 };
 
 // Text from a message or tool must not act as control tokens: a web page read through a tool could otherwise end its
@@ -174,11 +175,16 @@ static inline std::string render(const json::Value& messages, const json::Value*
     std::string out;
     if (tools && tools->is_array() && !tools->arr.empty()) out += render_tools(*tools);
 
-    bool has_sys = false;
-    for (const auto& m : messages.arr) if (is_system(m.get_string("role"))) has_sys = true;
-    if (!has_sys) out += std::string("<|message_system|><|content_text|>") + DEFAULT_IDENTITY + "<|end_message|>";
+    // With no system/developer message the identity stands alone. Otherwise the
+    // first such message with renderable content handles it, if requested.
+    bool identity_pending = false;
+    if (o.add_default_identity) {
+        for (const auto& m : messages.arr)
+            if (is_system(m.get_string("role"))) { identity_pending = true; break; }
+        if (!identity_pending) out += std::string("<|message_system|><|content_text|>") + DEFAULT_IDENTITY + "<|end_message|>";
+    }
 
-    bool effort_emitted = false, sys_id_done = false;
+    bool effort_emitted = false;
     for (const auto& m : messages.arr) {
         const json::Value* role_v = m.get("role");
         std::string role = (role_v && role_v->is_string()) ? role_v->str : "";
@@ -222,8 +228,8 @@ static inline std::string render(const json::Value& messages, const json::Value*
         const json::Value* content = m.get("content");
         if (content && content->is_string() &&
             (!content->str.empty() || !(role == "assistant" && (has_tool_calls || has_reasoning)))) {
-            if (is_system(role) && !sys_id_done) {
-                sys_id_done = true;
+            if (identity_pending && is_system(role)) {
+                identity_pending = false;
                 std::string c_trim = trim(content->str);
                 if (c_trim.empty())
                     out += rtok + "<|content_text|>" + DEFAULT_IDENTITY + "<|end_message|>";
@@ -235,8 +241,8 @@ static inline std::string render(const json::Value& messages, const json::Value*
                 out += rtok + "<|content_text|>" + literal(content->str) + "<|end_message|>";
             }
         } else if (content && content->is_array() && !content->arr.empty()) {
-            if (is_system(role) && !sys_id_done) {
-                sys_id_done = true;
+            if (identity_pending && is_system(role)) {
+                identity_pending = false;
                 std::string joined;
                 for (const auto& part : content->arr) {
                     if (part.is_string()) joined += part.str;
