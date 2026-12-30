@@ -18,6 +18,12 @@ Use one slot (the default) to minimize latency for one user. Try four on a 16 Gi
 
 `GET /health` reports `slots`, `busy_slots`, `queued_requests`, `max_seq` and the model's explicit `vram_used_mib`. The driver, desktop and graphs consume additional memory. Ctrl+C stops admission and drains the multi-slot server. A client that disconnects gives up its place or stops its own generation. With disk caching, retry an interrupted request with unchanged parameters to resume it. Among idle slots, a saved reply matching the prompt, seed and generation options takes priority over an ordinary prefix. If its slot is busy, the request can run from scratch in another free slot.
 
+## Cross-slot prompt reuse
+
+On Linux with `--cache-dir`, a request that lands in another slot can still reuse a saved prompt. If a compatible disk checkpoint from another active slot would save at least 1,024 additional tokens over the best local prefix, the receiving slot can try to load it once. It checks the prompt and image prefix, verifies the data as it reads and uses its own GPU buffers. The original slot can continue working or evict the file. If the read fails, the request falls back to local state or reads the prompt again. An exact continuation stays local when backing it up would evict a checkpoint.
+
+Only the original slot can resume an unfinished reply. Windows keeps disk reuse local to each slot.
+
 ## Sizing and reuse
 
 - `--ctx` is per slot. Blackwell defaults to 131,072 tokens for one or two, 65,536 for three or four and 32,768 for five through eight. The prefill chunk defaults to 1,024. Explicitly choose a smaller context for larger caches, drafting or a shared GPU.
@@ -49,6 +55,15 @@ On Linux, use the production server with the stand-in engine below. This exercis
 tests/hostqa/build.sh plain asan
 python3 tests/hostqa/qa.py --bin srv_plain --jobs 2
 python3 tests/hostqa/qa.py --bin srv_asan --jobs 2
+```
+
+To run just the cross-slot checks after the build, use `python3 tests/hostqa/qa.py --bin srv_plain borrow fallback peer_retry duplicate claimed`. They cover queued requests, changed images, cancellation, damaged or missing checkpoints, duplicate prefixes and saved reply ownership.
+
+After building the Polaris server, compare the full set of logits against a cold run on the same GPU. This test uses two Q8 slots with 48 INT8 passes. It writes checkpoints to a fresh, empty directory and refuses to use an existing cache with files in it.
+
+```sh
+python3 tools/build.py --target polaris --cpp-only --src src/test_peer_logits.cpp --out build/polaris/peer_logits
+test_dir=$(mktemp -d) && build/polaris/peer_logits "$WEIGHTS" "$test_dir"
 ```
 
 For hardware validation, see [concurrent HTTP requests](slots_api.md) and [two slots with the V4 drafter](draft_slots.md).

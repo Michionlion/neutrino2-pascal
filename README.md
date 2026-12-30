@@ -191,6 +191,8 @@ build/polaris/test_parity --weights build/polaris/models/neutrino-2-mac.weights 
 
 Pascal serves one request at a time. The native Blackwell and Polaris builds also default to one slot. To serve multiple clients, use [`--slots 2` through `--slots 8`](tests/slots.md). Slots share model and drafter weights. Each has its own context, checkpoint budget and random state. All active contexts must fit in VRAM with at least 2 GiB left free. Use [the HTTP check](tests/slots_api.md) to test overlap and cancellation.
 
+On Linux, slots using `--cache-dir` can reuse a [saved prefix from another slot](tests/slots.md#cross-slot-prompt-reuse) when that saves at least 1,024 additional prompt tokens. Each slot keeps its own live state and resumes only its own interrupted replies.
+
 `POST /v1/chat/completions` follows the OpenAI Chat Completions format, streaming or not.
 
 | Feature | Notes |

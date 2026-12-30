@@ -74,6 +74,21 @@ struct StateStore {
     EntryPtr in_use;                              // about to be loaded: never deleted to make room
     std::function<uint64_t(uint64_t)> reserve;    // set by CacheTotal: asks for so many bytes in all, returns how many we may have
 
+    // Set once at startup. A peer can use the immutable prefix, path and
+    // section descriptors, never the owner's live list or LRU metadata.
+    std::vector<const StateStore*> peers;
+    void publish() {
+        if (peers.empty()) return;
+        std::vector<EntryPtr> next;
+        for (const auto& e : entries) if (!e->unfinished()) next.push_back(e);
+        std::lock_guard lock(snapshot_mu_);
+        published_.swap(next);
+    }
+    std::vector<EntryPtr> snapshot() const {
+        std::lock_guard lock(snapshot_mu_);
+        return published_;
+    }
+
     StateStore(const std::string& dir, uint64_t fingerprint, uint64_t max_bytes,
                std::function<bool(const Entry&)> prefer = {})
         : favoured(std::move(prefer)), dir_(dir), fp_(fingerprint), max_bytes_(max_bytes) {
@@ -308,7 +323,8 @@ public:
         return e;
     }
 
-    bool load(const Entry& e, const Section& s, uint8_t* buf, size_t buf_bytes, const std::function<void(size_t n)>& got) {
+    bool load(const Entry& e, const Section& s, uint8_t* buf, size_t buf_bytes, const std::function<void(size_t n)>& got,
+              bool borrowed = false) const {
         const bool row = s.kind == ROWS;
         if (!buf || !buf_bytes || (!row && (s.offset > e.bytes || s.bytes > e.bytes - s.offset))) return false;
         File f;
@@ -323,7 +339,7 @@ public:
             rem -= want;
         }
         if (h.finish() == s.hash) return true;
-        if (row) {     // no future state should inherit this block
+        if (row && !borrowed) {     // only the owner can discard a damaged block
             f.close();
             std::error_code ec; std::filesystem::remove(row_path(s.offset), ec);
         }
@@ -605,6 +621,8 @@ private:
     }
 
     friend struct CacheTotal;
+    mutable std::mutex snapshot_mu_;
+    std::vector<EntryPtr> published_;
     std::string dir_;
     uint64_t fp_, max_bytes_;
     bool told_ = false;                           // that a state had no room
@@ -634,6 +652,10 @@ struct CacheTotal {
             if (const auto d = slot_dir(root, i); fs::is_directory(fs::symlink_status(d, ec)))      // never follow a link
                 old_.push_back(std::make_unique<StateStore>(d, *stores[0]));
         for (auto* s : stores) {
+#ifndef _WIN32  // Windows stdio readers may prevent the owner from replacing or evicting a file.
+            for (auto* other : stores) if (other != s && other->fp_ == s->fp_) s->peers.push_back(other);
+            s->publish();
+#endif
             claimed_.push_back(s->total_bytes());
             s->reserve = [this, i = claimed_.size() - 1](uint64_t want) { return reserve(i, want); };
         }

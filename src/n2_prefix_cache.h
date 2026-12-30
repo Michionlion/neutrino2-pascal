@@ -131,7 +131,8 @@ struct PrefixCache {
             e->reply_key = saved_key;
             if (saved_key != key) continue;
             // Claim before loading so a crash in the GPU or parser cannot keep replaying this reply.
-            if (!store->consume(e) || !load_file(e, e->tokens.size())) continue;
+            if (!store->consume(e) || !load_file(e, e->tokens.size(), current().common(e->prefix()))) continue;
+            store->publish();             // the claimed file is now an ordinary prefix
             live_labels = std::move(labels);
             prompt_end = prompt.size();
             if (reused) *reused = prompt_end;
@@ -172,7 +173,7 @@ struct PrefixCache {
                 c.pos = pos; c.shared = true; c.age = ++clock; c.work = work;
                 return;
             }
-            if (pos == last) return keep(pos, false);
+            if (pos == last) { keep(pos, false); return; }
             const bool more = pos < std::max(system_end, fork) && !points.empty();     // one file for both
             if (more || !store || pos < min_save || !save(SHARED)) keep(pos, true);
         }, {} };
@@ -203,18 +204,26 @@ struct PrefixCache {
         if (!store) return;
         if (shutdown) {
             if (work > 0 && !dec.replay) save_reply(dec, cur);
-        } else store->retire(unfinished);
+        } else if (unfinished) {
+            store->retire(unfinished);
+            store->publish();
+        }
         unfinished.reset();
     }
 
     // Write the live conversation to a file if reading it again would take a while. covered: tokens that will not be lost.
-    void save_live(size_t covered = 0) {
+    void save_live(size_t covered = 0, bool for_peer = false) {
         if (store) store->retry();      // at shutdown there may be nothing to save
         const auto& live = eng.kv_tokens;
         const size_t end = std::min(prompt_end, live.size());
         if (!store || end < covered + min_save) return;
+        // Borrowing skips the shared fork we would otherwise capture while
+        // reading. A mid-reply save or a cancelled follow-up can be too
+        // late to restore the last completed prompt that CHAT would keep.
+        const auto* retry = for_peer ? latest_point(false) : nullptr;
+        const size_t limit = retry ? retry->pos : live.size();
         for (const auto& e : store->entries)
-            if (const size_t at = best_state(*e, e->prefix().common(current())); at + min_save > end) return;
+            if (best_state(*e, std::min(limit, e->prefix().common(current()))) + min_save > end) return;
         save(CHAT);
     }
 
@@ -249,7 +258,7 @@ private:
     Spans draft_input() const { return { { eng.draft.fin, nullptr, Neutrino2Engine::HIDDEN * sizeof(float) } }; }
     static size_t row_bytes(const PassKvState& kv) { return kv.mode == KV_FP16 ? 2048 : kv.mode == KV_Q8 ? 1024 : 512; }
     // K/V of the global passes for positions [a, b).
-    Spans rows(size_t a, size_t b, size_t skip = 0) const {
+    Spans rows(size_t a, size_t b, size_t skip = 0, size_t leading = 0) const {
         Spans s;
         for (int p = 0; p < Neutrino2Engine::NUM_PASSES; ++p) {
             const auto& kv = eng.passes[p];
@@ -258,6 +267,7 @@ private:
             const size_t split = std::clamp((size_t)kv.cap, a, b);
             for (int i = 0; i < (kv.mode == KV_FP16 ? 2 : 4); ++i) {
                 const size_t w = i < 2 ? row_bytes(kv) : 32;
+                if (leading) s.push_back({ 0, nullptr, leading * w }); // verify the whole block, keep the local prefix
                 if (a < split) s.push_back({ base[i] + a * w, nullptr, (split - a) * w });
                 if (split < b) s.push_back({ 0, eng.tail.at(p / 6, i, (int)split), (b - split) * w });
                 if (skip) s.push_back({ 0, nullptr, skip * w });     // the unused end of a shared block
@@ -287,17 +297,21 @@ private:
     }
 
     // Checkpoint in memory at the current position.
-    void keep(size_t pos, bool shared) {
-        if (points.empty() || pos == 0) return;
+    const Checkpoint* keep(size_t pos, bool shared, bool temporary = false) {
+        if (points.empty() || pos == 0) return nullptr;
         Checkpoint* to = nullptr;
         for (auto& c : points) if (c.pos == pos) to = &c;
         // restore() invalidates everything beyond the reusable prefix. An
         // existing point here is the one just restored, including its rings.
         if (to) {
+            if (temporary) return to;
             to->shared = shared; to->age = ++clock; to->work = work;
-            return;
+            return to;
         }
         for (auto& c : points) if (!to && c.pos == 0) to = &c;
+        // Cancellation can leave us without a new retry point. A speculative
+        // backup may use a spare buffer, never evict a working checkpoint.
+        if (!to && temporary) return nullptr;
         if (!to) {      // of several shared ones, the longest is the least common; otherwise the oldest prompt goes
             Checkpoint *deep = nullptr, *old = nullptr; int n_shared = 0;
             for (auto& c : points) {
@@ -313,7 +327,10 @@ private:
             for (const auto& s : state(eng)) { read(s, 0, p, s.n); p += s.n; }
             sync();
         }
-        to->pos = pos; to->shared = shared; to->age = ++clock; to->work = work;
+        // A live backup is read only by restore() below. Leave its slot
+        // free for the new prompt so the previous retry point survives.
+        to->pos = temporary ? 0 : pos; to->shared = shared; to->age = ++clock; to->work = work;
+        return to;
     }
 
     bool read_reply(const StateStore::Entry& e, const StateStore::Section& meta,
@@ -328,6 +345,13 @@ private:
         std::ostringstream out;
         out << reply_key << ' ' << (dec.pending() ? dec.ahead.back() : cur) << ' ' << dec.rng;
         save(REPLY, out.str());
+    }
+
+    Checkpoint* latest_point(bool shared) {
+        Checkpoint* last = nullptr;
+        for (auto& c : points)
+            if (c.pos && c.pos < eng.kv_tokens.size() && c.shared == shared && (!last || c.pos > last->pos)) last = &c;
+        return last;
     }
 
     // Periodic saves need only the current state. A chat being put away also keeps the last prompt checkpoint.
@@ -361,9 +385,7 @@ private:
                 if (e != store->in_use && e->find(READING, 0) && e->prefix().common(current()) == e->tokens.size()) { replace = e; break; }
             if (kind != CHAT) add(kind, 0, {});
         }
-        Checkpoint* last = nullptr;
-        if (kind == SHARED || kind == CHAT) for (auto& c : points)
-            if (c.pos && c.pos < pos && c.shared == (kind == SHARED) && (!last || c.pos > last->pos)) last = &c;
+        auto* last = kind == SHARED || kind == CHAT ? latest_point(kind == SHARED) : nullptr;
         if (last) add(STATE, last->pos, { { last->device, last->device ? nullptr : last->data.data(), point_bytes } });
         add(STATE, pos, state(eng));
         if (eng.draft_on) add(DRAFT, 0, draft_input());
@@ -383,7 +405,7 @@ private:
             }
             if (used) flush();
         }, replace, kind == REPLY);
-        if (!now) return false;
+        if (!now) { store->publish(); return false; }
         if (last) last->work = 0;
         if (kind == REPLY) {
             now->reply_key = reply_key;
@@ -396,57 +418,70 @@ private:
                 (kind == READING && common == e->tokens.size()) ||
                 (kind == REPLY && e->find(REPLY, (uint32_t)prompt_end) && common >= prompt_end)) store->remove(e);
         }
+        store->publish();
         fprintf(stderr, "[cache] saved %zu tokens%s (%zu rows reused, %llu bytes written, %.2f s)\n", pos,
                 kind == SHARED ? " shared" : kind == REPLY ? " mid-reply" : "", shared, (unsigned long long)(now->bytes + added), since(t0));
         return true;
     }
     static double since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); }
 
-    bool load(const StateStore::Entry& e, const StateStore::Section* sec, const Spans& to) {
+    bool load(const StateStore::Entry& e, const StateStore::Section* sec, const Spans& to, const StateStore* peer) {
         if (!sec || sec->bytes != bytes(to)) return false;
         size_t i = 0, at = 0;
-        const bool ok = store->load(e, *sec, buf.data(), buf.size(), [&](size_t n) {
+        const auto& source = peer ? *peer : *store;
+        return source.load(e, *sec, buf.data(), buf.size(), [&](size_t n) {
             for (size_t used = 0; used < n;) {
                 const size_t k = std::min(n - used, to[i].n - at);
                 write(to[i], at, buf.data() + used, k); used += k; at += k;
                 if (at == to[i].n) { ++i; at = 0; }
             }
             sync();         // the buffer is filled again next
-        });
-        return ok;
+        }, peer != nullptr);
     }
 
-    bool load_file(const StateStore::EntryPtr& file, size_t to) {
-        const size_t kept = std::min(current().common(file->prefix()), to);
-        store->touch(file);
-        store->in_use = file;
+    // The matching K/V rows survive even if a preceding peer read reset the rings.
+    bool load_file(const StateStore::EntryPtr& file, size_t to, size_t matched,
+                   const StateStore* peer = nullptr, size_t fallback = 0) {
+        const size_t kept = std::min(matched, to);
+        if (!peer) {
+            store->touch(file);
+            store->in_use = file;
+        }
         struct Clear { StateStore& s; ~Clear() { s.in_use.reset(); } } clear{ *store };
-        save_live(kept);
+        // Matching global rows need not have a rewind point at their end.
+        // Before borrowing, save the old chat just as a local rewind would.
+        save_live(peer ? fallback : kept, peer != nullptr);
         const auto t0 = std::chrono::steady_clock::now();
         eng.tail.sync(); sync();
         for (auto& c : points) if (c.pos > kept) c.pos = 0;
         eng.kv_tokens.clear();
-        bool ok = load(*file, file->find(STATE, (uint32_t)to), state(eng));
-        if (ok && eng.draft_on) ok = load(*file, file->find(DRAFT, 0), draft_input());
+        bool ok = load(*file, file->find(STATE, (uint32_t)to), state(eng), peer);
+        if (ok && eng.draft_on) ok = load(*file, file->find(DRAFT, 0), draft_input(), peer);
         const size_t stride = bytes(rows(0, 1));
         size_t a = 0;
         for (const auto& s : file->sections) if (s.kind == StateStore::ROWS && ok && a < to) {
             const size_t b = std::min<size_t>(s.index, to);
             const size_t count = s.bytes / stride;
             if (b <= a || count < b - a || count > BLOCK || s.bytes % stride) { ok = false; break; }
-            if (b > kept) ok = load(*file, &s, rows(a, b, count - (b - a)));
+            if (b > kept) {
+                const size_t start = peer ? std::max(a, kept) : a;
+                ok = load(*file, &s, rows(start, b, count - (b - a), start - a), peer);
+            }
             a = b;
         }
         if (!ok || a != to) {
-            fprintf(stderr, "[cache] dropped a file that cannot be read: %s\n", file->path.c_str());
-            store->in_use.reset();
-            store->remove(file);
+            if (!peer) {
+                fprintf(stderr, "[cache] dropped a file that cannot be read: %s\n", file->path.c_str());
+                store->in_use.reset();
+                store->remove(file);
+                store->publish();
+            } else fprintf(stderr, "[cache] peer checkpoint unavailable, retrying locally\n");
             eng.reset_cache();
             return false;
         }
         eng.resume({ file->tokens.begin(), file->tokens.begin() + (ptrdiff_t)to });
         work = 0;
-        fprintf(stderr, "[cache] %zu tokens loaded from disk (%.1f s)\n", to, since(t0));
+        fprintf(stderr, "[cache] %zu tokens loaded from disk%s (%.1f s)\n", to, peer ? " from another slot" : "", since(t0));
         return true;
     }
 
@@ -476,14 +511,41 @@ private:
     // Returns how much of the prompt has been seen before, state or not.
     size_t restore(StateStore::Prefix incoming) {
         const auto& prompt = incoming.tokens;
+        bool tried_peer = false;
         for (;;) {
-            const auto& live = eng.kv_tokens;
-            for (auto& c : points) if (c.pos > live.size()) c.pos = 0;      // from before an error
-            const auto [match, common, best, file_at, point, file, retry] = lookup(incoming);
-            if (!file && !point && best == live.size()) return common;      // the prompt goes on where the cache ends
+            // A failed disk read clears the engine's token vector. Keep the
+            // original length for the fallback decision and its diagnostics.
+            const size_t live = eng.kv_tokens.size();
+            for (auto& c : points) if (c.pos > live) c.pos = 0;      // from before an error
+            auto [match, common, best, file_at, point, file, retry] = lookup(incoming);
+            // A queued chat may get the other slot a moment before its own
+            // becomes free. Borrow a saved prefix without delaying admission.
+            // The owner can evict it at any time, so try just once.
+            const size_t need = std::max(best, file_at) + min_save;
+            if (!tried_peer && store && !store->peers.empty() && prompt.size() > need) {
+                const StateStore* source = nullptr;
+                StateStore::EntryPtr other;
+                size_t at = 0;
+                for (auto* peer : store->peers) for (const auto& e : peer->snapshot()) {
+                    if (e->tokens.size() < need || e->tokens.size() > (size_t)eng.max_seq) continue;
+                    const auto n = best_state(*e, std::min(e->prefix().common(incoming), prompt.size() - 1));
+                    if (n >= need && n > at) { source = peer; other = e; at = n; }
+                }
+                // An exact continuation may only exist in the live rings.
+                if (other && best && !file && !point) point = keep(best, false, true);
+                if (other && (file || point || !best)) {
+                    tried_peer = true;
+                    store->in_use = file;     // save_live must not evict our fallback
+                    if (load_file(other, at, match, source, best)) return std::max(common, at);
+                    // On failure the rings have been reset, but the rows up
+                    // to the selected local point are still intact. Restore
+                    // that point or file below before consulting live again.
+                }
+            }
+            if (!file && !point && best == live) return common;      // the prompt goes on where the cache ends
 
             if (file) {
-                if (!load_file(file, file_at)) continue;
+                if (!load_file(file, file_at, match)) continue;
                 return common;
             }
             const size_t to = best;
@@ -498,12 +560,12 @@ private:
                     for (const auto& s : state(eng)) { write(s, 0, p, s.n); p += s.n; }
                     sync();
                 }
-                fprintf(stderr, "[cache] back to token %zu of %zu; the prompt has %zu\n", to, live.size(), prompt.size());
+                fprintf(stderr, "[cache] back to token %zu of %zu; the prompt has %zu\n", to, live, prompt.size());
             } else {
                 work = 0;
                 for (auto& c : points) c.pos = 0;
                 if (match) fprintf(stderr, "[cache] the prompt leaves the live conversation at token %zu of %zu and there is no checkpoint before it: reading all %zu tokens\n",
-                                   match, live.size(), prompt.size());
+                                   match, live, prompt.size());
                 // prefill() resets the device state for an empty history.
                 // Discard the prefix here so it cannot be reused by ID alone.
                 eng.kv_tokens.clear();
