@@ -524,6 +524,9 @@ struct HttpServer {
         if (!(rep_penalty >= 1 && rep_penalty <= 2)) { cs.error("400 Bad Request", "'repetition_penalty' must be between 1 and 2"); return; }
         const double max_tok_d = req.get_number("max_completion_tokens", req.get_number("max_tokens", defaults.max_tokens));    // < 0: no limit
         if (max_tok_d >= 0 && max_tok_d < 1) { cs.error("400 Bad Request", "'max_tokens' must be at least 1"); return; }
+        int reasoning_budget;
+        try { reasoning_budget = ReplyRules::reasoning_budget(req); }
+        catch (const std::invalid_argument& e) { cs.error("400 Bad Request", e.what()); return; }
         bool parallel_tool_calls = req.get_bool("parallel_tool_calls", true);
 
         // Reasoning effort: chat_template_kwargs > reasoning_effort > reasoning {enabled, effort}.
@@ -545,8 +548,9 @@ struct HttpServer {
                 opts.add_default_identity = identity->b;
             }
         }
+        const auto off = json::Value::make_bool(false);
         opts.reasoning_effort = &effort_v;
-        opts.enable_thinking = &thinking_v;
+        opts.enable_thinking = reasoning_budget == 0 ? &off : &thinking_v;
 
         const json::Value* tools = req.find("tools");
         if (tools && !tools->is_array()) { cs.error("400 Bad Request", "'tools' must be an array"); return; }
@@ -595,27 +599,53 @@ struct HttpServer {
                 for (const auto& x : st->arr) if (x.is_string() && !x.str.empty()) stops.push_back(x.str);
         }
 
-        std::string prompt_str;
-        size_t system_end = 0;
         std::vector<const std::string*> image_urls;
         if (eng.picture_tokens) opts.images = &image_urls;
-        try {
-            prompt_str = chat::render(*messages, tools, opts, &system_end);
-        } catch (const chat::TemplateError& e) {
-            cs.error("400 Bad Request", e.what());
-            return;
-        }
-        auto prompt_ids = tok.encode(prompt_str.substr(0, system_end));     // ends with a special token, so the halves do not interact
-        const size_t system_ids = prompt_ids.size();
         image::Album album;
-        try {
+        std::vector<std::pair<uint32_t, int>> pictures;    // same image occurrences in either rendering
+        auto encode_prompt = [&](const chat::Options& options, size_t& system_ids) {
+            image_urls.clear();
+            size_t system_end = 0;
+            const auto prompt_str = chat::render(*messages, tools, options, &system_end);
+            auto ids = tok.encode(prompt_str.substr(0, system_end));     // ends with a special token, so the halves do not interact
+            system_ids = ids.size();
             if (image_urls.size() > MAX_PICTURES) throw image::Error("more than " + std::to_string(MAX_PICTURES) + " images");
             size_t next_image = 0;
             for (uint32_t id : tok.encode(prompt_str.substr(system_end))) {
-                if (id != Neutrino2Tokenizer::IMAGE_ID) { prompt_ids.push_back(id); continue; }
-                const image::Picture& p = add_picture(album, *image_urls.at(next_image++));
-                for (int i = 0; i < p.tokens(); ++i) prompt_ids.push_back(p.first_id + (uint32_t)i);
+                if (id != Neutrino2Tokenizer::IMAGE_ID) { ids.push_back(id); continue; }
+                if (next_image == pictures.size()) {
+                    const auto& p = add_picture(album, *image_urls.at(next_image));
+                    pictures.emplace_back(p.first_id, p.tokens());
+                }
+                const auto [first, count] = pictures[next_image++];
+                for (int i = 0; i < count; ++i) ids.push_back(first + (uint32_t)i);
             }
+            return ids;
+        };
+        auto limit = [&](size_t prompt) {
+            const int room = eng.max_seq - (int)prompt;
+            return max_tok_d > 0 ? (int)std::min<double>(max_tok_d, room) : room;
+        };
+        size_t system_ids;
+        std::vector<uint32_t> prompt_ids;
+        try {
+            prompt_ids = encode_prompt(opts, system_ids);
+            // Only the tokenized prompt tells us how much context is left. If a thinking
+            // header and one payload token won't fit, put the answer header in the prompt.
+            if (reasoning_budget > 0 && !chat::suppress_thinking(opts) && ReplyRules::before_close(limit(prompt_ids.size())) < 3) {
+                auto alt = opts;
+                alt.enable_thinking = &off;
+                size_t alt_system;
+                auto ids = encode_prompt(alt, alt_system);
+                if (ids.size() < (size_t)eng.max_seq) {
+                    prompt_ids = std::move(ids);
+                    system_ids = alt_system;
+                    opts = alt;
+                }
+            }
+        } catch (const chat::TemplateError& e) {
+            cs.error("400 Bad Request", e.what());
+            return;
         } catch (const image::Error& e) {
             cs.error("400 Bad Request", e.what());
             return;
@@ -628,8 +658,7 @@ struct HttpServer {
                        "invalid_request_error", "context_length_exceeded");
             return;
         }
-        int room = eng.max_seq - (int)prompt_ids.size();
-        int max_tokens = (max_tok_d > 0) ? (int)std::min<double>(max_tok_d, room) : room;
+        const int max_tokens = limit(prompt_ids.size());
 
         const json::Value* sd = req.find("seed");
         const bool seeded = sd && sd->is_number();
@@ -710,7 +739,12 @@ struct HttpServer {
         ToolCallParser parser;
         if (prompt_ids.back() == Neutrino2Tokenizer::MESSAGE_MODEL_ID) parser.special(ToolCallParser::Special::MessageModel);
         parser.on_content = [&](const std::string& s) { emit_text("content", u8_content.push(stopper.push(s))); };
-        parser.on_reasoning = [&](const std::string& s) { emit_text("reasoning_content", u8_reasoning.push(s)); };
+        // The decoder may already have accepted more tokens than the client will see.
+        int reasoning_tokens = 0;
+        parser.on_reasoning = [&](const std::string& s) {
+            ++reasoning_tokens;
+            emit_text("reasoning_content", u8_reasoning.push(s));
+        };
         parser.on_tool_call = [&](const ToolCallParser::Call& c) {
             emit_text("content", u8_content.push(stopper.flush()));     // text before the call goes out before it
             size_t idx = calls.size();
@@ -741,12 +775,17 @@ struct HttpServer {
         size_t reused_toks = 0;
         TokenDecoder dec(eng, temp, top_p, top_k, rng, Neutrino2Tokenizer::EOS_ID);
         dec.rep_penalty = (float)rep_penalty;
-        if (rules.active()) {
+        if (rules.active() || reasoning_budget >= 0) {
             rules.may_think = !chat::suppress_thinking(opts);
             for (size_t i = prompt_ids.size() - 2; i < prompt_ids.size() && !rules.may_think; ++i)      // the reply's beginning is in the prompt
                 if (prompt_ids[i] == Neutrino2Tokenizer::MESSAGE_MODEL_ID || prompt_ids[i] == Neutrino2Tokenizer::CONTENT_TEXT_ID) rules.chosen(prompt_ids[i]);
+            if (reasoning_budget >= 0) rules.limit_reasoning(reasoning_budget, max_tokens);
+            dec.try_gpu = !rules.active();
             dec.allowed = [&](uint32_t t) { return rules.allowed(t); };
-            dec.chosen = [&](uint32_t t) { rules.chosen(t); };
+            dec.chosen = [&](uint32_t t) {
+                rules.chosen(t);
+                dec.forced = rules.forced_token();
+            };
         }
         auto last_sign = t0;
         uint32_t cur_tok = cache.start(dec, prompt_ids, system_ids, &reused_toks, [&] {
@@ -771,7 +810,11 @@ struct HttpServer {
             if (cur_tok == Neutrino2Tokenizer::EOS_ID || (rules.must_call && !calls.empty() && cur_tok == Neutrino2Tokenizer::CONTENT_TEXT_ID)) { finish = "stop"; break; }
             ++generated;
             if (cur_tok < 199998) parser.text(tok.decode_token(cur_tok));
-            else parser.special(special_of(cur_tok));
+            else {
+                // A forced close can split a code point. Never join its unfinished bytes to another message.
+                if (reasoning_budget >= 0 && cur_tok == Neutrino2Tokenizer::END_MSG_ID) u8_reasoning.pending.clear();
+                parser.special(special_of(cur_tok));
+            }
             if (stopper.hit) { finish = "stop"; break; }
             if (!parallel_tool_calls && !calls.empty()) { finish = "stop"; break; }
             if ((generated & 15) == 0 && cs.closed()) client_gone = true;
@@ -801,6 +844,7 @@ struct HttpServer {
 
         std::string usage = "{\"prompt_tokens\":" + std::to_string(prompt_ids.size()) +
                             ",\"completion_tokens\":" + std::to_string(generated) +
+                            (reasoning_budget >= 0 ? ",\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) + "}" : "") +
                             ",\"total_tokens\":" + std::to_string(prompt_ids.size() + generated) +
                             ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(reused_toks) +
                             (opts.add_default_identity ? "" : ",\"default_identity_added\":false") + "}}";

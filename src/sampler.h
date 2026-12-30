@@ -106,4 +106,16 @@ inline uint32_t sample(std::vector<float>& logits, float temp, float top_p, int 
     return cand[0].second;
 }
 
+// Keep the ordinary draw, including its unfiltered CPU fallback on wide rows. Only a
+// veto needs the logits. The GPU has already penalized them and advanced rng once.
+template<class Draw, class Read>
+inline uint32_t sample_with_veto(std::vector<float>& logits, float temp, float top_p, int top_k, std::mt19937& rng,
+                                 const std::function<bool(uint32_t)>& allowed, Draw draw, Read read) {
+    std::mt19937 retry = rng;
+    const uint32_t t = draw();
+    if (allowed(t)) return t;
+    read(logits.data());
+    return sample(logits, temp, top_p, top_k, {}, 1.0f, retry, allowed);
+}
+
 }  // namespace sampler
