@@ -144,6 +144,120 @@ def replies(d): return [os.path.join(p, f) for p, _, fs in os.walk(d) for f in f
 def disk(d): return sum(os.path.getsize(os.path.join(p, f)) for p, _, fs in os.walk(d) for f in fs)
 def resumed(log): return log.count("[cache] resuming at")
 
+def g_reasoning_budget():
+    """Each ASCII byte is one token here. The stub ends a thought naturally after 12."""
+    if not __debug__:
+        raise RuntimeError("reasoning budget checks require assertions")
+    field, alias = "reasoning_budget_tokens", "thinking_budget_tokens"
+
+    def probe(s, body, count, finish="stop"):
+        wire = drain(open_req(s.port, body))
+        r = parse(wire)
+        assert r["status"] == "HTTP/1.1 200 OK" and r["done"] and not r["err"] and r["finish"] == finish, (body, r)
+        data = wire.partition(b"\r\n\r\n")[2]
+        if body.get("stream"):
+            events = [json.loads(l[6:]) for l in data.splitlines() if l.startswith(b"data: {")]
+            assert events[-1]["choices"] == [] and not any("usage" in e for e in events[:-1])
+            assert events[-2]["choices"][0]["finish_reason"] == finish and data.rstrip().endswith(b"data: [DONE]")
+            usage = events[-1]["usage"]
+        else:
+            usage = json.loads(data)["usage"]
+        n = len(r["think"])
+        assert n == count, (body, r)
+        assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
+        assert usage["prompt_tokens_details"]["cached_tokens"] == r["cached"]
+        if body.get(field, body.get(alias, -1)) < 0:
+            assert "completion_tokens_details" not in usage, usage
+        else:
+            used = usage.get("completion_tokens_details", {}).get("reasoning_tokens")
+            assert type(used) is int and used == n, usage
+        if finish == "length":
+            assert usage["completion_tokens"] == body.get("max_completion_tokens", body.get("max_tokens")), usage
+        elif "stop" in body:
+            # Stop on the very first answer bytes. The stop itself is counted but never returned.
+            assert not r["text"] and usage["completion_tokens"] == n + 5 + len(body["stop"]), (r, usage)
+        else:
+            # The two generated messages use six framing tokens. With thinking off the prompt supplies the answer header.
+            assert r["text"] and usage["completion_tokens"] == n + len(r["text"]) + (6 if n else 1), (r, usage)
+        return key(r)
+
+    s = Server("--slots", 1, ctx=512)
+    try:
+        results = []
+        for stream in (False, True):
+            base = msg("hello @len=9;", stream=stream, stream_options={"include_usage": True})
+            natural = probe(s, base, 12)
+            for budget in (-1, 12, 2147483647):
+                assert probe(s, {**base, field: budget}, 12) == natural
+            disabled = dict(base, chat_template_kwargs={"enable_thinking": False})
+            off = probe(s, disabled, 0)
+            assert probe(s, {**base, field: 0}, 0) == probe(s, {**disabled, field: 5}, 0) == off
+            capped = {n: probe(s, {**base, field: n}, n) for n in (1, 5)}
+            for n, result in capped.items():
+                assert result[1] == natural[1][:n] and probe(s, {**base, alias: n}, n) == result
+            assert probe(s, {**base, field: 5, alias: 1}, 5) == capped[5]
+            check(True, f"reasoning cap, natural end, alias priority, usage and disabled thinking (stream={stream})")
+            prior = [{"role": "user", "content": "earlier"},
+                     {"role": "assistant", "content": "yes", "reasoning_content": "already finished"}]
+            probe(s, {**base, field: 5, "messages": [base["messages"][0], *prior, base["messages"][-1]]}, 5)
+            stopped = probe(s, {**base, field: 5, "stop": capped[5][0][:3]}, 5)
+            check(stopped[1] == capped[5][1], f"only current reasoning counts and survives a stop at the answer (stream={stream})")
+            # A 16-token limit leaves eight answer tokens once the five opening/switch tokens have been counted.
+            short = probe(s, {**base, field: 99, "max_tokens": 16}, 3, "length")
+            assert probe(s, {**base, field: 99, "max_tokens": 1, "max_completion_tokens": 16}, 3, "length") == short
+            tiny = probe(s, {**base, field: 99, "max_tokens": 1}, 0, "length")
+            old = probe(s, dict(base, max_tokens=8), 6, "length")
+            check(len(short[0]) == 8 and len(tiny[0]) == 1 and not old[0],
+                  f"only positive budgets reserve answer space within max_tokens (stream={stream})")
+            results.append((natural, off, capped, short, tiny, old))
+            for name in (field, alias):
+                for bad in (None, True, False, -2, 1.5, 5.0, "5", [], {}, 2147483648):
+                    head, data = raw(s.port, "POST", "/v1/chat/completions", {**base, name: bad})
+                    assert head.startswith(b"HTTP/1.1 400 ") and b"application/json" in head, (name, bad, head)
+                    assert json.loads(data)["error"]["type"] == "invalid_request_error" and b'"usage"' not in data
+            check(True, f"invalid budgets rejected before any stream starts (stream={stream})")
+        check(results[0] == results[1], "streaming matches non-streaming for legacy, capped and tiny replies")
+        wire = drain(open_req(s.port, msg("hello @len=9;", stream=True, reasoning_budget_tokens=5)))
+        r = parse(wire)
+        check(r["done"] and key(r) == capped[5] and b'"usage"' not in wire, "usage remains opt-in for streaming")
+
+        # Leave only one or two tokens by filling the context, without a tiny requested cap.
+        def near_end(pad):
+            body = msg("x" * pad + "hi @len=40;", reasoning_budget_tokens=5, max_tokens=128)
+            return json.loads(raw(s.port, "POST", "/v1/chat/completions", body)[1])
+        ctx = s.health()["max_seq"]
+        free = ctx - near_end(0)["usage"]["prompt_tokens"]
+        for room in (1, 2):
+            reply = near_end(free - room)
+            choice, usage = reply["choices"][0], reply["usage"]
+            assert choice["finish_reason"] == "length" and choice["message"]["content"] and not choice["message"].get("reasoning_content"), reply
+            assert usage["completion_tokens_details"]["reasoning_tokens"] == 0 and usage["total_tokens"] <= ctx, usage
+        check(True, "the context limit also leaves room for answer text")
+    finally:
+        s.close()
+
+    # Quit during a seeded thought. A different cap may reuse the prompt, never the sampled continuation.
+    d = tmpdir()
+    base = msg("retry @slow=40000; @len=14;", temperature=.7, seed=33)
+    saved = {**base, field: 9}
+    ref = Server("--slots", 1)
+    try:
+        expected = probe(ref, saved, 9)
+    finally:
+        ref.close()
+    rc, _, cut, _ = interrupt(2, d, [dict(saved, stream=True)], nap=.18)
+    assert rc == 0 and len(replies(d)) == 1 and not cut[0]["done"] and 0 < len(cut[0]["think"]) < 9, cut
+    s = Server("--slots", 2, "--cache-dir", d)
+    try:
+        probe(s, {**base, field: 1}, 1)
+        assert not resumed(s.text()) and len(replies(d)) == 1
+        result = probe(s, {**base, alias: 9}, 9)
+        check(resumed(s.text()) == 1 and not replies(d) and result == expected,
+              "only the original reasoning cap resumes the seeded reply, including its thought count")
+    finally:
+        s.close()
+        shutil.rmtree(d)
+
 def g_identity():
     """Only a successful opt-out acknowledges the flag, including on a cache hit."""
     if not __debug__:

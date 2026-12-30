@@ -1116,7 +1116,7 @@ struct Neutrino2Engine {
         read_head(logits_cpu);
     }
 
-    // On-GPU top-k/top-p/temperature/rep-penalty sampler for unconstrained decoding (!allowed).
+    // On-GPU top-k/top-p/temperature/rep-penalty sampler for an unconstrained draw.
     // Avoids 800 KB/tok (and up to 6.4 MB/spec-round) PCIe DtoH copies + CPU 200K scans!
     uint32_t sample_head_gpu(float temp, float top_p, int top_k, const std::vector<uint32_t>& recent, float rep_penalty,
                              std::mt19937& rng, std::vector<float>& fallback_logits) {
@@ -2271,6 +2271,8 @@ struct TokenDecoder {
     float rep_penalty = 1.05f;              // for tokens in `recent`; used when sampling, 1 = none
     int max_draft = 7;
     float min_conf = 0.5f;
+    uint32_t forced = ~0u;                     // only continuation, set by the rules after the previous token
+    bool try_gpu = false;                      // plain text with a rare veto, not a tool or schema constraint
     std::function<bool(uint32_t)> allowed;      // rules for the reply (unset = none): may this token come next?
     std::function<void(uint32_t)> chosen;       // told about every token, in order, before `allowed` is asked about the next one
 
@@ -2278,10 +2280,11 @@ struct TokenDecoder {
         : eng(e), temp(t), top_p(p), top_k(k), rng(r), stop_tok(stop), logits(Neutrino2Engine::VOCAB) {}
 
     bool sampling() const { return temp > 1e-4f; }
-    bool gpu_sampling() const { return sampling() && !allowed; }
+    bool gpu_sampling() const { return sampling() && (!allowed || try_gpu) && forced == ~0u; }
+    float* host_logits() { return sampling() && allowed && !try_gpu && forced == ~0u ? logits.data() : nullptr; }
     // Reads the prompt and returns the first token (or CANCELLED, see prefill()).
     uint32_t start(const std::vector<uint32_t>& prompt, bool reuse_prefix, size_t* reused, const ReadHooks& hooks = {}) {
-        const uint32_t t = eng.prefill(prompt, (sampling() && allowed) ? logits.data() : nullptr, reuse_prefix, reused, hooks);
+        const uint32_t t = eng.prefill(prompt, host_logits(), reuse_prefix, reused, hooks);
         if (t == Neutrino2Engine::CANCELLED) return t;
         return pick(t);
     }
@@ -2298,18 +2301,13 @@ struct TokenDecoder {
         if (ahead_i < ahead.size()) return ahead[ahead_i++];
         remember(cur);
         if (!eng.draft_on) {
-            return pick(eng.forward_1tok(cur, true, (sampling() && allowed) ? logits.data() : nullptr, !gpu_sampling()));
+            return pick(eng.forward_1tok(cur, true, host_logits(), !gpu_sampling()));
         }
         uint32_t last = cur;
         ahead.clear(); ahead_i = 0;
         eng.speculate(cur, std::min(max_draft, budget - 1), min_conf, [&](int t) {
             if (t > 0) remember(last);
-            if (gpu_sampling()) {
-                last = eng.sample_head_gpu(temp, top_p, top_k, recent, rep_penalty, rng, logits);
-                if (chosen) chosen(last);
-                return last;
-            }
-            return last = pick(eng.read_head(sampling() ? logits.data() : nullptr));
+            return last = pick(gpu_sampling() ? 0 : eng.read_head(host_logits()));
         }, ahead, stop_tok);
         return ahead[ahead_i++];
     }
@@ -2325,8 +2323,12 @@ private:
     void remember(uint32_t t) { recent.push_back(t); if (recent.size() > 64) recent.erase(recent.begin()); }
     // The next token, from `logits` when sampling, else `best`, the model's favourite.
     uint32_t pick(uint32_t best) {
-        if (gpu_sampling()) best = eng.sample_head_gpu(temp, top_p, top_k, recent, rep_penalty, rng, logits);
-        else if (sampling()) best = sampler::sample(logits, temp, top_p, top_k, recent, rep_penalty, rng, allowed);
+        if (forced != ~0u) best = forced;
+        else if (gpu_sampling()) {
+            auto draw = [&] { return eng.sample_head_gpu(temp, top_p, top_k, recent, rep_penalty, rng, logits); };
+            best = !allowed ? draw() : sampler::sample_with_veto(logits, temp, top_p, top_k, rng, allowed, draw,
+                                                                  [&](float* out) { eng.read_head(out); });
+        } else if (sampling()) best = sampler::sample(logits, temp, top_p, top_k, recent, rep_penalty, rng, allowed);
         else if (allowed && !allowed(best)) {
             eng.read_head(logits.data());
             best = sampler::sample(logits, temp, top_p, top_k, {}, 1.0f, rng, allowed);

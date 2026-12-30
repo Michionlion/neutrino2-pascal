@@ -167,6 +167,27 @@ for bad in ({"tool_choice": "required"}, {"tools": TOOLS, "tool_choice": {"type"
     status, text = post({"messages": ask, **bad})
     check(status == 400, f"{bad} -> {status}")
 
+# A reasoning cap must leave the requested output mode in effect.
+bounded = dict(messages=[{"role": "user", "content": "Return a JSON object with ok set to true."}],
+               reasoning_effort="high", reasoning_budget_tokens=3, max_tokens=96,
+               response_format={"type": "json_schema", "json_schema": {"name": "ok", "strict": True,
+                                "schema": {"type": "object", "properties": {"ok": {"const": True}}, "required": ["ok"],
+                                           "additionalProperties": False}}})
+r = chat(**bounded)
+count = r["usage"]["completion_tokens_details"]["reasoning_tokens"]
+check(0 <= count <= 3 and json.loads(r["choices"][0]["message"]["content"]).get("ok") is True
+      and r["choices"][0]["finish_reason"] == "stop", "a short reasoning budget still permits a schema answer")
+ev = stream(**bounded, stream_options={"include_usage": True})
+content = "".join(c["delta"].get("content") or "" for e in ev for c in e["choices"])
+check(json.loads(content).get("ok") is True and ev[-1]["usage"]["completion_tokens_details"]["reasoning_tokens"] == count,
+      "streamed answer and reasoning usage agree with the greedy reply")
+r = chat(messages=hi, tools=TOOLS, tool_choice="required", parallel_tool_calls=False,
+         reasoning_budget_tokens=0, max_tokens=128)
+m = r["choices"][0]["message"]
+check(not m.get("reasoning_content") and r["usage"]["completion_tokens_details"]["reasoning_tokens"] == 0
+      and r["choices"][0]["finish_reason"] == "tool_calls" and m["tool_calls"][0]["function"]["name"] == "get_weather",
+      "zero reasoning budget still permits a required tool call")
+
 # ---- Unusual parameters ----
 def tokens(text):
     return chat(messages=[{"role": "user", "content": text}], reasoning_effort="none", max_tokens=1)["usage"]["prompt_tokens"]

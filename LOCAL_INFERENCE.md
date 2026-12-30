@@ -142,6 +142,27 @@ To skip the automatic Neutrino-2 introduction for one chat completion, include `
 
 If the opt-out is required, accept the reply only when `usage.prompt_tokens_details.default_identity_added` is the JSON boolean `false`. Older servers can ignore the request option. For streaming, set `"stream_options": {"include_usage": true}` and check the final usage chunk before accepting the reply. Only successful opt-outs include the field.
 
+### Limit generated reasoning
+
+Set `reasoning_budget_tokens` at the top level of a chat request. This example allows up to 64 thinking tokens within 256 generated tokens.
+
+```json
+{
+  "messages": [{"role": "user", "content": "What is 17 times 23?"}],
+  "reasoning_budget_tokens": 64,
+  "max_tokens": 256
+}
+```
+
+- Omit the field or use `-1` to keep the usual reasoning behavior. Use `0` to skip thinking.
+- A positive limit applies to newly generated thinking across the whole reply. The model can finish thinking earlier. The limit never turns thinking back on when you have disabled it.
+- At the limit, Neutrino closes the thinking message and continues with an answer or tool call. The total cap (`max_completion_tokens` or `max_tokens`) includes the message markers. A small total cap can still cut off an answer.
+- Use a JSON integer from `-1` through `2147483647`. Strings, decimal or exponent forms, booleans, `null` and out-of-range values return HTTP 400. `thinking_budget_tokens` is an alias. If both are present, `reasoning_budget_tokens` wins.
+
+For a positive budget, the server reserves a quarter of the available reply for the answer, with a minimum of 512 tokens and a ceiling of half the reply. It also makes room for five message markers. For example, a 16-token reply can use up to three thinking tokens and still have eight tokens for the answer. If even one thinking token cannot fit, the server skips thinking.
+
+With a nonnegative limit, read `usage.completion_tokens_details.reasoning_tokens` for the number of generated thinking tokens. This count excludes message markers and prior turns. For streaming, set `"stream_options": {"include_usage": true}` and read the final usage chunk. To resume an interrupted reply, keep the budget and other generation settings the same.
+
 ### Stop safely
 
 Press Ctrl+C once in the server's terminal and wait for the command prompt to return. This cuts off any reply in progress.
