@@ -531,6 +531,255 @@ def g_guard():
     shutil.rmtree(d); a, b = Server("--slots", 1), Server("--slots", 1); x, y = ask(a.port, chat), ask(b.port, chat); logs = a.close() + b.close()
     check(key(x) == key(y) == key(want) and "cannot lock" not in logs, "servers without --cache-dir run side by side")
 
+def g_borrow():
+    # A and C share a slot in that order. Keep C busy while B's slot
+    # takes a queued retry of A. Only C's disk can have A's checkpoint.
+    for condition in ("present", "corrupt", "missing", "replacement", "draft", "same image", "image change"):
+        d = tmpdir()
+        opts = ["--draft", "stub"] if condition == "draft" else VIS if "image" in condition else []
+        s = Server("--slots", 2, "--checkpoints", 1, "--cache-dir", d, *opts)
+        a = msg("A" * 1800 + " @len=11;")
+        def picture(c):
+            return msg([{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + PNG((c, 7, 30))}},
+                {"type": "text", "text": "A" * 1800 + " @len=11;"}]}])
+        if "image" in condition: a = picture(1)
+        b, c = [msg(letter * 400 + " @slow=20000; @len=1000;", stream=True) for letter in "BC"]
+        first = ask(s.port, a)
+        assert first["done"] and not first["cached"] and s.wait(0)
+        for body in (b, c):
+            assert ask(s.port, dict(body, max_tokens=1))["done"] and s.wait(0)
+        rows = glob.glob(d + "/slot-0/*.n2rows")
+        assert rows and not glob.glob(d + "/slot-1/*.n2rows"), s.text()
+        if condition == "corrupt":
+            with open(rows[0], "r+b") as f:
+                byte = f.read(1)[0]
+                f.seek(0)
+                f.write(bytes([byte ^ 1]))
+        if condition == "missing": os.unlink(rows[0])
+        if condition == "replacement":
+            path, = glob.glob(d + "/slot-0/*.n2state")
+            # A different version has taken over the same filename.
+            with open(path + ".new", "wb") as f: f.truncate(os.stat(path).st_size)
+            os.replace(path + ".new", path)
+        owner = open_req(s.port, c)
+        assert s.wait(1, 0)
+        holder = open_req(s.port, b)
+        assert s.wait(2, 0)
+        pending = open_req(s.port, a if condition != "image change" else picture(2))
+        assert s.wait(2, 1)
+        holder.close()
+        result = parse(drain(pending))
+        assert s.wait(1, 0, 2), s.text()
+        owner.close()
+        assert s.wait(0, 0)
+        log = s.close()
+        borrowed = condition in ("present", "draft", "same image")
+        if condition == "image change":
+            ref = Server("--slots", 1, *VIS)
+            first = ask(ref.port, picture(2))
+            ref.close()
+        check(result["done"] and (result["cached"] > 1750 if borrowed else result["cached"] == 0) and
+              key(result) == key(first),
+              "queued retry in a different slot with " + condition + " checkpoint", str(result["cached"]))
+        check(log.count("peer checkpoint unavailable") == int(condition in ("corrupt", "missing", "replacement")) and
+              log.count("from another slot") == int(borrowed) and
+              (os.path.exists(rows[0]) or condition == "missing"),
+              "borrower never deletes a row or retries a failed peer read: " + condition)
+        shutil.rmtree(d)
+
+def g_fallback():
+    # Prime the two cache directories separately. Keep the owner busy and
+    # damage a row block which overlaps the receiver's own good prefix.
+    for mode in ("host", "device", "disk", "live", "live damaged"):
+        d = tmpdir()
+        system = "You are Neutrino. " + "m" * 644
+        short = msg("P" * 620 + " @len=14;", system=system)
+        s = Server("--slots", 1, "--cache-dir", d + "/slot-1")
+        prior = ask(s.port, short)
+        assert s.wait(0, 0)
+        if mode == "disk": assert s.term()[0] == 0
+        s.close()
+        long = msg([short["messages"][-1],
+            {"role": "assistant", "content": prior["text"], "reasoning_content": prior["think"]},
+            {"role": "user", "content": "M" * 1510 + " @len=30;"}], system=system)
+        s = Server("--slots", 1, "--cache-dir", d + "/slot-0")
+        expected = ask(s.port, long)
+        assert expected["done"] and s.wait(0, 0) and s.term()[0] == 0
+        s.close()
+        opts = ["--host-checkpoints"] if mode == "host" else []
+        s = Server("--slots", 2, "--cache-dir", d, "--cache-size", 24, "--checkpoints",
+                   3 if mode.startswith("live") else 2, *opts)
+        owner = open_req(s.port, msg("slow @slow=20000; @len=1000;", system="owner", stream=True))
+        assert s.wait(1, 0)
+        other = short if mode.startswith("live") else msg("Q" * (1300 if mode == "disk" else 200) + " @len=5;", system=system)
+        assert ask(s.port, other)["done"] and s.wait(1, 0)
+        rows = glob.glob(d + "/slot-0/*.n2rows")
+        assert rows
+        if mode != "live":
+            for path in rows:
+                with open(path, "r+b") as f: f.write(b"!" * min(512 * 1024, os.stat(path).st_size))
+        result = ask(s.port, long)
+        assert s.wait(1, 0)
+        if mode == "disk":
+            third = ask(s.port, msg("Different @len=6;", system=system))
+            check(third["done"] and 640 < third["cached"] < 750,
+                  "disk fallback retains earlier system checkpoint", str(third["cached"]))
+        if mode.startswith("live"):
+            again = ask(s.port, short)
+            check(again["done"] and key(again) == key(prior) and 1200 < again["cached"] < 1350,
+                  mode + " fallback leaves room to retry the first prompt", str(again["cached"]))
+        owner.close()
+        assert s.wait(0, 0)
+        log = s.close()
+        lower, upper = (1200, 1500) if mode in ("disk", "live damaged") else (640, 750)
+        if mode == "live": lower, upper = 2700, 3400
+        check(result["done"] and key(result) == key(expected) and lower < result["cached"] < upper and
+              not re.search(r"back to token [1-9][0-9]* of 0;", log) and
+              log.count("peer checkpoint unavailable") == int(mode != "live") and all(map(os.path.exists, rows)),
+              "longer peer state with " + mode + " fallback", str(result["cached"]))
+        if not lower < (result["cached"] or 0) < upper: print(log[-1500:])
+        shutil.rmtree(d)
+
+def g_peer_retry():
+    # A saved checkpoint at B's end need not contain a state where A
+    # and B diverge. Only A's slot has its retry checkpoint.
+    for mode in ("valid", "damaged", "cancel", "retired", "partial"):
+        d = tmpdir()
+        periodic = mode in ("retired", "partial")
+        def extend(body, answer, length=1230, delay=300000):
+            return msg([*body["messages"][1:],
+                        {"role": "assistant", "content": answer["text"], "reasoning_content": answer["think"]},
+                        {"role": "user", "content": f"@pslow={delay};" + "M" * length + " @pslow=0; @len=14;"}])
+        a = msg("P" * 2400 + "A" * 500 + " @len=14;")
+        b = msg("P" * 2400 + "B" * 600 + " @len=14;")
+        if periodic:
+            a = msg("P" * 2400 + "A" * 500 + " @slow=10000; @len=160;")
+        if mode == "cancel":
+            a = msg("Q" * 1100 + " @len=14;")
+            ref = Server("--slots", 1)
+            b = extend(a, ask(ref.port, a))
+            ref.close()
+        s = Server("--slots", 1, "--cache-dir", d + "/slot-0")
+        answer = ask(s.port, b)
+        assert answer["done"] and s.wait(0, 0) and s.term()[0] == 0
+        s.close()
+        opts = ["--host-checkpoints", "--prefill-chunk", 256] if periodic else []
+        env = {"N2_STUB_INTERVAL": "1"} if periodic else None
+        s = Server("--slots", 2, "--cache-dir", d, "--checkpoints", 2, *opts, env=env, ctx=8192)
+        owner = open_req(s.port, msg("busy @slow=20000; @len=1000;", system="owner", stream=True))
+        assert s.wait(1, 0)
+        prior = ask(s.port, a)
+        assert prior["done"] and s.wait(1, 0)
+        if periodic:
+            assert re.search(r"saved 3\d{3} tokens mid-reply", s.text()) and not replies(d + "/slot-1")
+        if mode == "partial":
+            # Wait for a real partial save before disconnecting. The new
+            # prompt is longer than the last completed prompt's retry point.
+            more = open_req(s.port, extend(a, prior, 600, 1100000))
+            assert s.wait(2, 0)
+            deadline = time.monotonic() + 8
+            while not re.search(r"saved 3\d{3} tokens \(", s.text()):
+                assert time.monotonic() < deadline
+                time.sleep(.02)
+            more.close()
+            assert s.wait(1, 0) and "client disconnected after" in s.text()
+        if mode == "damaged":
+            for path in glob.glob(d + "/slot-0/*.n2rows"):
+                with open(path, "r+b") as f: f.write(b"!" * 512)
+        if mode == "cancel":
+            # The live prefix is exact and both local checkpoint buffers
+            # are occupied. Cancel before the next retry point is taken.
+            moving = open_req(s.port, extend(b, answer))
+            assert s.wait(2, 0)
+            moving.close()
+        else:
+            result = ask(s.port, b)
+            assert result["done"] and key(result) == key(answer)
+            assert (result["cached"] > 3000) == (mode != "damaged")
+        assert s.wait(1, 0)
+        retry = ask(s.port, a)
+        assert s.wait(1, 0)
+        owner.close()
+        assert s.wait(0, 0)
+        log = s.close()
+        check(retry["done"] and key(retry) == key(prior) and retry["cached"] > (1100 if mode == "cancel" else 2900)
+              and log.count("peer checkpoint unavailable") == int(mode == "damaged"),
+              "retry the prior prompt after a slot switch: " + mode, str(retry["cached"]))
+        if retry["cached"] < (1100 if mode == "cancel" else 2900): print(log[-1700:])
+        shutil.rmtree(d)
+
+def g_duplicate():
+    # Both slots have the same prompt. Lose the local copy after opening it.
+    d = tmpdir()
+    body = msg("Y" * 2000 + " @len=14;")
+    s = Server("--slots", 1, "--cache-dir", d + "/slot-0")
+    first = ask(s.port, body)
+    assert first["done"] and s.wait(0, 0) and s.term()[0] == 0
+    s.close()
+    shutil.copytree(d + "/slot-0", d + "/slot-1")
+    more = msg([body["messages"][-1], {"role": "assistant", "content": first["text"],
+                "reasoning_content": first["think"]}, {"role": "user", "content": "X" * 1300 + " @len=13;"}])
+    ref = Server("--slots", 1)
+    expected = ask(ref.port, more)
+    ref.close()
+    s = Server("--slots", 2, "--cache-dir", d)
+    owner = open_req(s.port, msg("busy @slow=20000; @len=1000;", system="owner", stream=True))
+    assert s.wait(1, 0)
+    rows = glob.glob(d + "/slot-1/*.n2rows")
+    assert rows
+    for row in rows:
+        with open(row, "r+b") as f: f.write(b"!" * 512)
+    result = ask(s.port, more)
+    assert s.wait(1, 0)
+    owner.close()
+    assert s.wait(0, 0)
+    log = s.close()
+    check(result["done"] and key(result) == key(expected) and result["cached"] > 2000 and
+          log.count("dropped a file") == 1 and log.count("from another slot") == 1,
+          "a bad local copy still permits the peer copy", str(result["cached"]))
+    shutil.rmtree(d)
+
+def g_claimed():
+    d = tmpdir()
+    base = msg("Z" * 1510 + " @slow=4000; @len=180;", stream=True)
+    ref = Server("--slots", 1)
+    prior = ask(ref.port, base)
+    history = [base["messages"][-1], {"role": "assistant", "content": prior["text"], "reasoning_content": prior["think"]}]
+    def branch(text): return msg([*history, {"role": "user", "content": text}], stream=True)
+    case = branch("reader @slow=0; @len=22;")
+    expected = ask(ref.port, case)
+    ref.close()
+    rc, _, _, _ = interrupt(2, d, [base], nap=.25)
+    assert rc == 0 and len(replies(d + "/slot-0")) == 1
+    # Send the same continuation to the other slot on either side of the claim.
+    s = Server("--slots", 2, "--cache-dir", d)
+    hold = open_req(s.port, msg("busy @slow=20000; @len=1000;", system="owner", stream=True))
+    assert s.wait(1, 0)
+    before = ask(s.port, case)
+    assert s.wait(1, 0)
+    hold.close()
+    assert s.wait(0, 0)
+    log = s.close()
+    check(before["done"] and key(before) == key(expected) and before["cached"] == 0 and
+          "from another slot" not in log and len(replies(d)) == 1,
+          "an unfinished reply stays private to its slot", str(before["cached"]))
+    s = Server("--slots", 2, "--cache-dir", d)
+    result = ask(s.port, base)
+    assert result["done"] and key(result) == key(prior) and s.wait(0, 0) and resumed(s.text()) == 1 and not replies(d)
+    hold = open_req(s.port, branch("holder @slow=20000; @len=1000;"))
+    assert s.wait(1, 0)
+    result = ask(s.port, case)
+    assert s.wait(1, 0)
+    hold.close()
+    assert s.wait(0, 0)
+    log = s.close()
+    check(result["done"] and key(result) == key(expected) and result["cached"] > 1510 and
+          log.count("from another slot") == 1 and resumed(log) == 1,
+          "a consumed reply is published as a prefix only", str(result["cached"]))
+    if not result["cached"]: print(log[-1500:])
+    shutil.rmtree(d)
+
 def g_affinity():
     sysm = "You are Neutrino. " + "s" * 700; res = {}
     for slots in (1, 2):
