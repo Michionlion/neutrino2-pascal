@@ -222,9 +222,10 @@ struct TestEngine : Engine {
         bind_session_kernels();
         // An all-Q8 Pascal session can specialize both single-token paths.
         // The mixed cache needs the generic pair even on its Q8 window passes.
-        const bool staged = !POLARIS && !BLACKWELL && mode == KV_Q8;
-        check(fn_gqa_splitk1 == gpu.get_fn(staged ? "n2_gqa_splitk_q8" : "n2_gqa_splitk_stage1"), "resident attention binding");
-        check(fn_gqa_splitk1_tail == gpu.get_fn(staged ? "n2_gqa_splitk_q8_tail" : "n2_gqa_splitk_stage1_tail"), "tail attention binding");
+        // Blackwell and Ampere have a pair for all-Q4 sessions instead.
+        const std::string split = !POLARIS && !BLACKWELL && mode == KV_Q8 ? "n2_gqa_splitk_q8" : BLACKWELL && mode == KV_Q4 ? "n2_gqa_splitk_q4" : "n2_gqa_splitk_stage1";
+        check(fn_gqa_splitk1 == gpu.get_fn(split.c_str()), "resident attention binding");
+        check(fn_gqa_splitk1_tail == gpu.get_fn((split + "_tail").c_str()), "tail attention binding");
         allocate_session(true);
     }
 };
