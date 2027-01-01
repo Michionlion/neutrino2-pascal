@@ -293,7 +293,7 @@ static void check_identities(const fs::path& dir) {
     // The states people have now. Q8 with a drafter was 3011 before the weights are mixed in.
     uint64_t old = 3011;
     auto mix = [&](uint64_t x) { old = (old ^ x) * 0x9E3779B97F4A7C15ULL; old ^= old >> 32; };
-    if (BLACKWELL) mix(0x736d31323001ULL);
+    if (BLACKWELL) mix(AMPERE ? 0x736d383601ULL : 0x736d31323001ULL);
     mix(0x1234); mix(0x5678);
     check(PrefixCache::identity(KV_Q8, true, 0, 0x1234, 0x5678) == old, "existing states keep their identity");
 

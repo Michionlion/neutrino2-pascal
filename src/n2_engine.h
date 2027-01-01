@@ -559,7 +559,8 @@ struct Neutrino2Engine {
         // The single-token specialization requires Q8 for every pass.
         // Mixed sessions also launch Q4, so keep both generic entry points.
         const bool q8_only = !POLARIS && !BLACKWELL && kv_mode == KV_Q8;
-        fn_gqa_splitk1        = gpu.get_fn(q8_only ? "n2_gqa_splitk_q8" : "n2_gqa_splitk_stage1");
+        const bool q4_only = BLACKWELL && kv_mode == KV_Q4;
+        fn_gqa_splitk1        = gpu.get_fn(q8_only ? "n2_gqa_splitk_q8" : q4_only ? "n2_gqa_splitk_q4" : "n2_gqa_splitk_stage1");
         fn_gqa_reduce         = gpu.get_fn("n2_gqa_reduce");
         fn_gqa_reduce_h8q3    = gpu.get_fn("n2_gqa_reduce_h8q3");
         if constexpr (BLACKWELL) fn_gqa_reduce_h8q3_prompt = gpu.get_fn("n2_gqa_reduce_h8q3_prompt");
@@ -640,7 +641,7 @@ struct Neutrino2Engine {
         fn_gqa_batch1_g8      = gpu.get_fn("n2_gqa_batch_stage1_g8");
         fn_gqa_batch1_g4      = gpu.get_fn("n2_gqa_batch_stage1_g4");
         fn_gqa_batch1_g2      = gpu.get_fn("n2_gqa_batch_stage1_g2");
-        fn_gqa_splitk1_tail   = gpu.get_fn(q8_only ? "n2_gqa_splitk_q8_tail" : "n2_gqa_splitk_stage1_tail");
+        fn_gqa_splitk1_tail   = gpu.get_fn(q8_only ? "n2_gqa_splitk_q8_tail" : q4_only ? "n2_gqa_splitk_q4_tail" : "n2_gqa_splitk_stage1_tail");
         fn_copy_f32           = gpu.get_fn("n2_copy_f32");
     }
 

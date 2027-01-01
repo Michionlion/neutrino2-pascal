@@ -6,6 +6,7 @@ This guide takes you from a source checkout to a checked reply, a repeatable ben
 | --- | --- | --- | --- | --- |
 | [GTX 1060 Mobile, 6 GiB](#gtx-1060-mobile-on-linux) | Linux | `pascal` | `build/neutrino2` | `build/models` |
 | [RX 580 2048SP, 8 GiB](#rx-580-2048sp-on-linux) | Linux | `polaris` | `build/polaris/neutrino2` | `build/polaris/models` |
+| [RTX 3060 Laptop, 6 GiB](#rtx-3060-laptop-on-windows) | Windows | `ampere` | `build\ampere\neutrino2.exe` | `build\ampere\models` |
 | [RTX 5070 Ti, 16 GiB](#rtx-5070-ti-on-windows) | Windows | `blackwell` | `build\blackwell\neutrino2.exe` | `build\blackwell\models` |
 
 ## Model files
@@ -63,6 +64,21 @@ build/polaris/neutrino2 --bench --bench-runs 3 --kv q8 --ctx 16384
 
 # Chat server
 build/polaris/neutrino2 --serve --kv q8 --ctx 16384
+```
+
+## RTX 3060 Laptop on Windows
+
+The `ampere` target compiles the Blackwell kernels for `sm_86`, so they use the tensor cores of RTX 30 cards. It needs the same tools as the [RTX 5070 Ti](#rtx-5070-ti-on-windows). By default the context and prompt chunks are as small as on Pascal, to fit 6 GiB.
+
+```powershell
+python tools\build.py --target ampere
+New-Item -ItemType Directory -Force build\ampere\models
+```
+
+Add the model files, then start the server:
+
+```powershell
+.\build\ampere\neutrino2.exe --serve --kv q4 --ctx 32768
 ```
 
 ## RTX 5070 Ti on Windows

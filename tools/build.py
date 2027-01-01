@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build Neutrino-2 Pascal (sm_61), Blackwell (sm_120) or Polaris (gfx803, Linux).
 
+--target ampere builds the same tensor-core kernels for the RTX 30 series (sm_86).
 --target blackwell builds native RTX 50-series kernels with CUDA 12.9 or later.
 --target polaris compiles the same device sources to native HIP code objects.
 --fast-embed uses self-contained assembly strings to speed Linux x86-64 builds.
@@ -94,7 +95,7 @@ def staged(path: pathlib.Path):
 
 def find_cuda_tools(sm):
     if IS_WIN:
-        if sm == 120 and os.environ.get("CUDA_PATH"):
+        if sm > 61 and os.environ.get("CUDA_PATH"):
             toolkit = pathlib.Path(os.environ["CUDA_PATH"])
             for dll_dir in (toolkit / "bin/x64", toolkit / "bin"):
                 libs = sorted(dll_dir.glob("nvrtc64_*.dll"))
@@ -163,8 +164,8 @@ def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin
         f"-I{cuda_inc}".encode(),
         f"-I{cu_path.parent}".encode(),
     ]
-    if sm == 120:
-        opts_list.append(b"-DN2_BLACKWELL=1")
+    if sm > 61:
+        opts_list += [b"-DN2_BLACKWELL=1", f"-DN2_TARGET_SM={sm}".encode()]
     opts = (ctypes.c_char_p * len(opts_list))(*opts_list)
     rc = nvrtc.nvrtcCompileProgram(prog, len(opts_list), opts)
 
@@ -193,7 +194,7 @@ def compile_cuda_kernels(cu_path: pathlib.Path, out_ptx: pathlib.Path, out_cubin
     t1 = time.perf_counter()
     with staged(out_cubin) as tmp:
         cmd = [str(ptxas_exe), f"-arch=sm_{sm}", "-O3", "-v", str(out_ptx), "-o", str(tmp)]
-        if sm == 120:
+        if sm > 61:
             cmd.insert(3, "--split-compile=3")
         if maxreg > 0:
             cmd.insert(3, f"--maxrregcount={maxreg}")
@@ -332,11 +333,15 @@ def compile_cpp_linux(out_bin: pathlib.Path, src_cpp: pathlib.Path, rebuild_kern
                 f"-L{rocm / 'lib'}", f"-Wl,-rpath,{rocm / 'lib'}", "-lamdhip64"]
     else:
         cmd += ["-static-libstdc++", "-static-libgcc", "-ldl"]
-        if BUILD_DIR.name == "blackwell":
-            cmd.append("-DN2_BLACKWELL=1")
+        cmd += host_defines("-D")
     with staged(out_bin) as tmp:
         subprocess.run([*cmd, "-o", str(tmp)], check=True)
     print(f"[build] {cxx} -> {out_bin} ({out_bin.stat().st_size:,} bytes) in {time.perf_counter()-t0:.2f}s")
+
+
+def host_defines(flag):
+    sm = SM.get(BUILD_DIR.name)
+    return [f"{flag}N2_BLACKWELL=1", f"{flag}N2_TARGET_SM={sm}"] if sm else []
 
 
 def run_msvc(vcvars: str, command: str, tmp: pathlib.Path):
@@ -364,7 +369,7 @@ def compile_cpp(out_exe: pathlib.Path, src_cpp: pathlib.Path, rebuild_kernels_ob
         # Finished separately, so an error in the host code does not discard it.
         with staged(kobj) as tmp:
             run_msvc(vcvars, f'cl.exe /nologo /c /O1 /MT /I"{BUILD_DIR}" "{kcpp}" /Fo:"{tmp}"', tmp)
-    arch_flag = "/DN2_BLACKWELL=1 " if BUILD_DIR.name == "blackwell" else ""
+    arch_flag = "".join(d + " " for d in host_defines("/D"))
     with staged(out_exe) as tmp:
         run_msvc(vcvars,
                  f'cl.exe /nologo /std:c++20 /O2 /Oi /Ot /MT /EHsc /W3 /wd4996 /wd4244 /wd4267 '
@@ -374,15 +379,18 @@ def compile_cpp(out_exe: pathlib.Path, src_cpp: pathlib.Path, rebuild_kernels_ob
     print(f"[build] MSVC -> {out_exe} ({out_exe.stat().st_size:,} bytes) in {time.perf_counter()-t0:.2f}s")
 
 
+SM = {"ampere": 86, "blackwell": 120}      # targets that use tensor cores
+
+
 def main():
     global BUILD_DIR
     ap = argparse.ArgumentParser()
-    ap.add_argument("--target", choices=("pascal", "polaris", "blackwell"), default="pascal")
+    ap.add_argument("--target", choices=("pascal", "polaris", "ampere", "blackwell"), default="pascal")
     ap.add_argument("--kernels-only", action="store_true")
     ap.add_argument("--cpp-only", action="store_true")
     ap.add_argument("--fast-embed", action="store_true",
                     help="speed host compilation with self-contained Linux x86-64 assembly; no effect with --cpp-only")
-    ap.add_argument("--maxreg", type=int, help="Register limit per thread (default 64 on Pascal, compiler choice on Blackwell)")
+    ap.add_argument("--maxreg", type=int, help="Register limit per thread (default 64 on Pascal, compiler choice on Ampere and Blackwell)")
     ap.add_argument("--src", default="src/main.cpp")
     ap.add_argument("--out")
     args = ap.parse_args()
@@ -390,11 +398,11 @@ def main():
     if args.fast_embed and not args.cpp_only and (sys.platform != "linux" or platform.machine() != "x86_64"):
         ap.error("--fast-embed requires Linux x86-64")
     rocm = None
-    sm = 120 if args.target == "blackwell" else 61
+    sm = SM.get(args.target, 61)
     if args.maxreg is None:
-        args.maxreg = 0 if sm == 120 else 64
-    if sm == 120:
-        BUILD_DIR = BUILD_DIR / "blackwell"
+        args.maxreg = 0 if sm > 61 else 64
+    if sm > 61:
+        BUILD_DIR = BUILD_DIR / args.target
     if args.target == "polaris":
         if not sys.platform.startswith("linux"):
             ap.error("the Polaris target requires Linux")

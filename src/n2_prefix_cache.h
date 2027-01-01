@@ -66,7 +66,7 @@ struct PrefixCache {
         auto mix = [&](uint64_t x) { id = (id ^ x) * 0x9E3779B97F4A7C15ULL; id ^= id >> 32; };
         // Vendor math functions round differently.
         if (POLARIS) mix(0x67667838303302ULL);  // gfx803, native FP32 MAC
-        if (BLACKWELL) mix(0x736d31323001ULL);  // sm_120, do not assume identical math across GPU targets
+        if (BLACKWELL) mix(AMPERE ? 0x736d383601ULL : 0x736d31323001ULL);  // sm_86 or sm_120, do not assume identical math across GPU targets
         mix(weights);
         if (draft) mix(drafter);
         return id;

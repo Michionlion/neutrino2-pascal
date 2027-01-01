@@ -364,9 +364,10 @@ struct GpuContext {
 #else
         // Use the native module on the selected target. Keep PTX for newer devices.
         const int cc = 10 * info.cc_major + info.cc_minor;
-        if (BLACKWELL && cc < 120)
-            throw std::runtime_error("Blackwell build requires sm_120 or newer. Use the Pascal build on earlier GPUs.");
-        if (cc == (BLACKWELL ? 120 : 61) && native && native_sz > 0) {
+        if (BLACKWELL && cc < N2_TARGET_SM)
+            throw std::runtime_error(std::string(n2_launch::Edition) + " build requires sm_" + std::to_string(N2_TARGET_SM) +
+                                     " or newer. Use the Pascal build on earlier GPUs.");
+        if (cc == (BLACKWELL ? N2_TARGET_SM : 61) && native && native_sz > 0) {
             CUresult rc = cu.cuModuleLoadData(&m, native);
             if (rc == CUDA_SUCCESS) { modules.push_back(m); return m; }
         }

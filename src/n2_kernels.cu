@@ -2164,6 +2164,27 @@ extern "C" __global__ void n2_gqa_splitk_stage1_tail(
                             k_tail, v_tail, k_tail_sc, v_tail_sc, vram_rows);
 }
 
+#ifdef N2_BLACKWELL
+// Q4 alone. The entries above also hold the Q8 path, and its shared memory and registers, which cost Q4 resident blocks.
+extern "C" __global__ void n2_gqa_splitk_q4(
+    const float* __restrict__ q_ready, const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+    const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc, const float* __restrict__ rel_states, const float* __restrict__ rel_proj_T,
+    float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l, const int* __restrict__ d_pos_ptr, int window, int kv_cap, int /*kv_mode*/
+) {
+    gqa_splitk_stage1<false>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, rel_states, rel_proj_T, part_out, part_m, part_l, d_pos_ptr, window, kv_cap, 2,
+                             nullptr, nullptr, nullptr, nullptr, 0);
+}
+extern "C" __global__ void n2_gqa_splitk_q4_tail(
+    const float* __restrict__ q_ready, const void* __restrict__ k_cache, const void* __restrict__ v_cache,
+    const float* __restrict__ k_cache_sc, const float* __restrict__ v_cache_sc, const float* __restrict__ rel_states, const float* __restrict__ rel_proj_T,
+    float* __restrict__ part_out, float* __restrict__ part_m, float* __restrict__ part_l, const int* __restrict__ d_pos_ptr, int window, int kv_cap, int /*kv_mode*/,
+    const void* __restrict__ k_tail, const void* __restrict__ v_tail, const float* __restrict__ k_tail_sc, const float* __restrict__ v_tail_sc, int vram_rows
+) {
+    gqa_splitk_stage1<true>(q_ready, k_cache, v_cache, k_cache_sc, v_cache_sc, rel_states, rel_proj_T, part_out, part_m, part_l, d_pos_ptr, window, kv_cap, 2,
+                            k_tail, v_tail, k_tail_sc, v_tail_sc, vram_rows);
+}
+#endif
+
 #if !defined(__HIP__) && !defined(N2_BLACKWELL)
 extern "C" __global__ void n2_gqa_splitk_q8(
     const float* __restrict__ q_ready, const void* __restrict__ k_cache, const void* __restrict__ v_cache,
