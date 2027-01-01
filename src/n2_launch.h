@@ -6,6 +6,13 @@ constexpr bool BLACKWELL = true;
 constexpr bool BLACKWELL = false;
 #endif
 
+// The GPU generation the native kernels are built for. The Ampere build (sm_86, RTX 30) is the Blackwell
+// source compiled for its own tensor cores: same kernels, launch shapes and host code.
+#ifndef N2_TARGET_SM
+#define N2_TARGET_SM 120
+#endif
+constexpr bool AMPERE = BLACKWELL && N2_TARGET_SM < 120;
+
 // Constants shared by the host's launch sites and the two device compilers.
 #if defined(N2_POLARIS) || defined(__HIP__)
 constexpr bool POLARIS = true;
@@ -23,7 +30,7 @@ constexpr bool POLARIS = false;
 
 namespace n2_launch {
 #if !defined(__CUDACC__) && !defined(__HIP__)
-constexpr const char* Edition = BLACKWELL ? "Blackwell" : POLARIS ? "Polaris" : "Pascal";
+constexpr const char* Edition = AMPERE ? "Ampere" : BLACKWELL ? "Blackwell" : POLARIS ? "Polaris" : "Pascal";
 #endif
 // One 128-thread group for each 64-key split of a short Q8 prefix.
 constexpr int GqaDirectKeys = 256;
